@@ -656,6 +656,35 @@ def test_backup_rejects_symlink_non_file_existing_destination_and_cleans_partial
     assert "secret bytes" not in capsys.readouterr().out
 
 
+def test_losing_concurrent_backup_preserves_winners_complete_backup(tmp_path, monkeypatch):
+    src = tmp_path / "synthetic.json"
+    src.write_bytes(b"synthetic backup fixture")
+    dest = tmp_path / "backup"
+    real_mkdir = Path.mkdir
+    winner_bytes = {}
+
+    def race_mkdir(path, *args, **kwargs):
+        if path == dest and not winner_bytes:
+            # Complete a second real invocation between the first invocation's
+            # existence check and exclusive mkdir, without a timing dependency.
+            with monkeypatch.context() as winner_patch:
+                winner_patch.setattr(Path, "mkdir", real_mkdir)
+                manifest_path = create_backup([src], dest, approved=True)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            copy_path = dest / "files" / manifest["sources"][0]["backup_name"]
+            winner_bytes.update({manifest_path: manifest_path.read_bytes(), copy_path: src.read_bytes()})
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", race_mkdir)
+    with pytest.raises(FileExistsError):
+        create_backup([src], dest, approved=True)
+
+    assert winner_bytes
+    for path, content in winner_bytes.items():
+        assert path.is_file(), "losing invocation deleted the winning backup"
+        assert path.read_bytes() == content
+
+
 def test_backup_opens_each_source_once_and_manifest_uses_open_fd_metadata(tmp_path, monkeypatch):
     src = tmp_path / "token.json"
     content = b"race-resistant-secret"

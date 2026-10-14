@@ -41,8 +41,10 @@ def create_backup(source_paths: list[str | Path], dest_dir: str | Path, *, appro
     dest = Path(dest_dir)
     if dest.exists() or dest.is_symlink():
         raise FileExistsError("backup destination already exists")
+    # Only enter cleanup after this invocation exclusively created the directory.
+    # A concurrent creator winning mkdir must retain its completed backup.
+    dest.mkdir(mode=0o700, parents=False)
     try:
-        dest.mkdir(mode=0o700, parents=False)
         os.chmod(dest, 0o700)
         files_dir = dest / "files"
         files_dir.mkdir(mode=0o700)
