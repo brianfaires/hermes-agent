@@ -1186,9 +1186,12 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # the session was not granted is rejected before any checkpoint,
         # hook, or dispatch fires.
         _ts_scope_block = None
+        visible_names = getattr(agent, "valid_tool_names", None)
+        if visible_names is not None and function_name not in visible_names:
+            _ts_scope_block = f"'{function_name}' is not available in this session."
         try:
             from tools import tool_search as _ts
-            if function_name == _ts.TOOL_CALL_NAME:
+            if function_name == _ts.TOOL_CALL_NAME and _ts_scope_block is None:
                 _underlying, _underlying_args, _err = _ts.resolve_underlying_call(function_args)
                 if not _err and _underlying:
                     if _underlying in _tool_search_scoped_names(agent):
@@ -1382,6 +1385,11 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                         pre_tool_block_checked=True,
                         skip_tool_request_middleware=True,
                         skip_tool_execution_middleware=True,
+                        enabled_tools=(
+                            list(agent.valid_tool_names) + [function_name]
+                            if function_name != tool_call.function.name and scope_block is None
+                            else None
+                        ),
                         tool_request_middleware_trace=list(middleware_trace),
                     )
 
@@ -2042,9 +2050,13 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         # rationale, including the scope gate (the unwrap dispatches the
         # underlying tool directly, so session toolset scope is enforced here).
         _ts_scope_block: Optional[str] = None
+        visible_names = getattr(agent, "valid_tool_names", None)
+        dispatch_tools = list(visible_names) if visible_names is not None else None
+        if visible_names is not None and function_name not in visible_names:
+            _ts_scope_block = f"'{function_name}' is not available in this session."
         try:
             from tools import tool_search as _ts
-            if function_name == _ts.TOOL_CALL_NAME:
+            if function_name == _ts.TOOL_CALL_NAME and _ts_scope_block is None:
                 _underlying, _underlying_args, _err = _ts.resolve_underlying_call(function_args)
                 if not _err and _underlying:
                     if _underlying in _tool_search_scoped_names(agent):
@@ -2067,6 +2079,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                         else:
                             function_name = _underlying
                             function_args = _underlying_args
+                            if dispatch_tools is not None:
+                                dispatch_tools.append(_underlying)
                     else:
                         _ts_scope_block = (
                             f"'{_underlying}' is not available in this session. "
@@ -2523,11 +2537,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                             turn_id=getattr(agent, "_current_turn_id", "") or "",
                             api_request_id=getattr(agent, "_current_api_request_id", "")
                             or "",
-                            enabled_tools=(
-                                list(agent.valid_tool_names)
-                                if agent.valid_tool_names
-                                else None
-                            ),
+                            enabled_tools=dispatch_tools,
                             skip_pre_tool_call_hook=True,
                             skip_tool_request_middleware=True,
                             skip_tool_execution_middleware=True,
@@ -2605,11 +2615,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                             turn_id=getattr(agent, "_current_turn_id", "") or "",
                             api_request_id=getattr(agent, "_current_api_request_id", "")
                             or "",
-                            enabled_tools=(
-                                list(agent.valid_tool_names)
-                                if agent.valid_tool_names
-                                else None
-                            ),
+                            enabled_tools=dispatch_tools,
                             skip_pre_tool_call_hook=True,
                             skip_tool_request_middleware=True,
                             skip_tool_execution_middleware=True,

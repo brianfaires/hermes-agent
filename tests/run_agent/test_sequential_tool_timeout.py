@@ -67,11 +67,11 @@ def _make_agent(tmp_path: Path) -> AIAgent:
                 {
                     "type": "function",
                     "function": {
-                        "name": "web_extract",
+                        "name": name,
                         "description": "test tool",
                         "parameters": {"type": "object", "properties": {}},
                     },
-                }
+                } for name in ("web_extract", "clarify")
             ],
         ),
         patch("run_agent.check_toolset_requirements", return_value={}),
