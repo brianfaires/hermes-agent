@@ -1,0 +1,532 @@
+{
+  "at": "2026-10-03T02:15:16.033219-07:00",
+  "identify": {
+    "ok": true,
+    "protocol": 1,
+    "result": {
+      "protocol": 1,
+      "kind": "hermes-gateway",
+      "pid": 2515257,
+      "start_time": 15533600,
+      "hermes_home": "/home/brian/.hermes",
+      "profile": "default",
+      "supervisor": "systemd",
+      "code_sha": "67bb76211b5e383150c53e289af1cf3091763b65",
+      "code_version": "0.21.0",
+      "served_profiles": [
+        "default",
+        "ang",
+        "ops"
+      ]
+    }
+  },
+  "status": {
+    "ok": true,
+    "protocol": 1,
+    "result": {
+      "pid": 2515257,
+      "kind": "hermes-gateway",
+      "argv": [
+        "/home/brian/.hermes/hermes-agent/hermes_cli/main.py",
+        "gateway",
+        "run"
+      ],
+      "start_time": 15533600,
+      "gateway_state": "running",
+      "exit_reason": null,
+      "restart_requested": false,
+      "active_agents": 0,
+      "platforms": {
+        "telegram": {
+          "state": "connected",
+          "error_code": null,
+          "error_message": null,
+          "updated_at": "2026-10-03T01:15:29.491588+00:00",
+          "writer_pid": 2515257,
+          "writer_start_time": 15533600
+        },
+        "feishu": {
+          "state": "connected",
+          "error_code": null,
+          "error_message": null,
+          "updated_at": "2026-08-04T09:01:23.752592+00:00"
+        },
+        "discord": {
+          "state": "connected",
+          "error_code": null,
+          "error_message": null,
+          "updated_at": "2026-10-03T01:15:29.470411+00:00",
+          "writer_pid": 2515257,
+          "writer_start_time": 15533600,
+          "needs_attention": false,
+          "retrying_since": null
+        },
+        "webhook": {
+          "state": "connected",
+          "error_code": null,
+          "error_message": null,
+          "updated_at": "2026-10-03T01:15:29.450723+00:00",
+          "writer_pid": 2515257,
+          "writer_start_time": 15533600
+        },
+        "ang:telegram": {
+          "state": "connected",
+          "error_code": null,
+          "error_message": null,
+          "updated_at": "2026-10-03T01:15:44.702226+00:00",
+          "writer_pid": 2515257,
+          "writer_start_time": 15533600
+        },
+        "ops:telegram": {
+          "state": "connected",
+          "error_code": null,
+          "error_message": null,
+          "updated_at": "2026-10-03T01:16:00.308438+00:00",
+          "writer_pid": 2515257,
+          "writer_start_time": 15533600
+        }
+      },
+      "updated_at": "2026-10-03T09:14:49.675104+00:00",
+      "served_profiles": [
+        "default",
+        "ang",
+        "ops"
+      ],
+      "code_sha": "67bb76211b5e383150c53e289af1cf3091763b65",
+      "code_version": "0.21.0",
+      "session_store": {
+        "status": "ok"
+      },
+      "connected_profiles": [
+        "ang",
+        "default",
+        "ops"
+      ],
+      "protocol": 1,
+      "answered_at": 1791018916.4203627,
+      "answering_pid": 2515257
+    }
+  },
+  "schedules": [
+    {
+      "home": "/home/brian/.hermes",
+      "id": "ded454c362a1",
+      "name": "daily-deliver-morning-brief",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 6 * * *",
+        "display": "30 6 * * *"
+      },
+      "next_run_at": "2026-10-03T06:30:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes",
+      "id": "64e931cbf691",
+      "name": "weekly-remind-take-out-trash",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 8 * * 1",
+        "display": "30 8 * * 1"
+      },
+      "next_run_at": "2026-10-05T08:30:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes",
+      "id": "4dcf6240c7cc",
+      "name": "daily-monitor-breaking-news",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 6,12,16,19,22 * * *",
+        "display": "15 6,12,16,19,22 * * *"
+      },
+      "next_run_at": "2026-10-03T06:15:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes",
+      "id": "94afd3e0a475",
+      "name": "daily-process-private-journal",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 0 * * *",
+        "display": "0 0 * * *"
+      },
+      "next_run_at": "2026-10-04T00:00:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes",
+      "id": "2e5538fee8b7",
+      "name": "daily-autonomous-work",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "10 8 * * *",
+        "display": "10 8 * * *"
+      },
+      "next_run_at": "2026-10-03T08:10:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ang",
+      "id": "549a749f3c1b",
+      "name": "daily-maintain-repository-history",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 3 * * *",
+        "display": "0 3 * * *"
+      },
+      "next_run_at": "2026-10-03T03:00:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "1175b4c0255d",
+      "name": "weekly-run-health-checks",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 5 * * 1",
+        "display": "30 5 * * 1"
+      },
+      "next_run_at": "2026-10-05T05:30:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "1ee5fd73d829",
+      "name": "daily-run-config-backup",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 4 * * *",
+        "display": "15 4 * * *"
+      },
+      "next_run_at": "2026-10-03T04:15:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "65391df82f91",
+      "name": "Full weekly backup",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 3 * * 1",
+        "display": "30 3 * * 1"
+      },
+      "next_run_at": "2026-10-05T03:30:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "7ea1651db531",
+      "name": "monthly-run-backup-drill",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "interval",
+        "minutes": 40320,
+        "display": "every 40320m"
+      },
+      "next_run_at": "2026-10-12T12:50:21.290946-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "a4700903c4df",
+      "name": "daily-run-hindsight-backup",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 4 * * *",
+        "display": "0 4 * * *"
+      },
+      "next_run_at": "2026-10-03T04:00:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "063f0aa6b6b9",
+      "name": "daily-run-langfuse-backup",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 4 * * *",
+        "display": "30 4 * * *"
+      },
+      "next_run_at": "2026-10-03T04:30:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "34da9b14328d",
+      "name": "daily-run-google-drive-backup",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 4 * * *",
+        "display": "45 4 * * *"
+      },
+      "next_run_at": "2026-10-03T04:45:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "1719c512f16d",
+      "name": "weekly-audit-skills",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 5 * * 2",
+        "display": "30 5 * * 2"
+      },
+      "next_run_at": "2026-10-06T05:30:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "a3d63233e193",
+      "name": "weekly-run-disk-cleanup",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 5 * * 1",
+        "display": "15 5 * * 1"
+      },
+      "next_run_at": "2026-10-05T05:15:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "9b74c287246f",
+      "name": "weekly-run-fallback-provider-audit",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 5 * * 2",
+        "display": "0 5 * * 2"
+      },
+      "next_run_at": "2026-10-06T05:00:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "053953dc3b2d",
+      "name": "hourly-run-ops-heartbeat",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 * * * *",
+        "display": "0 * * * *"
+      },
+      "next_run_at": "2026-10-03T03:00:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "a09dd521b5c6",
+      "name": "weekly-run-cron-job-audit",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 5 * * 2",
+        "display": "15 5 * * 2"
+      },
+      "next_run_at": "2026-10-06T05:15:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "629f4be36067",
+      "name": "daily-renew-gmail-watch",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 12 * * *",
+        "display": "0 12 * * *"
+      },
+      "next_run_at": "2026-10-03T12:00:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "017e7ccd56f5",
+      "name": "daily-monitor-security-news",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 22 * * *",
+        "display": "15 22 * * *"
+      },
+      "next_run_at": "2026-10-03T22:15:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "13c49ffa6cc0",
+      "name": "daily-run-security-audit-remediation",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 1 * * *",
+        "display": "30 1 * * *"
+      },
+      "next_run_at": "2026-10-04T01:30:00-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    },
+    {
+      "home": "/home/brian/.hermes/profiles/ops",
+      "id": "2594c79e6859",
+      "name": "every-1m-watch-hindsight-outage",
+      "enabled": true,
+      "state": "scheduled",
+      "schedule": {
+        "kind": "interval",
+        "minutes": 1,
+        "display": "every 1m"
+      },
+      "next_run_at": "2026-10-03T02:14:46.068038-07:00",
+      "last_status": "ok",
+      "fire_claim": null,
+      "run_claim": null
+    }
+  ],
+  "cron_claims": {
+    "/home/brian/.hermes": [],
+    "/home/brian/.hermes/profiles/ang": [],
+    "/home/brian/.hermes/profiles/ops": []
+  },
+  "board_active": {
+    "/home/brian/.hermes/kanban/boards/operations/kanban.db": [
+      {
+        "id": "t_cf932fc6",
+        "assignee": "ops",
+        "status": "running",
+        "current_run_id": 1088,
+        "worker_pid": 3761333,
+        "subscription_only": 1
+      }
+    ],
+    "/home/brian/.hermes/kanban/boards/engineering/kanban.db": [
+      {
+        "id": "t_e295ef27",
+        "assignee": "ang",
+        "status": "running",
+        "current_run_id": 29,
+        "worker_pid": 3750616,
+        "subscription_only": 1
+      }
+    ],
+    "/home/brian/.hermes/kanban.db": [],
+    "/home/brian/.hermes/kanban/boards/default/kanban.db": {
+      "legacy_non_task_db": true
+    }
+  },
+  "processes": [
+    {
+      "pid": 2771,
+      "command": "/home/brian/.pg0/installation/18.1.0/bin/postgres.icu70.bin -D /home/brian/.pg0/instances/hindsight-embed-hermes/data ",
+      "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hindsight-postgres.service"
+    },
+    {
+      "pid": 2515257,
+      "command": "/home/brian/.hermes/hermes-agent/.venv/bin/python -m hermes_cli.main gateway run ",
+      "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service"
+    },
+    {
+      "pid": 2518594,
+      "command": "/usr/bin/python3 /home/brian/.hermes/profiles/ops/scripts/web_provider_failover_watch.py ",
+      "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-web-failover-ops.service"
+    },
+    {
+      "pid": 3750616,
+      "command": "/home/brian/.hermes/hermes-agent/.venv/bin/python3 /home/brian/.local/bin/hermes -p ang --cli --accept-hooks --subscription-only -m gpt-6.1-sol --provider openai-codex --toolsets clarify,code_execution,computer_use,cronjob,delegation,file,image_gen,kanban,memory,session_search,skills,terminal,todo,tts,vision,web,x_search chat -q work kanban task t_e295ef27 -Q ",
+      "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service"
+    },
+    {
+      "pid": 3752213,
+      "command": "/home/brian/.hermes/hermes-agent/.venv/bin/python /tmp/hermes_kernel_jivsog06/hermes_kernel_runner.py ",
+      "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service"
+    },
+    {
+      "pid": 3761333,
+      "command": "/home/brian/.hermes/hermes-agent/.venv/bin/python3 /home/brian/.local/bin/hermes -p ops --cli --accept-hooks --subscription-only -m gpt-6.1-sol --provider openai-codex --toolsets clarify,code_execution,cronjob,delegation,file,gateway_restart,hindsight,kanban,session_search,skills,terminal,todo,tts,vision,web chat -q work kanban task t_cf932fc6 ",
+      "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service"
+    },
+    {
+      "pid": 3765282,
+      "command": "rg --files --sortr=modified -g * /home/brian/.hermes/kanban/boards ",
+      "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service"
+    }
+  ]
+}

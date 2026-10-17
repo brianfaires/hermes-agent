@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONPATH="/home/brian/.hermes/hermes-agent/.worktrees/t_e295ef27:/home/brian/.hermes/hermes-agent/.venv/lib/python3.11/site-packages:/home/brian/.hermes/profiles/ang/state/release-switches/hindsight-cron-20260930/test-venv/lib/python3.11/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+exec /home/brian/.hermes/hermes-agent/.venv/bin/python "$@"

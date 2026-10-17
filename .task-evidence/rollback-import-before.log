@@ -1,0 +1,6 @@
+tools.tts_text_normalize: /home/brian/.hermes/hermes-agent/.worktrees/t_e295ef27/tools/tts_text_normalize.py
+tools.tts_streaming: /home/brian/.hermes/hermes-agent/.worktrees/t_e295ef27/tools/tts_streaming.py
+tools.tts_tool: /home/brian/.hermes/hermes-agent/.worktrees/t_e295ef27/tools/tts_tool.py
+gateway.platforms.base: /home/brian/.hermes/hermes-agent/.worktrees/t_e295ef27/gateway/platforms/base.py
+gateway.streaming_tts_consumer: /home/brian/.hermes/hermes-agent/.worktrees/t_e295ef27/gateway/streaming_tts_consumer.py
+IMPORT_COMPATIBILITY_PASS

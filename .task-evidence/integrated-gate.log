@@ -1,0 +1,40 @@
+▶ no local venv — using Nix dev venv via HERMES_PYTHON: /home/brian/.hermes/hermes-agent/.worktrees/t_e295ef27/.task-evidence/test-python
+▶ running per-file parallel test suite via run_tests_parallel.py
+  (TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0; clean env)
+▶ pre-compiling bytecode cache
+▶ launching test runner
+Discovered 14 test files (~123 tests) under ['tests/tools/test_tts_attachment_text.py', 'tests/tools/test_tts_text_normalize.py', 'tests/tools/test_tts_prepare_spoken.py', 'tests/tools/test_tts_streaming.py', 'tests/tools/test_tts_streaming_e2e.py', 'tests/gateway/test_streaming_tts_consumer.py', 'tests/gateway/test_streaming_tts_gateway_regression.py', 'tests/gateway/test_base_auto_tts_output_format.py', 'tests/gateway/test_tts_media_routing.py', 'tests/gateway/test_media_extraction.py', 'tests/gateway/test_media_tag_cleanup.py', 'tests/gateway/test_media_tag_formatting_variants.py', 'tests/gateway/test_media_spaced_paths_and_history_dedupe.py', 'tests/hermes_cli/test_web_server_speak_stream.py']; running with -j 4
+[  3.3% |     4/~123 | ✓4 | ✗0] ✓ tests/gateway/test_media_tag_cleanup.py (4✓, 9.2s)
+[  4.9% |     6/~123 | ✓9 | ✗0] ✓ tests/gateway/test_base_auto_tts_output_format.py (5✓, 9.4s)
+[ 16.3% |    20/~123 | ✓24 | ✗ 0] ✓ tests/gateway/test_media_extraction.py (15✓, 11.2s)
+[ 22.0% |    27/~123 | ✓31 | ✗ 0] ✓ tests/gateway/test_media_spaced_paths_and_history_dedupe.py (7✓, 11.4s)
+[ 25.2% |    31/~123 | ✓35 | ✗ 0] ✓ tests/gateway/test_media_tag_formatting_variants.py (4✓, 6.1s)
+[ 26.0% |    32/~123 | ✓36 | ✗ 0] ✓ tests/gateway/test_streaming_tts_gateway_regression.py (1✓, 7.3s)
+[ 34.1% |    42/~123 | ✓46 | ✗ 0] ✓ tests/gateway/test_tts_media_routing.py (10✓, 9.7s)
+[ 47.2% |    58/~123 | ✓62 | ✗ 0] ✓ tests/gateway/test_streaming_tts_consumer.py (16✓, 14.1s)
+[ 57.7% |    71/~123 | ✓75 | ✗ 0] ✓ tests/tools/test_tts_prepare_spoken.py (13✓, 4.7s)
+[ 69.1% |    85/~123 | ✓122 | ✗  0] ✓ tests/tools/test_tts_attachment_text.py (47✓, 7.6s)
+[ 92.7% |   114/~123 | ✓122 | ✗  0] ✓ tests/tools/test_tts_streaming.py (1s, 3.9s)
+[ 94.3% |   116/~123 | ✓122 | ✗  0] ✓ tests/tools/test_tts_streaming_e2e.py (2s, 2.8s)
+[ 98.4% |   121/~123 | ✓127 | ✗  0] ✓ tests/hermes_cli/test_web_server_speak_stream.py (5✓, 13.9s)
+[100.0% |   123/~123 | ✓129 | ✗  0] ✓ tests/tools/test_tts_text_normalize.py (2✓, 4.1s)
+
+=== Summary: 14 files, 129 tests passed, 0 failed, 3 skipped (100% complete) in 30.2s (4 workers) ===
+  Durations cached to test_durations.json (14 files)
+
+=== Per-file subprocess time distribution ===
+  Files:   14
+  Total subprocess CPU-wall: 115.5s  (runner wall: 30.2s, parallelism: 4x)
+  P50: 9.22s  P90: 13.92s  P95: 14.10s  P99: 14.10s  Max: 14.10s
+  <1s: 0 files (0%)  <2s: 0 files (0%)
+  Top 10 slowest:
+     14.10s  tests/gateway/test_streaming_tts_consumer.py
+     13.92s  tests/hermes_cli/test_web_server_speak_stream.py
+     11.40s  tests/gateway/test_media_spaced_paths_and_history_dedupe.py
+     11.25s  tests/gateway/test_media_extraction.py
+      9.72s  tests/gateway/test_tts_media_routing.py
+      9.38s  tests/gateway/test_base_auto_tts_output_format.py
+      9.22s  tests/gateway/test_media_tag_cleanup.py
+      7.55s  tests/tools/test_tts_attachment_text.py
+      7.27s  tests/gateway/test_streaming_tts_gateway_regression.py
+      6.15s  tests/gateway/test_media_tag_formatting_variants.py
