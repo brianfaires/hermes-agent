@@ -14,16 +14,17 @@ This note is metadata maintenance under engineering/t_08c0dd35, not permission t
 
 ## State
 
-As of 2026-10-17T13:40:24-07:00.
+As of 2026-10-17T14:36:54.809263-07:00.
 
 - Classification: useful parked; source milestones qualified; UAT pending.
 - Original branch: `dev/discord-voice`.
 - Original tip: `c69d8a177f0173a79d74df82cd6f0cba393101ae`.
 - Original recovery tag: `archive/20261017/pre-reconciliation/dev/discord-voice` (local only; peels to original tip).
-- Intended current branch: `dev/hermes/voice/discord-conversation`.
+- Current branch: `dev/voice/discord-conversation`.
 - Evidence: docs/fork/DISCORD_VOICE_HANDOFF.md, DISCORD_VOICE_MILESTONES.md, DISCORD_VOICE_UAT.md at original tip.
 - Disposition rationale: Branch has explicit six-milestone source handoff, source review and unchecked human UAT; no evidence of obsolescence. Preserve published source tags and parked product intent.
-- This child adds only this branch note. Original feature, test and evidence bytes are unchanged.
+- Maintenance commits add and update only this branch note. Original feature, test and evidence bytes are unchanged.
+- Naming correction follows Brian's 2026-10-17 instruction on engineering/t_08c0dd35; prior naming and frozen tag annotations remain historical evidence, superseded by this note and manifest-v2.json.
 - Source state and deployment are separate: this maintenance performs no integration, deployment, restart, feature testing or live acceptance. Prior review/CI belongs to its recorded original SHA; it does not qualify this documentation child as an exact-SHA release candidate.
 - Existing manual, incident, privacy and release holds remain in force. Local-only evidence snapshots must not be published. No credential/config or remote changes are authorized here.
 
