@@ -1393,5 +1393,10 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
             if failure := primary_auth_failure_from_exc(primary_exc, resolve_requested_provider(requested),
                                                         runtime["provider"]):
                 runtime[RUNTIME_KEY] = failure
+            from agent.fallback_events import emit_fallback_activated
+            emit_fallback_activated(old_provider=requested or primary_exc.provider,
+                                    old_model=target_model, new_provider=runtime['provider'], new_model=model,
+                                    stage='runtime_resolution', reason='auth_resolution',
+                                    api_mode=runtime.get('api_mode', ''))
             return runtime, entry
         raise primary_exc
