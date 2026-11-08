@@ -2181,6 +2181,9 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        from hermes_cli.kanban_db_ci import ci_claim_guarded
+        if ci_claim_guarded(conn, task_id):
+            return None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
@@ -3554,14 +3557,46 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_scheduled_run_id: Optional[int] = None,
+    note: Optional[str] = None,
+    ci_result: Optional[dict] = None,
+    expected_ci_wait: Optional[dict] = None,
+) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+    when that is where it left off), closing any leaked run first. A fenced CI
+    observer names the parked run and never releases a held or re-parked card;
+    ``note`` is recorded as a system comment in the same transaction."""
     now = int(time.time())
     with write_txn(conn):
+        status = _task_status(conn, task_id)
+        if expected_scheduled_run_id is not None:
+            parked = conn.execute(
+                "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+                "ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if (
+                status != "scheduled"
+                or _has_sticky_block(conn, task_id)
+                or not parked
+                or parked[0] != int(expected_scheduled_run_id)
+            ):
+                return False
+        ci_resume = None
+        if expected_ci_wait is not None:
+            from hermes_cli.kanban_db_ci import matches_ci_wait
+            if not matches_ci_wait(conn, task_id, expected_scheduled_run_id, expected_ci_wait):
+                return False
+        if ci_result is not None:
+            from hermes_cli.kanban_db_ci import resume_binding
+            ci_resume = resume_binding(conn, task_id, expected_scheduled_run_id, ci_result)
         resume_status = (
             _resume_status_from_events(conn, task_id)
-            if _task_status(conn, task_id) == "blocked"
+            if status == "blocked"
             else "ready"
         )
         _reclaim_dangling_run(
@@ -3587,14 +3622,12 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
+        if note:
+            add_comment(conn, task_id, "system", note)
+        payload = {"status": new_status, "resume_status": resume_status}
+        if ci_resume is not None:
+            payload["ci_resume"] = ci_resume
+        _append_event(conn, task_id, "unblocked", payload if ci_resume or new_status != "ready" or resume_status != "ready" else None)
         return True
 
 
@@ -3860,16 +3893,6 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
         _delete_task_relations(conn, task_id)
     recompute_ready(conn)
     return True
-
-
-def schedule_task(
-    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None, comment_author: Optional[str] = None,
-) -> bool:
-    """Park a task, or refresh a parked reason without creating another attempt."""
-    from hermes_cli.kanban_db_schedule import schedule_task as _schedule_task
-    return _schedule_task(conn, task_id, reason=reason, expected_run_id=expected_run_id,
-                          comment_author=comment_author)
 
 
 # --- Worker context builder (what a spawned worker sees) ---
@@ -4176,6 +4199,7 @@ def current_run_started_ats(conn: sqlite3.Connection, task_ids: Iterable[str]) -
 
 
 # --- Split modules (imported at the tail: they import this module as ``_kb``) ---
+from hermes_cli.kanban_db_schedule import schedule_task
 from hermes_cli.kanban_db_boards import (
     _default_board_display_name,
     _dir_holds_board,
