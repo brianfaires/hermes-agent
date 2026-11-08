@@ -116,9 +116,13 @@ class GatewayInboundHooksMixin:
                         # Its observer closes the hooks using this exact event. Replacing it loses
                         # the process-local admission handle assigned after this hook returns.
                         _carry_replied_voice_answer(event, event, _new_text)
+                        # The stashed original command text predates the rewrite; a plugin must not see it.
+                        event.metadata.pop("original_command_text", None)
                         event.text = _new_text
                     else:
-                        rewritten = dataclasses.replace(event, text=_new_text)
+                        rewritten = dataclasses.replace(
+                            event, text=_new_text,
+                            metadata={k: v for k, v in event.metadata.items() if k != "original_command_text"})
                         carry_callback(event, rewritten)
                         rewritten._rewritten_from = event  # accept_interrupt reaches the adapter's event
                         _carry_replied_voice_answer(event, rewritten, _new_text)
@@ -319,7 +323,7 @@ class GatewayInboundHooksMixin:
         from hermes_cli.plugin_command_dispatch import invoke_plugin_command, plugin_command_args
         if args is None:
             user_args = plugin_command_args(
-                (event.get_command() or "").replace("_", "-"), event._command_text(), user_args,
+                (event.get_command() or "").replace("_", "-"), event.verbatim_command_text(), user_args,
             )
         from gateway.plugin_messages import bind_live_source
         from gateway.plugin_command_choice import chat_choices
