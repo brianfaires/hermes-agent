@@ -1068,6 +1068,9 @@ def _(rid, params: dict) -> dict:
             return dispatched
     if base:
         try:
+            from hermes_cli.plugin_command_dispatch import plugin_command_args
+            with _session_home_scope(session):
+                arg = plugin_command_args(base, params.get("command", ""), arg)
             plugin_output = _dispatch_plugin_in_profile_scope(base, arg, session, params.get("session_id", ""))
             if plugin_output is not None:
                 return _ok(rid, {"output": plugin_output or "(no output)"})
