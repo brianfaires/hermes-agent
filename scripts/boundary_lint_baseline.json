@@ -313,6 +313,7 @@
     "plugins/platforms/discord/adapter.py hermes_cli.lifecycle.has_hook": 1,
     "plugins/platforms/discord/adapter.py hermes_cli.model_picker_usage.picker_row_suffix": 1,
     "plugins/platforms/discord/adapter.py hermes_cli.model_selection_guards.combined_selection_warning": 1,
+    "plugins/platforms/discord/adapter.py hermes_cli.plugins.get_plugin_commands": 1,
     "plugins/platforms/discord/adapter.py hermes_cli.profiles.get_profile_dir": 2,
     "plugins/platforms/discord/adapter.py hermes_cli.providers.get_label": 2,
     "plugins/platforms/discord/adapter.py tools.approval.observe_gateway_settle": 1,
