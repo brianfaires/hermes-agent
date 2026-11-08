@@ -235,6 +235,23 @@ before that key existed runs PM's own Python (its `pyvenv.cfg` `home` is in
 PM's tool store). Neither is ever carried, and neither is an empty `uv venv`. Any other in-tree `venv/` or `.venv/` with Hermes
 installed is read, a developer venv built by hand with `uv` included.
 
+### Document helpers
+
+Install the declared document features before running maintained helpers:
+
+```bash
+hermes pm install --extra documents --extra documents-pdf
+scripts/run-in-hermes-env python /path/to/document-helper.py [args]
+```
+
+`documents` provides Word, Excel, PowerPoint and basic PDF libraries;
+`documents-pdf` adds PDF text extraction and rasterization, including PyMuPDF
+Markdown and table helpers with their pandas/tabulate dependencies. Default `all`
+installs and bundled builds omit both features. Explicit setup uses the existing
+application environment and preserves them as recorded extras. Maintained
+automation and audit scripts that read YAML use the optional `scripts` extra.
+Optional OCR engines and their model downloads are separate setup choices.
+
 ### Lazy-install policy
 
 `security.allow_lazy_installs` controls on-demand installation. Already installed
