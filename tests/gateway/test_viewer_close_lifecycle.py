@@ -104,8 +104,8 @@ async def test_a_viewer_new_resets_the_session_on_the_owner_after_finalize(tmp_p
     # Once, after finalize, with the gateway's own /new arguments (the next session is not open yet).
     assert calls == [('commit', route),
                      ('finalize', {'session_id': 'chat', 'platform': 'cli', 'reason': reason, 'session_key': route}),
-                     ('on_session_reset', {'session_id': None, 'reason': 'new_session', 'platform': 'cli',
-                                           'old_session_id': 'chat', 'new_session_id': None})]
+                     ('on_session_reset', {'session_key': route, 'session_id': None, 'reason': 'new_session',
+                                           'platform': 'cli', 'old_session_id': 'chat', 'new_session_id': None})]
 
 
 @pytest.mark.asyncio

@@ -40,7 +40,7 @@ class GatewaySessionEndMixin:
         finalize: a viewer's ``/new`` resets its conversation on the owner (gateway/session_viewer_close)."""
         def _call() -> None:
             from hermes_cli.lifecycle import invoke_hook
-            invoke_hook("on_session_reset", **kwargs)
+            invoke_hook("on_session_reset", session_key=session_key, **kwargs)
 
         try:
             await asyncio.wait_for(

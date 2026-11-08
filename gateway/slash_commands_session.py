@@ -261,13 +261,18 @@ class GatewaySessionCommandsMixin:
             await self.hooks.emit("session:end", dict(hook_payload))
             await self.hooks.emit("session:reset", dict(hook_payload))
 
-    async def _fire_plugin_session_reset(self, source: SessionSource, session_key: str, old_sid, new_sid) -> None:
+    async def _fire_plugin_session_reset(self, source: SessionSource, session_key: str, old_sid, new_sid,
+                                         event: MessageEvent | None = None) -> None:
         """Plugin ``on_session_reset`` for the session /new opened: off-loop, bounded, and under the
-        profile owning ``session_key`` (#151672), as the viewer-close /new path does."""
+        profile owning ``session_key`` (#151672), as the viewer-close /new path does. A command reset
+        also passes its ``message_id``, ``command_metadata`` and ``source`` for correlation."""
+        command = {} if event is None else {
+            "message_id": event.message_id, "command_metadata": dict(event.metadata or {}),
+            "source": source.to_dict()}
         await self._reset_session_off_loop(
             session_key=session_key, session_id=new_sid, reason="new_session",
             platform=source.platform.value if source.platform else "",
-            old_session_id=old_sid, new_session_id=new_sid)
+            old_session_id=old_sid, new_session_id=new_sid, **command)
 
     async def _handle_discard_command(self, event: MessageEvent) -> str:
         """``/discard``: drop this chat's turn lost in a gateway restart so its queue runs again."""
@@ -348,7 +353,7 @@ class GatewaySessionCommandsMixin:
                 logger.debug("Failed to rebind Telegram topic after /new", exc_info=True)
         _new_sid = new_entry.session_id if new_entry else None
         # Plugin on_session_reset hook (new session guaranteed to exist); best-effort.
-        await self._fire_plugin_session_reset(source, session_key, _old_sid, _new_sid)
+        await self._fire_plugin_session_reset(source, session_key, _old_sid, _new_sid, event)
         try:
             from hermes_cli.tips import get_random_tip
             _tip_line = t("gateway.reset.tip", tip=get_random_tip())
