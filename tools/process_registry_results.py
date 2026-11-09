@@ -53,12 +53,13 @@ def save_completed_result(session) -> None:
         return
     from agent.redact import redact_sensitive_text, redact_terminal_output
     from tools.process_registry import MAX_OUTPUT_CHARS
+    from tools.process_registry_output import retained_output
 
     with session._lock:
         record = {key: getattr(session, key) for key in _RESULT_FIELDS}
-        record["output"] = session.output_buffer[-MAX_OUTPUT_CHARS:]
-    # Live-output opt-out must not persist raw credentials in durable receipts.
-    record["output"] = redact_terminal_output(record["output"], record["command"], force=True)
+        record["output"] = retained_output(session, final=True)
+    # Live-output opt-out must not persist raw credentials in durable receipts; redact before the cut.
+    record["output"] = redact_terminal_output(record["output"], record["command"], force=True)[-MAX_OUTPUT_CHARS:]
     record["command"] = redact_sensitive_text(record["command"], code_file=True, force=True)
     directory = get_hermes_home() / "logs" / "process-results"
     try:

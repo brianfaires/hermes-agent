@@ -26,6 +26,7 @@ from tools.interrupt import consume_yield, is_interrupted, is_thread_interrupted
 from tools.environments.base_output import (
     ProcessHandle, _finalize_wait_result, _new_output_collector, _start_drain_thread,
 )
+from tools.environments.base_output_redaction import redacted_window
 from tools.environments.base_session_env import (
     _SHELL_ENV_NAME_RE, _SNAP_TMP_SUFFIX, _cwd_fallback_marker, _cwd_marker, _pipe_marker, _snapshot_bootstrap_script, _split_cwd_marker,
     _wrap_command_script,
@@ -616,7 +617,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     drain_stop.set()
                     drain_thread.join(timeout=1)
                     try:
-                        handed = yield_handler(proc, output.render())
+                        handed = yield_handler(proc, redacted_window(output))
                     except Exception:
                         logger.warning("yield-to-background handoff failed; continuing to wait", exc_info=True)
                         handed = None
@@ -665,7 +666,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         result = self._finalize_wait_result(output, rendered, proc.returncode)
         if stdin_errors := getattr(proc, "_hermes_stdin_errors", None):
             result["stdin_error"] = err = str(stdin_errors[0])
-            result["output"] = rendered + f"\n[stdin write failed: {err}]"
+            result["output"] += f"\n[stdin write failed: {err}]"
         return result
 
     _finalize_wait_result = staticmethod(_finalize_wait_result)
@@ -814,7 +815,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 self._force_kill_process(spawned)
             # The fallback line leads the stream; pulled out before capture so truncation can't cut it.
             output = _new_output_collector(
-                spawned, bounded_capture, control_marker=self._cwd_fallback_marker if allow_cwd_fallback else "")
+                spawned, bounded_capture, control_marker=self._cwd_fallback_marker if allow_cwd_fallback else "",
+                command=command)
             output_holder.append(output)
             try:
                 return self._wait_for_process(
