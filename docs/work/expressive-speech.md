@@ -67,7 +67,13 @@ after admission, credentials, receipt creation, and immediately before HTTP
 dispatch prevent work that has already expired from sending a request. Async
 HTTP receives cancellation on timeout; late output is rejected even when a
 transport suppresses cancellation and returns. Running-loop callers remain
-unchanged; the synchronous TTS path uses `asyncio.run` without a helper thread.
+unchanged. The synchronous TTS path owns a short-lived event loop and closes it
+without joining the DNS executor. Request and cancellation cleanup waits share
+the same absolute deadline; there is no background request loop. Pending requests
+are cancelled before closure, so a late DNS result cannot resume connect/POST.
+One worker handles the loop's resolver offloads. The process-wide slot stays held
+until their actual executor Futures finish, even when the asyncio waiters were
+cancelled. Saturated calls neither queue nor consume an execution receipt.
 
 Only one exact POST is permitted, with transport retries zero, redirects and
 environment trust disabled, and normal TLS verification. The request contains
@@ -95,9 +101,13 @@ host power/storage loss are not claimed. The cron ledger schema is untouched.
 Source-candidate limits, separate from owner metadata:
 
 - The deadline cancels async HTTP and rejects expired dispatch/results. It cannot
-  preempt a stalled synchronous filesystem/credential/TLS operation or a transport
-  that indefinitely suppresses cancellation. Therefore a strict wall-clock return
-  bound under those conditions is **not guaranteed**. No detached retry is used.
+  preempt synchronous filesystem/credential/TLS work or synchronous code in a
+  cancellation handler. A strict real-time wall-clock bound is **not guaranteed**.
+  Async cleanup cannot extend its wait past the remaining budget; exhausted
+  cleanup is stopped by loop closure. A resolver that never finishes keeps
+  annotation admission closed and may delay interpreter shutdown (standard
+  non-daemon executor threads). It cannot resume a request or accumulate more
+  resolver offloads. No detached retry is used.
 - Conservative boundaries and reserved cue headroom can decline otherwise valid
   scripts. There is no streaming annotation or verified `voice_mode_only` signal.
 - Offline mocks establish behavior, not actual protocol compatibility, provider
@@ -105,7 +115,31 @@ Source-candidate limits, separate from owner metadata:
 - Receipt accumulation is intentional until the owner defines retention. Removing
   receipts would remove the corresponding execution's at-most-once protection.
 
-## Next
+## Bounded R1 correction (2026-11-24)
+
+The confined real-transport regression reproduced `asyncio.run` waiting in
+`Runner.close` beyond the 45-second file limit, after finite synthetic DNS had
+released. The ordinary disabled control passed before that stall. R1 replaces
+only annotation loop/executor ownership; recipient, schema, provenance, receipts,
+public TTS, and renderer behavior are unchanged.
+
+The TTS command-provider docs, plugin pre/post-tool hook contracts, and tool
+runtime docs above were rechecked. Those extension points replace synthesis or
+surround dispatch; none changes teardown inside the existing annotation call.
+The regression runs that intended call through registry dispatch with the real
+HTTPX transport and synthetic DNS, so this bounded ownership correction belongs
+in the existing annotation module.
+
+New tests cover finite blocked DNS, immediate DNS failure, no socket connection
+after late successful resolution, admission retention/recovery, disabled mode,
+and bounded cancellation cleanup without logging discarded errors. All raw R1
+gates, commands/environments, exits, source snapshots, and before/after hashes
+are preserved under `.cache/r1/evidence/`. The first harness failure and both RED
+timeouts remain separate from GREEN. No live acceptance, commit, or independent
+review belongs to this round; Ang owns the next frozen-checkpoint review and
+runner-overlay removal.
+
+## Previous source checkpoints
 
 Final owner correction: a synthetic vendor exception that echoed the tagged
 script reproduced a result/log leak (`privacy-red`: three expected failures;
@@ -175,7 +209,8 @@ missing import, or bootstrap attempt was reported. Repository-wide lint/tool
 provisioning was not run under this confined runner-only authorization.
 
 Ang owns final reconciliation and native same-card review, including removal of
-the test-only runner overlay. The strict return-time limitation above remains a
-source-candidate gap for that reconciliation. Owner recipient/protocol metadata
+the test-only runner overlay. The synchronous return-time limitation above remains
+for that reconciliation. R1 corrects DNS executor shutdown separately.
+Owner recipient/protocol metadata
 remains a separate activation gate. Deployment, credentials, activation,
 acoustics, and receipt retention policy remain outside this coding round.
