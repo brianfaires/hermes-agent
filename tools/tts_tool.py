@@ -370,16 +370,18 @@ def _media_tag(paths: list[str], voice_compatible: bool) -> str:
     return f"[[audio_as_voice]]\n{media_tag}" if voice_compatible else media_tag
 
 
-def _tool_failure(prefix: str, provider: str, exc: BaseException) -> str:
-    """Log and wrap a synthesis failure as the standard error envelope (traceback except for config errors)."""
-    error_msg = f"{prefix} ({provider}): {exc}"
-    logger.error("%s", error_msg, exc_info=not isinstance(exc, ValueError))
+def _tool_failure(prefix: str, provider: str, exc: BaseException, *, private_script: bool = False) -> str:
+    """Wrap failures without exposing a private script echoed in a vendor exception."""
+    detail = "private audio request failed" if private_script else str(exc)
+    error_msg = f"{prefix} ({provider}): {detail}"
+    logger.error("%s", error_msg, exc_info=not private_script and not isinstance(exc, ValueError))
     return tool_error(error_msg, success=False)
 
 
 def _text_to_speech_single(
     text: str, file_str: str, *, provider: str, tts_config: dict[str, Any],
     command_provider_config: Optional[dict[str, Any]], want_opus: bool, instructions: Optional[str],
+    private_script: bool = False,
 ) -> str:
     """Synthesize one provider-safe chunk into *file_str*; returns the result envelope.
 
@@ -419,11 +421,11 @@ def _text_to_speech_single(
             "provider": provider, "voice_compatible": voice_compatible,
         }, ensure_ascii=False)
     except ValueError as e:
-        return _tool_failure("TTS configuration error", provider, e)
+        return _tool_failure("TTS configuration error", provider, e, private_script=private_script)
     except FileNotFoundError as e:
-        return _tool_failure("TTS dependency missing", provider, e)
+        return _tool_failure("TTS dependency missing", provider, e, private_script=private_script)
     except Exception as e:
-        return _tool_failure("TTS generation failed", provider, e)
+        return _tool_failure("TTS generation failed", provider, e, private_script=private_script)
 
 
 class _ChunkFailed(Exception):
@@ -505,11 +507,20 @@ def text_to_speech_tool(
         return error
     generated_artifacts: set[str] = set()
     final_paths: list[str] = []
+    private_kwargs: dict[str, bool] = {}
     try:
+        if len(chunks) == 1:
+            from tools.tts_audio_tags import annotate_single
+            annotated = annotate_single(
+                chunks[0], tts_config, provider=provider, max_length=max_len,
+                voice_override=voice_id, command_renderer=command_provider_config)
+            if annotated != chunks[0]:
+                private_kwargs["private_script"] = True
+            chunks = [annotated]
         encoded_paths, chunk_results = _synthesize_chunks(
             chunks, base_path, generated_artifacts, provider=provider, tts_config=tts_config,
             command_provider_config=command_provider_config, want_opus=want_opus,
-            instructions=instructions)
+            instructions=instructions, **private_kwargs)
         voice_compatible = bool(chunk_results) and all(bool(r.get("voice_compatible")) for r in chunk_results)
         delivery_base = base_path.with_suffix(Path(encoded_paths[0]).suffix)
         final_paths, combined_chunks = _build_audio_delivery_files(
