@@ -4,7 +4,10 @@
 relay boundary of ``agent.auxiliary_client`` — the funnel every auxiliary task (titling,
 compression, MoA advisors/aggregator, vision, approval, ...) shares, retries and fallbacks
 included — carrying the ``pre_api_request`` / ``post_api_request`` payload shape plus
-``aux_task``. They are deliberately DISTINCT events: the main-loop ``*_api_request`` events stay
+``aux_task``. ``dispatched_provider`` / ``dispatched_model`` add per-attempt route identity
+from the selected client/concrete attempt and wire model (None when unavailable); legacy
+``provider`` / ``model`` remain unchanged. Dispatch identity is not proof of successful
+response validation or a completed stream. They are deliberately DISTINCT events: the main-loop ``*_api_request`` events stay
 turn-scoped, so observability plugins keyed on turn identity never see auxiliary traffic unless
 they subscribe to these. Observer-only (returns ignored) and fail-open: a raising or hung
 callback is logged and the auxiliary call proceeds untouched.
@@ -100,7 +103,22 @@ class _AuxCallHooks:
         self.kwargs = kwargs
         self.started_at = time.time()
         self.base: dict[str, Any] = dict(_parent_turn_identity())
+        # Additive observer identity: legacy provider/model also name routing/Relay
+        # labels (notably "auto" on recovery rungs). Never use a prior attempt,
+        # expected route, response model or endpoint hostname as backend evidence.
+        from agent.auxiliary_client import _fallback_provider_from_label
+
+        selected = getattr(client, "_hermes_aux_effective_provider", None)
+        selected = selected if isinstance(selected, str) and selected.strip() else provider
+        dispatched_provider = _fallback_provider_from_label(selected).strip() if isinstance(selected, str) else ""
+        if dispatched_provider.lower() in {"", "auto", "unknown", "auxiliary", "default", "moa"}:
+            dispatched_provider = None
+        dispatched_model = kwargs.get("model")
+        if not isinstance(dispatched_model, str) or not dispatched_model.strip():
+            dispatched_model = None
         self.base.update(
+            dispatched_provider=dispatched_provider,
+            dispatched_model=dispatched_model,
             aux_task=aux_task,
             api_request_id=str(metadata.get("api_request_id") or ""),
             retry_count=int(metadata.get("retry_count") or 0),

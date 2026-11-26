@@ -63,6 +63,25 @@ def test_call_llm_emits_auxiliary_events_not_api_request_events(manager, aux_cli
     assert post["response"]["assistant_message"]["content"] == "A title"
 
 
+@pytest.mark.parametrize("task", ["title_generation", "approval"])
+def test_auto_attempt_reports_dispatched_route(manager, aux_client, monkeypatch, task):
+    """An auto label is not a backend; the actual client is independent evidence."""
+    monkeypatch.setattr("agent.auxiliary_client._resolve_task_provider_model",
+                        lambda *a, **k: ("auto", "mock-model", None, None, None))
+    aux_client._hermes_aux_effective_provider = "openrouter"
+    fired = []
+    for event in ("pre_auxiliary_call", "post_auxiliary_call"):
+        manager.register_hook(event, lambda _event=event, **kw: fired.append((_event, kw)))
+
+    response = call_llm(task=task, messages=[{"role": "user", "content": "hello"}])
+
+    assert response is aux_client.chat.completions.create.return_value
+    assert [event for event, _ in fired] == ["pre_auxiliary_call", "post_auxiliary_call"]
+    for _, payload in fired:
+        assert payload["dispatched_provider"] == "openrouter"
+        assert payload["dispatched_model"] == "mock-model"
+
+
 def test_raising_subscriber_does_not_break_the_auxiliary_call(manager, aux_client):
     def boom(**_kw):
         raise RuntimeError("observer exploded")
