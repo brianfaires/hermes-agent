@@ -4,6 +4,8 @@
 Behavior tests: tests/ci/test_required_results.py
 
 Input: the JSON ``toJSON(needs)`` of the all-checks-pass job on stdin.
+With ``--headless-tests``, the fork's headless Ubuntu suite must succeed even when
+the broad qualification jobs are inapplicable.
 Failures always fail the gate. A skipped or missing update/E2E consumer also
 fails whenever ``detect.outputs`` selects its lane. Other skips additionally
 fail in release mode unless the job is in :data:`EXCLUDED_JOBS` (the deferred
@@ -41,9 +43,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-# The deferred Desktop E2E: the only skip a strict run tolerates.
+# The deferred Desktop E2E, plus the fork's headless suite (broad runs skip it):
+# the only skips a strict run tolerates.
 DEFERRED_JOBS = ("e2e-desktop",)
-EXCLUDED_JOBS = frozenset(DEFERRED_JOBS)
+HEADLESS_ONLY_JOBS = ("headless-tests",)
+EXCLUDED_JOBS = frozenset((*DEFERRED_JOBS, *HEADLESS_ONLY_JOBS))
 
 NEEDS_JSON_OUTPUT = "needs-json"
 
@@ -63,6 +67,7 @@ _UPDATE_CONSUMER_LANES = {
 def evaluate_gate(
     needs: dict[str, dict[str, Any]] | None,
     release: bool = False,
+    headless: bool = False,
 ) -> dict[str, Any]:
     """Verdict for a ``needs`` context; see the module docstring.
 
@@ -75,6 +80,8 @@ def evaluate_gate(
     lanes = (entries.get("detect") or {}).get("outputs") or {}
     required = {job for job, keys in _UPDATE_CONSUMER_LANES.items()
                 if any(lanes.get(key) in ("true", True) for key in keys)}
+    if headless:
+        required.add("headless-tests")
     if not entries:
         failed.append("<no-needs>")
     failed.extend(required - entries.keys())
@@ -225,12 +232,14 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
         action="store_true",
         help="Pass a gate failed only by cancelled jobs when a newer duplicate run of the same head SHA is live.",
     )
+    parser.add_argument("--headless-tests", action="store_true",
+                        help="Require the fork's headless Ubuntu suite even when broad qualification is skipped.")
     args = parser.parse_args(argv)
     if args.release and args.allow_superseded:
         parser.error("--allow-superseded never applies to release runs")
 
     needs = json.load(sys.stdin)
-    verdict = evaluate_gate(needs, release=args.release)
+    verdict = evaluate_gate(needs, release=args.release, headless=args.headless_tests)
     compact = compact_results(needs)
 
     output_file = os.environ.get("GITHUB_OUTPUT")
@@ -253,7 +262,10 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
               "carries the required verdict")
         return 0
     if verdict["ok"]:
-        print("All checks passed" if args.release else "All checks passed (or were skipped)")
+        if args.headless_tests:
+            print("Headless Ubuntu tests passed; desktop/platform qualification was not requested")
+        else:
+            print("All checks passed" if args.release else "All checks passed (or were skipped)")
     return 0 if verdict["ok"] else 1
 
 
