@@ -23,20 +23,21 @@ directory; narrow readers require a complete pinned directory walk instead.
 
 # State
 
-Candidate implementation is committed at `6f3796206ef`; corrections remain
-uncommitted on that unchanged HEAD. Complete context reads now survive both budget
-stages, Kanban result backfill uses existing redactors, and secure reads pin real
-path components without opening `/`. Ordinary-directory swaps are also covered.
-On 2026-11-28 all correction tests passed after reproducing each defect RED.
-The final focused run passed 121 tests; one existing storage housekeeping test hit
-HomeIOguard on canonical `.git` state. Work stopped without retry or bypass.
-Targeted lint and whitespace checks passed. No live configuration or deployment.
+As of 2026-11-28, implementation and review corrections are committed on the
+feature branch. Complete context reads survive both budget stages, result backfill
+uses existing redactors, and secure reads pin real path components without opening
+`/`. Symlink and ordinary-directory swaps preserve the original inode.
+
+At source checkpoint `679308c267b`, the canonical runner completed 21 focused
+files: 307 passed, 0 failed, 1 host-specific skip. All 14 repository checks passed.
+Independent Standards and Spec review findings are closed by affected-behavior
+re-review. The final regression run used a same-commit disposable clone with
+external task scratch; no safety guards were bypassed. No live configuration,
+deployment or normal-day acceptance has occurred.
 
 # Next
 
-Ang must finish acceptance of the canonical-checkout-dependent storage regression
-in the approved validation environment. See task artifacts `correction-evidence.md`,
-`correction-commands.log`, and `correction-final-regressions.log` for evidence.
-Ang owns checkpoint commit, independent review, CI and acceptance. Ops owns later
-tool selection and document mapping, then pilot verification. Rollback: revert the
-source change and restore the prior tool selection through Ops.
+Finish exact-head PR CI, squash-merge to main and deploy with the release kit.
+Ops then maps approved documents, enables replacement tools and removes broad
+toolsets only after four-surface smoke checks, followed by a normal-day pilot.
+Rollback: revert the source PR and have Ops restore the prior tool selection.
