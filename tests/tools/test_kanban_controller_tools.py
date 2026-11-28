@@ -129,6 +129,38 @@ def test_edit_result_and_assignment_preserve_run_contracts(controller):
     assert edited["run"]["metadata"] == {"proof": True}
 
 
+@pytest.mark.parametrize("with_secret", [True, False])
+def test_edit_backfill_redacts_persisted_handoffs(controller, monkeypatch, with_secret):
+    from dataclasses import asdict
+    monkeypatch.setenv("HERMES_REDACT_SECRETS", "false")
+    secret = "gh" + "p_" + "Z" * 40
+    text = f"handoff {secret}" if with_secret else "plain handoff"
+    fields = {"result": f"result: {text}", "summary": f"summary: {text}",
+              "metadata": {"nested": [text], "plain": "unchanged"}}
+    tid = call("kanban_create", title="backfill", board=controller, assignee="builder")["task_id"]
+    with connect_closing(board=controller) as conn:
+        kb.claim_task(conn, tid)
+        assert kb.complete_task(conn, tid, result="original")
+    edited = call("kanban_edit", task_id=tid, board=controller, **fields)
+    assert edited.get("ok"), edited
+    with connect_closing(board=controller) as conn:
+        task = kb.get_task(conn, tid)
+        run = kb.latest_run(conn, tid)
+        events = kb.list_events(conn, tid)
+    for record in (task, run, *events):
+        assert secret not in json.dumps(asdict(record))
+    assert task.result == edited["task"]["result"]
+    assert run.summary == edited["run"]["summary"]
+    assert run.metadata == edited["run"]["metadata"]
+    assert run.metadata["plain"] == "unchanged"
+    summary_event = next(event for event in reversed(events) if event.kind == "edited")
+    assert summary_event.payload["summary"] == run.summary
+    if not with_secret:
+        assert task.result == fields["result"]
+        assert run.summary == fields["summary"]
+        assert run.metadata == fields["metadata"]
+
+
 def test_subscription_preserves_owner_cursor_route_and_inheritance(controller):
     from gateway.session_context import set_session_vars, clear_session_vars
     from hermes_cli import kanban_db_notify as notify

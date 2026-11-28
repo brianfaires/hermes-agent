@@ -76,6 +76,11 @@ def _edit(kb, conn, tid, args):
               "summary and metadata require result")
     fields = {k: args[k] for k in ("title", "body", "priority", "result", "summary", "metadata")
               if k in args}
+    for key in ("result", "summary"):
+        if key in fields:
+            fields[key] = kt._redact_opt(fields[key])
+    if isinstance(fields.get("metadata"), dict):
+        fields["metadata"] = kt._redact_metadata(fields["metadata"]) or fields["metadata"]
     kt._check(kb.edit_task(conn, tid, **fields, board=args.get("board")),
               "nothing edited; result backfill requires a done task")
     return _landed(kb, conn, tid)
