@@ -394,12 +394,12 @@ KANBAN_CREATE_SCHEMA = _schema(
     ),
     {
         "title": _prop("string", "Short task title (required)."),
-        "assignee": _prop("string", (
-                "Profile name that should execute this task "
-                "(e.g. 'researcher-a', 'reviewer', 'writer'). "
-                "Required — tasks without an assignee are never "
-                "dispatched."
-        )),
+        "assignee": {
+            "type": ["string", "null"],
+            "description": "Executing profile. Non-worker controllers may omit or pass null "
+                           "for an unassigned request. Dispatched workers must name a profile. "
+                           "This does not change the board's default-assignee dispatch policy.",
+        },
         "body": _prop("string", (
                 "Opening post: full spec, acceptance criteria, "
                 "links. The assigned worker reads this as part of "
@@ -517,7 +517,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "to a different one. Requires 'model'."
         )),
     },
-    ["title", "assignee"],
+    ["title"],
 )
 
 KANBAN_UNBLOCK_SCHEMA = _schema(

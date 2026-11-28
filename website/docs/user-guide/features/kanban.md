@@ -471,9 +471,39 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_attach` | Attach a file to a task by passing its bytes inline (base64); stored under the task's attachments dir (25 MB cap). | file bytes + name |
 | `kanban_attach_url` | Attach a file to a task by URL. | `url` |
 | `kanban_attachments` | List a task's attachments. | — |
-| `kanban_create` | (Orchestrators) fan out into child tasks with an `assignee`, optional `parents`, `skills`, etc. Returns `gated: true` + `gated_by` when an open parent parked the new card in `todo`. | `title`, `assignee` |
+| `kanban_create` | Create requests or child tasks with optional `parents`, `skills`, etc. Non-worker controllers may omit `assignee` or pass null; dispatched workers must supply it. Returns `gated: true` + `gated_by` when an open parent parks the card in `todo`. | `title`; workers also require `assignee` |
 | `kanban_link` | (Orchestrators) add a `parent_id → child_id` dependency edge after the fact. Returns `gated: true` when the child was `ready` and got demoted back to `todo` because the parent is not done — the child will only run after the parent completes. Refused with `child is already running` when the child is already claimed — an edge added after the claim cannot serialise the run (a worker may still link its *own* running card ahead of a `kind=dependency` block). | `parent_id`, `child_id` |
 | `kanban_unblock` | (Orchestrators) restore a blocked task to its source phase (`review` or `ready`), or `todo` while a parent remains open. | `task_id` |
+| `kanban_edit` | Controller: edit title/body/priority; result backfill requires `done`, and summary/metadata require result. | `task_id` |
+| `kanban_assign` | Controller: assign, reassign, or unassign. Refuses claimed running tasks; never reclaims. | `task_id`, nullable `profile` |
+| `kanban_promote` | Controller: promote todo/blocked to ready, optionally dry-run. Unfinished parents still prevent promotion. | `task_id` |
+| `kanban_archive` | Controller: archive one task. A running worker is terminated and its run closed; workspace cleanup and dependency release use existing kernel semantics. | `task_id` |
+| `kanban_notify_subscribe` | Controller: subscribe an approved native conversation route; return the persisted row. | `task_id`, `platform`, `chat_id` |
+| `kanban_specify` | Controller: expand one triage task using the configured auxiliary specifier. Returns outcome and actual status, which may already be ready. | `task_id` |
+| `kanban_diagnostics` | Controller: read suggestions for one task or up to 50 board tasks (maximum 200). Optional severity floor; reports truncation. No actions execute. | — |
+
+These controller operations use the existing `kanban` opt-in. They run in native
+non-worker conversations and reject dispatched workers and delegated children,
+including direct handler dispatch. Each accepts an optional explicit `board` and
+rejects unknown arguments. Board scope includes indirect connections and cleanup
+without changing the persisted current-board selection. Archive is single-task
+only: no force, purge, or sweep. Workspace cleanup retains handoff artifacts while
+children remain active and preserves unmanaged directories and unmerged work.
+
+`kanban_notify_subscribe` accepts `thread_id`, `chat_type`, `parent_chat_id`,
+`guild_id`, and `scope_id` from native conversation provenance or an approved
+subscription. Do not invent routes. Optional `notifier_profile` selects the
+delivery routing owner, defaulting to the calling profile; it never changes author
+identity or takes ownership from a persisted subscription. `delivery_mode` accepts
+`notify`, `notify+wake`, or `wake`. Omitting it preserves the existing mode.
+Resubscription preserves the cursor and merges supplied route anchors. Children
+inherit subscriptions; normal request trees need no detach/re-attach workflow.
+Subscribing does not send a message.
+
+Unassigned controller creation preserves auto-subscription and idempotency. It
+does not alter `kanban.default_assignee` or dispatcher policy. Controllers that
+also need approved documents or persisted output can enable the separate
+[narrow context readers](context-read.md) without general file access.
 
 A typical worker turn looks like:
 
