@@ -1005,3 +1005,24 @@ def test_read_only_lagging_store_gets_a_permissions_message(tmp_path):
     assert "nothing was changed" in detail
     assert "restart" not in detail.lower()
     assert _file_state(path) == before
+
+
+def test_budget_interrupt_during_begin_is_a_retryable_browse_refusal(tmp_path):
+    """SQLite may deliver the deadline interrupt at BEGIN rather than later DDL."""
+    from persistence.sqlite.admin import _reconcile as reconcile
+
+    path = _pre_merge_store(tmp_path / 'state.db')
+    before = path.read_bytes()
+    budget = reconcile._Budget(60)
+
+    def expire_at_begin(conn):
+        def statement(sql):
+            if sql == 'BEGIN IMMEDIATE':
+                budget.expired = True
+        conn.set_trace_callback(statement)
+        conn.set_progress_handler(lambda: int(budget.expired), 1)
+
+    budget.arm = expire_at_begin
+    with pytest.raises(reconcile.BrowseBudgetExceeded):
+        reconcile._apply_additive_schema(path, budget)
+    assert path.read_bytes() == before
