@@ -33,18 +33,40 @@ merge a PR or push a branch.
 A local OS operator is trusted to run an **attended provisioning ceremony**, but
 is not inferred to be Brian. After reviewed release, the authorized provisioner:
 
+0. Runs `hermes skills proposal principal-inspect CATEGORY/SKILL` privately to
+   check persisted registration first. Stop on an unexpected existing principal;
+   inspection never overwrites, enrolls or revokes one.
 1. Runs `hermes skills proposal enroll-start CATEGORY/SKILL` for the approved
    owner/skill scope. The capture challenge expires after 15 minutes.
 2. Brian sends `/skills proposal register IDENTIFIER` in the intended native
    Telegram private conversation. Forwarded, edited, bot, relay and routed-to-a-
-   different-home events are refused. The native response gives a candidate
-   fingerprint, not an identity inferred from environment/model text.
-3. Brian confirms that exact capture from the same authenticated account with
-   `/skills proposal confirm IDENTIFIER CANDIDATE_DIGEST`.
-4. The authorized provisioner **independently verifies Brian's confirmation and
-   exact capture** before running
+   different-home events are refused. The private native response displays the
+   **actual captured numeric user/chat IDs, runtime profile, transport/runtime
+   homes and route**, exact target and capture message reference alongside the
+   candidate fingerprint. These are authenticated SDK values, not an inferred
+   account name. Connector credentials/fingerprints are not displayed.
+3. Brian checks that displayed identity and scope, then confirms that exact capture
+   from the same authenticated account with
+   `/skills proposal confirm IDENTIFIER CANDIDATE_DIGEST`. The response repeats
+   the captured identity and distinct capture/confirmation message references.
+4. The authorized provisioner independently reads
+   `hermes skills proposal enroll-inspect CATEGORY/SKILL IDENTIFIER` and
+   **verifies Brian's attendance, exact capture and distinct confirmation** before
+   running
    `hermes skills proposal enroll-finish IDENTIFIER CANDIDATE_DIGEST --attended-confirmation`.
    The flag records the provisioner's assertion; it is not proof of human presence.
+5. Independently read `hermes skills proposal principal-inspect CATEGORY/SKILL`
+   again and compare the persisted scoped principal, identity, candidate digest
+   and capture/confirmation references. Finish acknowledgment alone is not readback.
+
+These read commands require the existing exact-home native owner/operator authority,
+not just a normal session reader. Keep their identity/message-ID output in the
+intended private ceremony/operator channel, **never ordinary board/evidence exports**.
+No caller-supplied identity, home, approval, receipt or credential is accepted.
+Missing principal is explicit `registered: false`; a missing enrollment refuses.
+An expired enrollment is shown as `expired: true`, not extended or made usable.
+Malformed records, wrong owner/skill/path/home and changed connector routes fail
+closed. There is no enrollment listing, broad identity dump or read-as-authorization.
 
 This registration is one-time, owner/home/repository/skill/path scoped. It grants
 no generic admin rights and approves no proposed content. State is stored by the
@@ -114,6 +136,30 @@ Content, target, base, head, mode, connector or PR changes invalidate the affect
 authorization. Reconcile the proposal, refreeze and obtain new exact approval.
 Unreadable/missing locks or malformed/missing receipts fail closed. Do not
 substitute another writer or relax settings after a refusal.
+
+## Private persisted receipt readback
+
+After approval, apply and reconciliation, independently run:
+
+```text
+hermes skills proposal receipts CATEGORY/SKILL MANIFEST_DIGEST
+```
+
+This is a nonmutating, single-snapshot read of the exact immutable manifest and
+its persisted approval, replacement intent, application and reconciliation chain.
+It binds the target/owner/path, full base/head, pre/post SHA-256, PR URL, captured
+principal digest, actual approval identity/message/time, destination inode and
+reconciliation completion/index hashes. Missing stages are `null`, never inferred
+success. Inconsistent or malformed bindings refuse; inspection never creates a
+receipt, repairs a partial operation, applies content or changes approval rights.
+
+Receipt inspection does **not** query GitHub or rerun current apply eligibility:
+a historical receipt remains readable after its PR closes or local reconciliation
+advances the base. It still verifies exact owner/home/skill/path and current native
+connector binding. `readback_only: true` is not evidence of current filesystem,
+remote publication or runtime acceptance; separately verify the exact installed
+bytes and lock, scoped Git publication and fresh skill load. Do not paste private
+approval identity/message output into ordinary evidence exports.
 
 ## Git reconciliation, remote publication and use
 

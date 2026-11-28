@@ -19,6 +19,13 @@ def build_parser(subparsers):
         operation.add_argument('digest', help='Exact frozen manifest SHA-256')
     start = actions.add_parser('enroll-start', help='Start an attended native principal registration ceremony')
     start.add_argument('skill')
+    for action in ('enroll-inspect', 'principal-inspect', 'receipts'):
+        read = actions.add_parser(action, help='Private native owner readback only; not authorization')
+        read.add_argument('skill', help='Exact skills-relative scope; keep identity output private')
+        if action == 'enroll-inspect':
+            read.add_argument('identifier')
+        if action == 'receipts':
+            read.add_argument('digest', help='Exact frozen manifest SHA-256')
     finish = actions.add_parser('enroll-finish', help='Finish only after independent attended confirmation')
     finish.add_argument('identifier')
     finish.add_argument('digest', help='Exact captured identity fingerprint confirmed in native Telegram')
