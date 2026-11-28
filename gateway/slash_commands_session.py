@@ -269,10 +269,13 @@ class GatewaySessionCommandsMixin:
         command = {} if event is None else {
             "message_id": event.message_id, "command_metadata": dict(event.metadata or {}),
             "source": source.to_dict()}
-        await self._reset_session_off_loop(
-            session_key=session_key, session_id=new_sid, reason="new_session",
-            platform=source.platform.value if source.platform else "",
-            old_session_id=old_sid, new_session_id=new_sid, **command)
+        from gateway.session_reset_followup import reset_followup_scope
+        # The off-loop hook runs in a copy of this context, so the lease reaches it.
+        with reset_followup_scope(self, event, session_key, new_sid) if event is not None else contextlib.nullcontext():
+            await self._reset_session_off_loop(
+                session_key=session_key, session_id=new_sid, reason="new_session",
+                platform=source.platform.value if source.platform else "",
+                old_session_id=old_sid, new_session_id=new_sid, **command)
 
     async def _handle_discard_command(self, event: MessageEvent) -> str:
         """``/discard``: drop this chat's turn lost in a gateway restart so its queue runs again."""

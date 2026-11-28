@@ -542,7 +542,10 @@ def snapshot_automation(authority, adapter, event, identity):
         return snapshot_local_automation(authority, adapter, event, identity, entry)
     from gateway.session_envelope import restore_native
     owner = authority.logical_owner(entry.session_id)
-    envelope = wake_route_envelope(authority, entry, event.metadata.get('requester_user_id'))
+    # A reset follow-up borrows its command's proof (gateway/session_reset_followup.py), else the
+    # route's (or its reset predecessor's) last committed human turn.
+    from gateway.session_reset_followup import lent_envelope
+    envelope = lent_envelope(event) or wake_route_envelope(authority, entry, event.metadata.get('requester_user_id'))
     if envelope is None:
         raise AuthorityRefusal('not_found')
     # Persisted origins deliberately omit relay trust. Borrow only an exact
