@@ -150,7 +150,10 @@ def _receipt_chain(service, skill, fingerprint, values):
 def _application_chain(fingerprint, manifest, approval, intent, applied, reconciled):
     if intent is not None:
         _keys(intent, ('post_identity',))
-        _require(approval is not None and _inode(intent['post_identity']), 'invalid_state')
+        _require(approval is not None and _inode(intent['post_identity'])
+                 and _inode(manifest['file_identity'])
+                 and intent['post_identity'][0] == manifest['file_identity'][0]
+                 and intent['post_identity'][2] == manifest['file_identity'][2], 'invalid_state')
     if applied is not None:
         _keys(applied, ('applied', 'manifest_sha256', 'post_identity'))
         _require(intent is not None and applied['applied'] is True and applied['manifest_sha256'] == fingerprint

@@ -51,6 +51,27 @@ async def test_corrupt_readback_fails_closed(workflow, corruption):
     assert records(case) == before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('component', [0, 2])
+async def test_receipt_inspection_rejects_identity_inconsistent_with_frozen_manifest(workflow, component):
+    from gateway.locked_skill_proposals import _read, _save
+    from hermes_state_runtime import RuntimeStoreError
+    case = workflow
+    case.native(['approve', case.fingerprint])
+    case.service.apply(case.fingerprint)
+    case.service.reconcile(case.fingerprint)
+    def damage(conn):
+        for kind in ('intent', 'application'):
+            record = _read(conn, kind + ':' + case.fingerprint)
+            record['post_identity'][component] ^= 0o111
+            _save(conn, kind + ':' + case.fingerprint, record)
+    case.service.db._execute_write(damage)
+    before = records(case)
+    with pytest.raises(RuntimeStoreError, match='invalid_state'):
+        await inspect(case, 'receipts', digest=case.fingerprint)
+    assert records(case) == before
+
+
 def test_missing_and_expired_enrollment_read_is_not_a_write_or_extension(owned, monkeypatch):
     from gateway.locked_skill_proposals import Proposals
     from gateway.locked_skill_inspect import inspect
