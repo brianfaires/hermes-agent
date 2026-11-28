@@ -5449,7 +5449,7 @@ export interface CanonicalBotCancelResult {
   receipt_status: string
 }
 export interface SkillProposalParams {
-  operation: 'prepare' | 'freeze' | 'show' | 'apply' | 'reconcile' | 'enroll-start' | 'enroll-finish'
+  operation: 'prepare' | 'freeze' | 'show' | 'apply' | 'reconcile' | 'enroll-start' | 'enroll-finish' | 'enroll-inspect' | 'principal-inspect' | 'receipts'
   skill?: string | null
   destination?: string | null
   identifier?: string | null

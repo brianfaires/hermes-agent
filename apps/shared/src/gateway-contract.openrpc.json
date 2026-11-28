@@ -42144,7 +42144,10 @@
               "apply",
               "reconcile",
               "enroll-start",
-              "enroll-finish"
+              "enroll-finish",
+              "enroll-inspect",
+              "principal-inspect",
+              "receipts"
             ],
             "title": "Operation",
             "type": "string"

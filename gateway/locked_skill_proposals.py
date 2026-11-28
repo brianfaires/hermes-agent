@@ -111,7 +111,8 @@ class Proposals:
         _require('candidate_digest' not in record or record['candidate_digest'] == fingerprint, 'candidate_changed')
         record.update(candidate=candidate, candidate_digest=fingerprint, capture_message=message)
         _save(conn, 'enrollment:' + args[0], record)
-        return {'candidate_digest': fingerprint, 'captured': True}
+        from gateway.locked_skill_inspect import capture_display
+        return {'candidate_digest': fingerprint, 'captured': True, **capture_display(record)}
 
     def _confirm(self, conn, args, identity, message):
         _require(len(args) == 2, 'invalid_params')
@@ -121,7 +122,9 @@ class Proposals:
                  and record['capture_message'] != message, 'candidate_changed')
         record['confirmation_message'] = message
         _save(conn, 'enrollment:' + args[0], record)
-        return {'candidate_digest': args[1], 'confirmed': True}
+        from gateway.locked_skill_inspect import capture_display
+        return {'candidate_digest': args[1], 'confirmed': True, **capture_display(record),
+                'confirmation_message': message}
 
     def enrollment_finish(self, identifier, fingerprint):
         def write(conn):

@@ -6,7 +6,8 @@ from .registry import canonical_method
 
 
 class SkillProposalParams(Params):
-    operation: Literal['prepare', 'freeze', 'show', 'apply', 'reconcile', 'enroll-start', 'enroll-finish']
+    operation: Literal['prepare', 'freeze', 'show', 'apply', 'reconcile', 'enroll-start', 'enroll-finish',
+                       'enroll-inspect', 'principal-inspect', 'receipts']
     skill: str | None = None
     destination: str | None = None
     identifier: str | None = None
