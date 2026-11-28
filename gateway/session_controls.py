@@ -316,6 +316,8 @@ class AuthorityConnection:
         handlers.update(onboarding_handlers(self))
         from gateway.session_stored_reads import handlers as stored_read_handlers
         handlers.update(stored_read_handlers(self))
+        from gateway.locked_skill_endpoints import handlers as proposal_handlers
+        handlers.update(proposal_handlers(self))
         return handlers
 
     async def dispatch(self, request):
