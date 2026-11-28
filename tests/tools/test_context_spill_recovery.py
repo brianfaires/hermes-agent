@@ -30,6 +30,7 @@ def test_aggregate_spills_keep_narrow_recovery_and_legacy_marker(tmp_path, multi
     leaf = Path(extract_persisted_path(result))
     assert leaf.read_text(encoding="utf-8") == content
     page = json.loads(registry.dispatch("read_spillover", {"result_id": leaf.name}))
+    assert "error" not in page, page
     assert content.startswith(page["content"]) and not page["eof"]
 
 

@@ -93,7 +93,8 @@ def test_readers_reject_symlinks_and_special_files(reader, kind):
     assert "error" in call("read_spillover", result_id="item.txt")
 
 
-def test_directory_swap_cannot_redirect_a_named_read(reader, monkeypatch):
+@pytest.mark.parametrize("replacement", ["symlink", "directory"])
+def test_directory_swap_cannot_redirect_a_named_read(reader, monkeypatch, replacement):
     trusted, moved, outside = (reader / name for name in ("trusted", "moved", "outside"))
     trusted.mkdir()
     outside.mkdir()
@@ -106,11 +107,43 @@ def test_directory_swap_cannot_redirect_a_named_read(reader, monkeypatch):
         fd = guarded_open(path, flags, *args, **kwargs)
         if path == "trusted":
             trusted.rename(moved)
-            trusted.symlink_to(outside, target_is_directory=True)
+            if replacement == "symlink":
+                trusted.symlink_to(outside, target_is_directory=True)
+            else:
+                outside.rename(trusted)
         return fd
 
     monkeypatch.setattr(os, "open", swap_after_open)
-    assert call("read_named_context", name="guide")["content"] == "authorized"
+    result = call("read_named_context", name="guide")
+    assert result.get("content") == "authorized", result
+
+
+def test_readers_work_when_filesystem_root_cannot_be_opened(reader, monkeypatch):
+    from tools.tool_result_storage import get_spillover_dir
+    root = get_spillover_dir()
+    root.mkdir(parents=True)
+    leaf = root / "item.txt"
+    leaf.write_text("authorized")
+    save_config({"context_read": {"documents": {"guide": str(leaf)}}})
+    guarded_open = os.open
+
+    def deny_root(path, flags, *args, **kwargs):
+        if os.fspath(path) == leaf.anchor:
+            raise PermissionError("filesystem root cannot be opened")
+        return guarded_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_root)
+    for tool, args in (("read_named_context", {"name": "guide"}),
+                       ("read_spillover", {"result_id": leaf.name})):
+        result = call(tool, **args)
+        assert result.get("content") == "authorized", result
+
+
+@pytest.mark.parametrize("path", ["/", "/home/../guide.txt"])
+def test_named_documents_reject_root_and_traversal(reader, path):
+    save_config({"context_read": {"documents": {"guide": path}}})
+    result = call("read_named_context", name="guide")
+    assert "absolute path without traversal" in result.get("error", ""), result
 
 
 def test_document_cap_is_bytes_and_never_returns_a_partial_document(reader):

@@ -28,6 +28,7 @@ SPILLOVER_SUBDIR = "cache/spillover"
 # retention window — see _spillover_retention_hours().
 SPILLOVER_MAX_AGE_HOURS = 24
 _BUDGET_TOOL_NAME = "__budget_enforcement__"
+_PERSISTENCE_EXEMPT_TOOLS = frozenset({"read_named_context", "read_spillover"})
 # The exact key set tools/mcp_tool_handlers.py::_render_call_tool_result emits. A JSON object whose
 # keys stay inside this set is that handler's own envelope, never an arbitrary tool's JSON payload.
 _MCP_ENVELOPE_KEYS = frozenset({"result", "structuredContent", "_meta"})
@@ -403,9 +404,9 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     """Layer 2: persist an oversized result, return preview + path. ``threshold`` overrides
     ``config.resolve_threshold(tool_name)``; falls back to inline truncation when no write
     location succeeds."""
-    if tool_name == "read_spillover":
-        # Already byte-bounded recovery pages must not become new archives,
-        # even when an operator lowers per-tool persistence thresholds.
+    if tool_name in _PERSISTENCE_EXEMPT_TOOLS:
+        # Complete named documents and bounded recovery pages must stay inline,
+        # even when an operator lowers persistence thresholds.
         return content
     if threshold is None:
         threshold = config.resolve_threshold(tool_name)
@@ -473,12 +474,15 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
                         config: BudgetConfig = DEFAULT_BUDGET) -> list[dict]:
     """Layer 3: persist the largest non-persisted results first until the turn's aggregate is
     under budget. Mutates the list in-place and returns it. A multimodal result (part list) counts its
-    text characters and spills its largest text part; its images stay inline."""
+    text characters and spills its largest text part; its images stay inline.
+    Complete context reads remain inline even if they exceed the aggregate budget."""
     sizes = [_content_text_size(msg.get("content", "")) for msg in tool_messages]
     total_size = sum(sizes)
     candidates = [(i, size) for i, size in enumerate(sizes)
-                  if isinstance(tool_messages[i].get("content"), list)
-                  or PERSISTED_OUTPUT_TAG not in tool_messages[i].get("content", "")]
+                  if (tool_messages[i].get("tool_name") or tool_messages[i].get("name"))
+                  not in _PERSISTENCE_EXEMPT_TOOLS
+                  and (isinstance(tool_messages[i].get("content"), list)
+                       or PERSISTED_OUTPUT_TAG not in tool_messages[i].get("content", ""))]
     if total_size <= config.turn_budget:
         return tool_messages
     for idx, size in sorted(candidates, key=lambda x: x[1], reverse=True):

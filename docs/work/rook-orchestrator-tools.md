@@ -23,18 +23,20 @@ directory; narrow readers require a complete pinned directory walk instead.
 
 # State
 
-Implementation is uncommitted. All 51 new feature tests passed through the canonical
-runner. Focused existing regressions are incomplete: the live-system guard rejected
-a temporary Git fixture, and the home-I/O guard rejected notifier tests probing
-canonical-checkout state. The regression run was interrupted at that boundary;
-no guards were bypassed. Source lint, compilation, and whitespace checks passed;
-the full repository check was not run. No profile configuration, deployment, or
-live acceptance occurred.
+Candidate implementation is committed at `6f3796206ef`; corrections remain
+uncommitted on that unchanged HEAD. Complete context reads now survive both budget
+stages, Kanban result backfill uses existing redactors, and secure reads pin real
+path components without opening `/`. Ordinary-directory swaps are also covered.
+On 2026-11-28 all correction tests passed after reproducing each defect RED.
+The final focused run passed 121 tests; one existing storage housekeeping test hit
+HomeIOguard on canonical `.git` state. Work stopped without retry or bypass.
+Targeted lint and whitespace checks passed. No live configuration or deployment.
 
 # Next
 
-Ang must resolve the regression test environment within the approved boundary and
-finish existing-regression and repository-check validation before acceptance.
+Ang must finish acceptance of the canonical-checkout-dependent storage regression
+in the approved validation environment. See task artifacts `correction-evidence.md`,
+`correction-commands.log`, and `correction-final-regressions.log` for evidence.
 Ang owns checkpoint commit, independent review, CI and acceptance. Ops owns later
 tool selection and document mapping, then pilot verification. Rollback: revert the
 source change and restore the prior tool selection through Ops.
