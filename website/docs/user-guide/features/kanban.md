@@ -960,7 +960,7 @@ hermes kanban reassign <id>... <profile>               # bulk re-assign tasks to
 hermes kanban edit <id> [--title ...] [--body ...]     # edit task title / body / priority in place
         [--priority N]
 hermes kanban promote <id>...                          # move todo/blocked tasks to ready (recovery)
-hermes kanban schedule <id> --at <ISO8601>             # set/clear a task's scheduled_at start time
+hermes kanban schedule <id> "<reason>" [--ids <id>...] # park until an orchestrator releases it
 hermes kanban diagnostics [--json]                     # board health snapshot (alias: diag)
 hermes kanban link <parent_id> <child_id>
 hermes kanban unlink <parent_id> <child_id>
@@ -1004,6 +1004,8 @@ hermes kanban gc [--event-retention-days N]            # workspaces + old events
 
 All commands are also available as a slash command in the interactive CLI and in the messaging gateway (see [`/kanban` slash command](#kanban-slash-command) below).
 
+`schedule` parks a task in Scheduled; the reason is descriptive, not a timer. On an already-Scheduled, unclaimed task, it refreshes the latest scheduled reason while preserving the original parked attempt and all task settings. Repeating the same reason succeeds without adding another event, comment or attempt. CLI scheduling and its `SCHEDULED:` comment commit together: a refused operation or failed comment write does not leave partial success history. A worker whose run has ended cannot refresh the parked task; an orchestrator must do it.
+
 `--max-retries` is a per-task circuit-breaker override for the dispatcher. `--max-retries 1` blocks the task on the first non-successful attempt, while `--max-retries 3` allows two retries and blocks on the third failure. Omit it to use `kanban.failure_limit` from `config.yaml`, then the built-in default.
 
 ### Concurrency, scheduling, and child promotion config
@@ -1039,6 +1041,23 @@ The dispatcher refuses to re-spawn a ready task when it hit a quota/auth/429 err
 To see why a ready card is not spawning, run `hermes kanban dispatch --dry-run` — the output lists `Guarded (<reason>): <task id>` per held card (and `respawn_guarded`, `rate_limited`, `skipped_locked`, `memory_pressure` with `--json`). The gateway's and the standalone daemon's "dispatcher stuck" warning also names what the last tick held back, e.g. `Last tick held back: active_pr=1`.
 
 `recent_success` and `active_pr` hold the **ready** lane only — they are the inputs to a review handoff, not signals against one. To have a reviewer, closer or other recovery profile pick up a card whose PR is already open, either move it to the review lane with `hermes kanban request-review <id>` (accepted from `ready` as well as `running`; the review-lane spawn is not subject to either guard) or hand the ready card to that profile with `hermes kanban assign <id> <profile>`: a handoff recorded *after* the PR comment — an operator reassign, a reviewer's changes-requested verdict, or a review reopen — lifts `active_pr` for the profile now named on the card, because that PR is exactly what it must work on. Only a change to a *different* profile counts: re-assigning the same profile, unassigning, or the dispatcher's own `kanban.default_assignee` fill-in does not lift the guard, so the assignee that opened the PR is still not re-spawned against it after a crash, reclaim or no-op reassign, and a newer PR comment posted after the handoff guards again. A deliberate re-queue after a success (drag `done→ready`, `unblock`, re-promotion) also lifts `recent_success`, so a manual re-run is never silently held for the whole window.
+
+An exact native CI continuation is a separate, narrow exception to `active_pr`:
+an observer can pass `ci_wait={repo, ci_run, pr, head_sha}` to
+`kanban_db.schedule_task(..., expected_run_id=...)`, then the same binding plus
+`status="completed"` and `conclusion` to
+`unblock_task(..., expected_scheduled_run_id=..., ci_result=...)`.
+These optional fields are recorded atomically with the existing transitions.
+Only success, the original task attempt and owner, unchanged lifecycle, and the
+same pre-wait PR comments qualify one subsequent claim. Missing/malformed/stale
+proof, a new PR comment, owner/hold changes, failure or a later attempt do not
+grant this exception. Ordinary unblock, prose about CI and legacy observer
+results are not proof. Other dispatch and release gates remain in force.
+CI-origin claims recheck the guard inside the claim transaction. Observers pass
+`expected_ci_wait=...` even for observation errors, so an owner/lifecycle change
+during a query cannot ready another owner's card.
+Authentic native owner/reviewer handoffs retain their separate existing authority;
+an invalidated CI proof does not grant that authority.
 
 ### Drag-to-delete and bulk delete (dashboard)
 
