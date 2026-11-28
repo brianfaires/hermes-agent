@@ -2,7 +2,6 @@ import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-k
 import { type ChatMessage, chatMessageText } from '@/lib/chat-messages'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
 
-import { chatPartsEquivalent } from './message-equivalence'
 
 /**
  * True when `next` is a pure forward extension of the previous *answer* text.
