@@ -37,18 +37,17 @@ concurrency:
 
 jobs:
   test:
-    # Three 32-core slices instead of one box: on one runner the suite is ~10 min of
-    # nearly fully packed work, and a single bigger runner (96-core) scaled ~1.8x for
-    # 3x the price because files contend for the shared machine. Separate machines
-    # scale linearly. run_tests_parallel.py partitions from the checkout alone, so
-    # every slice agrees on the split without a planning job.
-    name: Run tests (${{ matrix.slice }}/3)
+    # Eight slices on the fork's standard 4-CPU GitHub-hosted runners. The worker
+    # cap follows their CPUs; the longer job budget keeps the full suite and its
+    # per-file timeouts. run_tests_parallel.py partitions from the checkout alone,
+    # so every slice agrees on the split without a planning job.
+    name: Run tests (${{ matrix.slice }}/8)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3]
+        slice: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -114,9 +113,9 @@ jobs:
         # set is identical to the list the removed matrix job used to pass in.
         run: just test-all
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/3
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/8
           HERMES_TEST_FORKSERVER: "1"
-          HERMES_TEST_WORKERS: 32
+          HERMES_TEST_WORKERS: 4
           HERMES_TEST_FILE_TIMEOUT: 600
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
@@ -319,10 +318,12 @@ jobs:
     # runs ~5-15 min. Sharded by suite directory (see e2e-upgrade-plan).
     name: e2e-upgrade (${{ matrix.shard }})
     needs: e2e-upgrade-plan
-    # 8 vCPU ran each moved shard within 13% of 16; git was already 11% slower on 16
-    # than on 32 vCPU, so it was not halved again.
-    runs-on: ${{ matrix.shard == 'git' && 'ubuntu-24.04' || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # This fork has no CalVer release tags. Rehearse the upgrade from the
+      # deployed fork main before the v0.23.5 rebuild (backup/1128-main-before-v0235-rebuild).
+      HERMES_E2E_UPGRADE_BASE: ${{ github.repository == 'brianfaires/hermes-agent' && 'a2fa2bd9eff0d3dec6793c21f39e9a3b4972d828' || '' }}
     strategy:
       fail-fast: false
       matrix:
