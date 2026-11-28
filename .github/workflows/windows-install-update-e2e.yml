@@ -93,7 +93,7 @@ jobs:
     # on 8 vCPU, 16.6-18.2 on 4 vCPU, and 20.4 on 2 vCPU, where its mid-git-bootstrap kill cell
     # also missed its window. One journey per runner needs no more than 4 vCPU.
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 180  # fork: standard 4-CPU hosted runner
     strategy:
       fail-fast: false
       matrix:
