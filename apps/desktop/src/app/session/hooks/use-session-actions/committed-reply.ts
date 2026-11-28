@@ -2,8 +2,6 @@ import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-k
 import { type ChatMessage, chatMessageText } from '@/lib/chat-messages'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
 
-import { chatPartsEquivalent } from './message-equivalence'
-
 /**
  * True when `next` is a pure forward extension of the previous *answer* text.
  * Empty previous answer never accepts a dump as an extension — that is how the
@@ -49,6 +47,32 @@ export function committedReplyCovers(message: ChatMessage, snapshot: string): bo
 
 const promptText = (message: ChatMessage | undefined) =>
   message ? textWithoutReferenceLines(chatMessageText(message)).trim() : ''
+
+function committedPartContent(part: ChatMessage['parts'][number]): Record<string, unknown> {
+  if (part.type !== 'tool-call') {
+    return { ...part }
+  }
+
+  // History uses stored-row clocks; the wire can use local receipt clocks.
+  // Normalize only those clocks and the two builders' empty metadata defaults.
+  return {
+    ...part,
+    timestamp: undefined,
+    completedAt: undefined,
+    storedResultToolName: part.storedResultToolName ?? part.toolName,
+    toolResultMetadata: part.toolResultMetadata ?? {}
+  }
+}
+
+function committedPartsEquivalent(stored: ChatMessage['parts'][number], live: ChatMessage['parts'][number]): boolean {
+  const a = committedPartContent(stored)
+  const b = committedPartContent(live)
+
+  // These are JSON transcript/wire values. Unlike paint equality, replacing
+  // a stored row requires its actual result and nested content, not presence.
+  // Different nested key order conservatively keeps both rows.
+  return Object.keys({ ...a, ...b }).every(key => JSON.stringify(a[key]) === JSON.stringify(b[key]))
+}
 
 /** A plain reply at the same durable prompt occurrence, before completion arrives. */
 function pageReplySharingLiveOccurrence(
@@ -221,7 +245,9 @@ export function pageReplyCommittingLiveRow(
       message.role === 'assistant' &&
       committedNew(message) &&
       !message.error &&
-      message.parts.every(part => part.type === 'text' || live.parts.some(local => chatPartsEquivalent(part, local))) &&
+      message.parts.every(
+        part => part.type === 'text' || live.parts.some(local => committedPartsEquivalent(part, local))
+      ) &&
       Boolean(replyAfterLastTool(message).trim()) &&
       spokenText(message).trim() === said
   )
