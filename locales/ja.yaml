@@ -1098,6 +1098,7 @@ platform:
     command:
       new:
         description: "新しい会話を開始します"
+        arg_prompt: "Optional first message for the new conversation"
         followup: "新しい会話を開始しました~"
       reset:
         description: "Hermes セッションをリセットします"

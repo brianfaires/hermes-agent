@@ -1098,6 +1098,7 @@ platform:
     command:
       new:
         description: "Начать новый разговор"
+        arg_prompt: "Optional first message for the new conversation"
         followup: "Новый разговор начат~"
       reset:
         description: "Сбросить ваш сеанс Hermes"

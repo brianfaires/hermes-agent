@@ -1098,6 +1098,7 @@ platform:
     command:
       new:
         description: "开始新对话"
+        arg_prompt: "Optional first message for the new conversation"
         followup: "已开始新对话~"
       reset:
         description: "重置你的 Hermes 会话"

@@ -1098,6 +1098,7 @@ platform:
     command:
       new:
         description: "Tosaigh comhrá nua"
+        arg_prompt: "Optional first message for the new conversation"
         followup: "Comhrá nua tosaithe~"
       reset:
         description: "Athshocraigh do sheisiún Hermes"
