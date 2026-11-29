@@ -934,6 +934,8 @@ class GatewaySlashCommandsMixin(
         from tools import write_approval as wa
         args = event.get_command_args().strip().split()
         sub = args[0].lower() if args else ""
+        if sub in {"approve", "apply"} and getattr(event.source, "is_bot", False):
+            return t("gateway.skills.human_only")  # fork: a bot never approves a skill write
         gate_off = not wa.write_approval_enabled(wa.SKILLS) and sub not in {"approval", "mode"}
         if gate_off and wa.pending_count(wa.SKILLS) == 0:
             return t("gateway.skills.gate_off")

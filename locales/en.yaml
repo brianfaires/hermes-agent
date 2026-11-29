@@ -732,6 +732,7 @@ gateway:
     launch_credentials_unavailable: "⚠️ This chat can't use the API key it was started with any more{detail}, so nothing can run in it. An open chat never switches to a different key on its own, so /retry fails the same way. Use /new to start a new chat on your current key."
 
   skills:
+    human_only: "Only a human can approve a staged skill write."
     disabled: "The **{name}** skill is installed but disabled.\nEnable it with: `hermes skills config`"
     not_installed: "The **{name}** skill is available but not installed.\nInstall it with: `hermes skills install {install_name}`"
     disabled_for_platform: "The **{name}** skill is disabled for {platform}.\nEnable it with: `hermes skills config`"

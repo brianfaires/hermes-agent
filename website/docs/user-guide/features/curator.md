@@ -355,7 +355,7 @@ In Desktop, open **Capabilities → Skills**, select the skill and use its lock 
 
 Once a skill is locked, every way the agent can write refuses it, in normal turns, cron jobs, subagents, the background self-improvement review and the curator pass alike, and even under `--yolo`:
 
-- **`skill_manage`** refuses `patch`, `edit`, `write_file`, `remove_file` and `delete`, for the single-op and the batch form.
+- **`skill_manage`** refuses `patch`, `edit`, `write_file`, `remove_file` and `delete`, for the single-op and the batch form. In a normal turn (not the background review or curator) the change is **staged for your approval** instead: the agent gets a pending id, `/skills diff <id>` shows the exact change and `/skills approve <id>` applies exactly that change, leaving the skill locked. A bot sender cannot approve, and a later edit needs a new approval.
 - **`write_file` and `patch`** refuse any path inside the skill's directory (`SKILL.md`, `references/`, `scripts/`, …).
 - **`terminal`** refuses commands that write there: redirections and `tee`, `cp`/`mv`/`rm`/`touch`/`mkdir`/`chmod`, `sed -i`/`perl -i`, `git` changes in the skill's tree, archive extraction into it, and inline `python -c`/`bash -c` code naming it, including after a `cd` into the skill. Reading the skill and running its scripts keep working.
 - The curator never archives a locked skill.
