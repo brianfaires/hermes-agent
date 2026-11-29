@@ -55,8 +55,12 @@ def test_native_successful_finalizer_preserves_one_same_owner_continuation(scena
 @pytest.mark.parametrize("change", ["run", "pid", "claim", "missing_bound", "missing_code", "malformed",
                                     "failed", "bool_code", "bool_pid", "unknown", "owner_roundtrip", "hold"])
 @pytest.mark.parametrize("after_resume", [False, True])
-def test_non_benign_finalization_never_grants_ci_continuation(scenario, change, after_resume):
+def test_non_benign_finalization_never_grants_ci_continuation(scenario, change, after_resume, monkeypatch):
     conn, task, run, binding = scenario
+    # Same-second events invalidate CI proof by ID, without granting the
+    # independent later-second owner-handoff exemption to active_pr.
+    stamp = conn.execute("SELECT created_at FROM task_comments WHERE task_id = ?", (task,)).fetchone()[0]
+    monkeypatch.setattr(kb.time, "time", lambda: stamp)
     context = _bind(conn, task, run) if change != "missing_bound" else {"claim_lock": "unbound"}
     assert kb.schedule_task(conn, task, expected_run_id=run, ci_wait=binding)
     if after_resume:
