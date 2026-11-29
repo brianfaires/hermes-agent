@@ -8,7 +8,8 @@ pytest_plugins = ['tests.hermes_cli.test_locked_skill_proposals']
 pytestmark = pytest.mark.platforms('posix')
 
 
-def test_enrollment_requires_native_capture_and_separate_confirmation(owned, monkeypatch):
+@pytest.mark.asyncio
+async def test_enrollment_requires_native_capture_and_separate_confirmation(owned, monkeypatch):
     from telegram import Chat, Message, User
     from gateway.config import Platform, PlatformConfig
     from gateway.platforms.event import MessageType
@@ -20,7 +21,7 @@ def test_enrollment_requires_native_capture_and_separate_confirmation(owned, mon
     from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     home, _, _ = owned
     with contextlib.closing(open_persistence(profile_scope(home=home))) as db:
-        authority = SimpleNamespace(profile_id=str(home), persistence=db)
+        authority = SimpleNamespace(profile_id=str(home), persistence=db, _require_admission_open=lambda: None)
         service = Proposals(authority)
         adapter = TelegramAdapter(PlatformConfig(enabled=True, token='fixture-only'))
         runner = SimpleNamespace(adapters={Platform.TELEGRAM: adapter}, session_authority=authority,
@@ -36,14 +37,35 @@ def test_enrollment_requires_native_capture_and_separate_confirmation(owned, mon
         capture = event('/skills proposal register ' + enrollment['id'])
         with pytest.raises(RuntimeStoreError):
             service.native(runner, capture, ['register', enrollment['id']])
+        import json
+        from gateway.locked_skill_endpoints import handle_native
+        assert type(capture.raw_message).__module__ == 'telegram._message'
         with native_callback(runner, capture, home):
-            captured = service.native(runner, capture, ['register', enrollment['id']])
+            captured = json.loads(await handle_native(runner, capture, ['register', enrollment['id']]))
         fingerprint = captured['candidate_digest']
+        assert captured['identity'] == {
+            'user': '101', 'chat': '101', 'profile': None,
+            'platform': 'telegram', 'transport_home': str(home), 'runtime_home': str(home),
+            'transport_profile': None,
+        }
+        assert captured['capture_message'] == '1'
+        assert captured['target']['skill'] == 'ops/example'
+        assert 'fixture-connector' not in str(captured)
         with pytest.raises(RuntimeStoreError):
             service.enrollment_finish(enrollment['id'], fingerprint)
         confirm = event('/skills proposal confirm ' + enrollment['id'] + ' ' + fingerprint, event_id=2)
         with native_callback(runner, confirm, home):
-            assert service.native(runner, confirm, ['confirm', enrollment['id'], fingerprint])['confirmed']
+            confirmed = service.native(runner, confirm, ['confirm', enrollment['id'], fingerprint])
+        assert confirmed['confirmed']
+        assert confirmed['identity'] == captured['identity']
+        assert confirmed['capture_message'] == '1'
+        assert confirmed['confirmation_message'] == '2'
+        from gateway.locked_skill_inspect import inspect
+        readback = inspect(service, 'enroll-inspect', {'skill': 'ops/example', 'identifier': enrollment['id']})
+        assert readback['candidate_digest'] == fingerprint
+        assert readback['confirmed'] is True
+        assert readback['identity'] == captured['identity']
+        assert readback['capture_message'] != readback['confirmation_message']
         assert service.enrollment_finish(enrollment['id'], fingerprint)['registered']
         with pytest.raises(RuntimeStoreError):
             service.enrollment_start('ops/example')

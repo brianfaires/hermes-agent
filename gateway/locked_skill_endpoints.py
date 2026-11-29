@@ -18,6 +18,8 @@ _FIELDS = {
     'prepare': {'skill', 'destination'}, 'freeze': {'identifier', 'pr_url'},
     'show': {'digest'}, 'apply': {'digest'}, 'reconcile': {'digest'}, 'enroll-start': {'skill'},
     'enroll-finish': {'identifier', 'digest', 'attended_confirmation'},
+    'enroll-inspect': {'skill', 'identifier'}, 'principal-inspect': {'skill'},
+    'receipts': {'skill', 'digest'},
 }
 
 
@@ -26,6 +28,9 @@ def handlers(connection):
 
 
 def _operate(service, operation, params):
+    if operation in {'enroll-inspect', 'principal-inspect', 'receipts'}:
+        from gateway.locked_skill_inspect import inspect
+        return inspect(service, operation, params)
     if operation == 'prepare':
         from hermes_cli.locked_skill_proposals import prepare
         prepared = prepare(home=service.home, skill=params['skill'], destination=params['destination'])
