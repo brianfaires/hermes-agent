@@ -184,7 +184,7 @@ class TestResetCommandWithTitle:
         runner._is_user_authorized = lambda _source: True
         runner._format_session_info = lambda: ""
 
-        event = _make_event(text="/new Dup")
+        event = _make_event(text="/reset Dup")
         result = await runner._handle_reset_command(event)
 
         runner.persistence.aio.sessions.set_title.assert_called_once()

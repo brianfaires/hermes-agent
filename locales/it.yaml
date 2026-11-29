@@ -1098,6 +1098,7 @@ platform:
     command:
       new:
         description: "Avvia una nuova conversazione"
+        arg_prompt: "Optional first message for the new conversation"
         followup: "Nuova conversazione avviata~"
       reset:
         description: "Reimposta la tua sessione Hermes"
