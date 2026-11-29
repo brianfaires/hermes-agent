@@ -783,6 +783,8 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     preview, has_more = _head_tail_preview(page, config.preview_size) or generate_preview(
         persisted_content, max_chars=config.preview_size)
 
+    host_path = None  # set below; a hosted-sandbox result has no host spillover copy to page
+
     def _persisted(path: str, host_suffix: str = "") -> str:
         logger.info("Persisted large tool result: %s (%s, %d chars -> %s%s)",
                     tool_name, tool_use_id, len(persisted_content), path, host_suffix)
