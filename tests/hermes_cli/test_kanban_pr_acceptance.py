@@ -216,6 +216,26 @@ def test_assignee_without_own_gh_login_never_falls_through_to_ambient_login(tmp_
     assert "GH_TOKEN" not in captured and "GITHUB_TOKEN" not in captured
 
 
+def test_gh_env_uses_the_profile_home_gh_login_when_present(tmp_path, monkeypatch):
+    """A profile logged in under its profile HOME (``<home>/home/.config/gh``) uses that login.
+
+    2026-11-28: Ang's login lives there, so pinning ``<home>/gh`` made every lookup as Ang exit
+    "not logged in" and the active_pr guard could never see that its PR had merged."""
+    launch_home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    gh_dir = assignee_home / "home" / ".config" / "gh"
+    gh_dir.mkdir(parents=True)
+    (gh_dir / "hosts.yml").write_text("github.com: {}\n", encoding="utf-8")
+    (assignee_home / ".env").write_text("", encoding="utf-8")
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("GH_CONFIG_DIR", "/nonexistent/launch/gh")
+    from hermes_cli import kanban_pr_acceptance as acc
+    env = acc._gh_env(str(assignee_home))
+    assert env["GH_CONFIG_DIR"] == str(gh_dir)
+
+
 def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, monkeypatch):
     """A card assigned to a profile that no longer exists must not run gh as the completing
     process's ambient login: classification `auth` naming the profile, gh never invoked."""
