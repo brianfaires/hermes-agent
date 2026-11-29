@@ -1,0 +1,47 @@
+"""A fresh reaction from an authorized human in a group chat reaches the conversation as their turn."""
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+from gateway.platforms.event import MessageEvent
+
+# Telegram re-delivers queued updates after a reconnect; an old reaction is not a fresh answer.
+_MAX_AGE_SECONDS = 120
+
+
+def _labels(reactions):
+    return {getattr(r, "emoji", None) or "a custom emoji" for r in reactions or ()
+            if getattr(r, "type", None) in ("emoji", "custom_emoji")}
+
+
+async def handle_reaction(adapter, update):
+    reaction = getattr(update, "message_reaction", None)
+    user = getattr(reaction, "user", None)
+    chat = getattr(reaction, "chat", None)
+    # Group chats only (private-chat reactions stay platform events). Anonymous admins/channels
+    # react as actor_chat; forum reactions carry no topic to route to.
+    if (user is None or chat is None or chat.type not in ("group", "supergroup") or chat.is_forum
+            or user.is_bot or reaction.actor_chat is not None):
+        return
+    if (datetime.now(UTC) - reaction.date).total_seconds() > _MAX_AGE_SECONDS:
+        return
+    added = sorted(_labels(reaction.new_reaction) - _labels(reaction.old_reaction))
+    if not added:  # a removal or an unchanged state
+        return
+    chat_id = str(chat.id)
+    allowed = adapter._telegram_allowed_chats()
+    if (allowed and chat_id not in allowed) or adapter._topic_gates_pass(None, warn_non_numeric=False) is False:
+        return
+    if not adapter._is_user_authorized_from_message(SimpleNamespace(from_user=user, chat=chat)):
+        return
+    event_id = f"reaction:{update.update_id}"
+    target = str(reaction.message_id)
+    source = adapter.build_source(
+        chat_id=chat_id, chat_type="group", user_id=str(user.id),
+        message_id=event_id, thread_id=None, is_bot=False)
+    await adapter.handle_message(MessageEvent(
+        text=f"[Reacted {' '.join(added)} to message {target}]",
+        source=source, user_id=source.user_id, message_id=event_id,
+        reply_to_message_id=target, reply_anchor_override=target,
+        platform_update_id=update.update_id, timestamp=reaction.date,
+        internal=False, allow_gateway_control=False, prompt_response=None))
