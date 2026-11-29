@@ -1,0 +1,129 @@
+"""Reaction handoff contracts; Telegram SDK is mocked by gateway conftest."""
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from gateway.config import PlatformConfig
+from plugins.platforms.telegram.adapter import TelegramAdapter
+
+
+@pytest.mark.asyncio
+async def test_registered_reaction_enters_normal_external_handoff(adapter, monkeypatch):
+    from plugins.platforms.telegram import adapter as telegram_adapter
+
+    delivered = []
+    del adapter.handle_message  # Exercise the ordinary base-adapter admission path.
+    adapter._message_handler = AsyncMock()
+    monkeypatch.setattr(adapter, "_start_session_processing", lambda event, key: delivered.append(event) or True)
+    adapter._owner_profile = "receiving"
+    app = Mock()
+    with patch("telegram.ext.MessageReactionHandler") as native_handler, patch.object(telegram_adapter, "TypeHandler") as observer:
+        adapter._register_handlers(app)
+        callback = native_handler.call_args.args[0]
+        app.add_handler.assert_any_call(native_handler.return_value)
+        app.add_handler.assert_any_call(observer.return_value, group=99)
+    await callback(ordinary_update(), None)
+    assert len(delivered) == 1
+    event = delivered[0]
+    assert event.source.user_id == "88"
+    assert event.source.chat_id == "-100"
+    assert event.source.chat_type == "group"
+    assert event.source.profile == "receiving"
+    assert event.source._transport_adapter_ref() is adapter
+    assert event.message_id == event.source.message_id == "reaction:10"
+    assert event.reply_to_message_id == event.reply_anchor_override == "472"
+    assert event.platform_update_id == 10
+    assert event.internal is False
+    assert event.allow_gateway_control is False
+    assert event.prompt_response is None
+    assert event.raw_message is None
+    assert event.source.role_authorized is False
+    assert event.text == "[Reacted 👍 to message 472]"
+
+
+@pytest.mark.asyncio
+async def test_reaction_reaches_normal_runner_authorization_denial(adapter):
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = SimpleNamespace(multiplex_profiles=False)
+    runner._scale_to_zero_note_real_inbound = Mock()
+    runner._hm_pre_gateway_dispatch_hook = AsyncMock(side_effect=lambda event, source: event)
+    runner._is_user_authorized_for_source = Mock(return_value=False)
+    runner._hm_offer_pairing_code = AsyncMock()
+    runner._admit_bot_message_for_source = Mock()
+    runner._admit_bot_chain = Mock()
+    runner._hm_pending_reply_intercepts = AsyncMock()
+    runner._run_agent = AsyncMock()
+    adapter._handle_exec_approval_callback = AsyncMock()
+
+    await adapter._handle_reaction_message(ordinary_update(), None)
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+
+    assert await runner._handle_message(event) is None
+    runner._is_user_authorized_for_source.assert_called_once_with(event.source)
+    assert runner._is_user_authorized_for_source.call_args.args[0] is event.source
+    runner._hm_pre_gateway_dispatch_hook.assert_awaited_once_with(event, event.source)
+    assert event.internal is False
+    assert event.allow_gateway_control is False
+    assert event.prompt_response is None
+    assert event.source.role_authorized is False
+    runner._hm_offer_pairing_code.assert_not_called()
+    runner._admit_bot_message_for_source.assert_not_called()
+    runner._admit_bot_chain.assert_not_called()
+    runner._hm_pending_reply_intercepts.assert_not_called()
+    adapter._handle_exec_approval_callback.assert_not_called()
+    runner._run_agent.assert_not_called()
+
+
+def ordinary_update(**changes):
+    reaction = dict(
+        user=SimpleNamespace(id=88, is_bot=False), actor_chat=None,
+        chat=SimpleNamespace(id=-100, type="supergroup", is_forum=False),
+        message_id=472, date=datetime.now(UTC),
+        old_reaction=[], new_reaction=[SimpleNamespace(type="emoji", emoji="👍")])
+    reaction.update(changes)
+    return SimpleNamespace(update_id=10, message_reaction=SimpleNamespace(**reaction))
+
+
+@pytest.fixture
+def adapter():
+    instance = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra={
+        "group_allow_from": ["88"], "allowed_chats": ["-100"],
+        "require_mention": True,
+    }))
+    instance.handle_message = AsyncMock()
+    return instance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [
+    {"old_reaction": [SimpleNamespace(type="emoji", emoji="👍")], "new_reaction": []},  # removed
+    {"old_reaction": [SimpleNamespace(type="emoji", emoji="👍")]},  # unchanged
+    {"date": datetime.now(UTC) - timedelta(seconds=121)},  # replayed after a reconnect
+    {"user": SimpleNamespace(id=88, is_bot=True)},
+    {"actor_chat": SimpleNamespace(id=-100)},
+    {"chat": SimpleNamespace(id=-100, type="supergroup", is_forum=True)},
+    {"chat": SimpleNamespace(id=-200, type="group", is_forum=None)},  # not an allowed chat
+])
+async def test_not_a_fresh_authorized_reaction_does_not_handoff(adapter, changes):
+    await adapter._handle_reaction_message(ordinary_update(**changes), None)
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_private_chat_reaction_is_not_a_turn(adapter):
+    await adapter._handle_reaction_message(
+        ordinary_update(chat=SimpleNamespace(id=88, type="private", is_forum=None)), None)
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_custom_emoji_is_named_generically(adapter):
+    update = ordinary_update(new_reaction=[SimpleNamespace(type="custom_emoji", custom_emoji_id="5")])
+    await adapter._handle_reaction_message(update, None)
+    assert adapter.handle_message.await_args.args[0].text == "[Reacted a custom emoji to message 472]"
