@@ -81,7 +81,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3, 4, 5, 6, 7, 8]
+        # ``fork`` runs only the test files the fork adds or changes against its upstream base
+        # (scripts/ci/fork-upstream-base): fork breakage reports in minutes, beside the full slices.
+        slice: [fork, 1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -95,10 +97,19 @@ jobs:
       - name: Run the headless Ubuntu suite
         env:
           PYTHON_CPU_COUNT: '4'
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/8
+          SLICE: ${{ matrix.slice }}
         run: |
           mapfile -t exclusions < <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' scripts/ci/headless-test-exclusions.txt)
-          scripts/run_tests.sh "${exclusions[@]}" -j 4 --file-retries 0 --file-timeout 600 -q
+          if [ "$SLICE" = fork ]; then
+            base=$(awk '{print $1; exit}' scripts/ci/fork-upstream-base)
+            git fetch --no-tags --depth=1 origin "$base"
+            mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$base" HEAD -- 'tests/*test_*.py')
+            if [ "${#files[@]}" -eq 0 ]; then echo "No fork-changed test files."; exit 0; fi
+            echo "${#files[@]} fork-changed test files"
+            scripts/run_tests.sh "${exclusions[@]}" "${files[@]}" -j 4 --file-retries 0 --file-timeout 600 -q
+          else
+            HERMES_TEST_SLICE="$SLICE/8" scripts/run_tests.sh "${exclusions[@]}" -j 4 --file-retries 0 --file-timeout 600 -q
+          fi
 
   # ─────────────────────────────────────────────────────────────────────
   # detect: run the classifier once. Every downstream job reads its outputs
