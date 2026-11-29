@@ -100,7 +100,8 @@ def _fetch_pr_state(repo: str, number: str, assignee: Optional[str]) -> Optional
         env = _gh_env(_assignee_profile_home(assignee))
         out = subprocess.run(
             ["gh", "api", f"repos/{repo}/pulls/{number}", "--hostname", "github.com", "--jq", ".state"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=True, env=env,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=True, env=env,
         ).stdout.strip()
     except Exception:
         return None
