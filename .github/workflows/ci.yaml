@@ -83,7 +83,7 @@ jobs:
       matrix:
         # ``fork`` runs only the test files the fork adds or changes against its upstream base
         # (scripts/ci/fork-upstream-base): fork breakage reports in minutes, beside the full slices.
-        slice: [fork, 1, 2, 3, 4, 5, 6, 7, 8]
+        slice: [fork, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -94,15 +94,10 @@ jobs:
           packages: ripgrep,pnpm
           extras: '["all", "messaging", "tts-premium", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
           test-environment: 'true'
-      - name: Restore per-file duration cache
-        # The runner raises a known-slow file's timeout to 3x its last healthy duration, so load
-        # does not SIGKILL it at the flat cap. Main pushes save it below.
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test_durations.json
-          key: test-durations-never-exact
-          restore-keys: |
-            test-durations-
+      - name: Use the checked-in per-file durations
+        # The runner balances --slice by these durations (LPT) and raises a known-slow file's
+        # timeout to 3x its last healthy duration. Refresh: scripts/ci/refresh_test_durations.py <run-id>.
+        run: cp scripts/ci/test_durations.json test_durations.json
       - name: Run the headless Ubuntu suite
         # The runner's default single retry stays on: a file that passes only on retry is
         # reported FLAKY in the summary instead of failing the run.
@@ -119,14 +114,8 @@ jobs:
             echo "${#files[@]} fork-changed test files"
             scripts/run_tests.sh "${exclusions[@]}" "${files[@]}" -j 4 --file-timeout 600 -q
           else
-            HERMES_TEST_SLICE="$SLICE/8" scripts/run_tests.sh "${exclusions[@]}" -j 4 --file-timeout 600 -q
+            HERMES_TEST_SLICE="$SLICE/14" scripts/run_tests.sh "${exclusions[@]}" -j 4 --file-timeout 600 -q
           fi
-      - name: Save per-file duration cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.slice != 'fork' && hashFiles('test_durations.json') != ''
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test_durations.json
-          key: test-durations-${{ github.run_id }}-${{ matrix.slice }}
 
   # ─────────────────────────────────────────────────────────────────────
   # detect: run the classifier once. Every downstream job reads its outputs
