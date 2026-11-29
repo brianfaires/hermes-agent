@@ -38,9 +38,11 @@ deployment or normal-day acceptance has occurred.
 # Next
 
 As of 2026-11-29, CI exposed one contract mismatch: the active shared-metrics
-v4 schema omitted the new `context_read` toolset. Added that enum without changing
-legacy schemas or runtime metrics policy; the unchanged contract test reproduces
-the failure. The feature branch is rebased onto current main `234078656f1`.
+v4 schema omitted the new `context_read` toolset and nine built-in tool names.
+Added those enums without changing legacy schemas or runtime metrics policy;
+the unchanged contract test reproduces both mismatches. The feature branch was
+rebased onto current main `234078656f1`; publication retains prior remote ancestry
+so no published ref rewrite is required.
 
 Finish focused schema and integration verification, exact-head PR CI,
 squash-merge to main and deploy with the release kit.
