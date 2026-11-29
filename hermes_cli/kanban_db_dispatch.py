@@ -87,6 +87,48 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+_PR_URL_PARTS_RE = re.compile(r"https?://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", re.IGNORECASE)
+# PR state lookups for the active_pr guard, cached per PR: (fetched_at, state or None).
+_PR_STATE_TTL = 600
+_pr_state_cache: dict[str, tuple[float, Optional[str]]] = {}
+
+
+def _fetch_pr_state(repo: str, number: str, assignee: Optional[str]) -> Optional[str]:
+    """``open``/``closed`` (merged PRs are ``closed``) via ``gh`` as the card's assignee, or None."""
+    try:
+        from hermes_cli.kanban_pr_acceptance import _assignee_profile_home, _gh_env
+        env = _gh_env(_assignee_profile_home(assignee))
+        out = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{number}", "--hostname", "github.com", "--jq", ".state"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=True, env=env,
+        ).stdout.strip()
+    except Exception:
+        return None
+    return out if out in ("open", "closed") else None
+
+
+def _all_prs_closed(urls: set[str], assignee: Optional[str], *, lookup: bool) -> bool:
+    """True only when every PR URL is known closed or merged; unknown, error or open keeps the guard.
+
+    ``lookup`` allows a network fetch on a cache miss. Callers that may hold a
+    write transaction pass False and read the cache only.
+    """
+    now = time.time()
+    for url in urls:
+        m = _PR_URL_PARTS_RE.match(url)
+        if m is None:
+            return False
+        key = f"{m[1].lower()}#{m[2]}"
+        hit = _pr_state_cache.get(key)
+        if hit is None or now - hit[0] >= _PR_STATE_TTL:
+            if not lookup:
+                return False
+            hit = (now, _fetch_pr_state(m[1], m[2], assignee))
+            _pr_state_cache[key] = hit
+        if hit[1] != "closed":
+            return False
+    return True
 
 
 @dataclass
@@ -1558,7 +1600,7 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
 
 
 def check_respawn_guard(
-    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
+    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready", pr_lookup: bool = False,
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
@@ -1579,7 +1621,7 @@ def check_respawn_guard(
     passes own those.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error, assignee FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -1665,6 +1707,13 @@ def check_respawn_guard(
             return None
         from hermes_cli.kanban_db_ci import qualifies_ci_resume
         if qualifies_ci_resume(conn, task_id, [c for _, c in pr_comments]):
+            return None
+        # "Active" means open: once every linked PR is merged or closed there is no PR to
+        # duplicate (2026-11-28, t_7ef30c0b sat guarded after its PR merged). Only the
+        # plain dispatch path may fetch; other callers read the cache and fail closed.
+        urls = {m[0] for _, c in pr_comments
+                for m in _RESPAWN_GUARD_PR_URL_RE.finditer(_kb._lossy_text(c["body"]) or "")}
+        if urls and _all_prs_closed(urls, row["assignee"], lookup=pr_lookup):
             return None
         return "active_pr"
 
@@ -2093,7 +2142,7 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
-    guard_reason = check_respawn_guard(conn, task_id, lane=lane)
+    guard_reason = check_respawn_guard(conn, task_id, lane=lane, pr_lookup=not dry_run)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
