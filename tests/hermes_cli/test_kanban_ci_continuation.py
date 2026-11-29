@@ -1,4 +1,4 @@
-"""Only exact native CI completion can continue the same owner against its existing PR."""
+"""Continuing the same owner against its existing PR: exact native CI completion, or one deliberate re-queue."""
 import hermes_bootstrap
 
 from pathlib import Path
@@ -24,6 +24,12 @@ def scenario(tmp_path, monkeypatch):
         kb.add_comment(conn, task, "default", "Published https://github.com/example/fixture/pull/9")
         binding = {"repo": "example/fixture", "ci_run": 17, "pr": 9, "head_sha": "a" * 40}
         yield conn, task, claimed.current_run_id, binding
+
+
+def _backdate_pr_comment(conn, task):
+    """Second-granularity clocks: put the PR comment strictly before the re-queue under test."""
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET created_at = created_at - 60 WHERE task_id = ?", (task,))
 
 
 def test_ci_park_comment_failure_rolls_back_binding_and_attempt(scenario):
@@ -90,19 +96,21 @@ def test_mismatched_or_malformed_result_leaves_wait_unchanged(scenario, change):
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "neutral", "skipped"])
-def test_non_success_result_is_honest_but_does_not_authorize_active_pr(scenario, conclusion):
+def test_non_success_result_is_honest_and_grants_one_continuation_to_fix_the_pr(scenario, conclusion):
     conn, task, run, binding = scenario
+    _backdate_pr_comment(conn, task)
     assert kb.schedule_task(conn, task, expected_run_id=run, ci_wait=binding)
     assert kb.unblock_task(conn, task, expected_scheduled_run_id=run,
                            ci_result={**binding, "status": "completed", "conclusion": conclusion}, note=conclusion)
     assert conclusion in kb.build_worker_context(conn, task)
-    assert dispatch.check_respawn_guard(conn, task) == "active_pr"
+    assert dispatch.check_respawn_guard(conn, task) is None  # the owner fixes the PR CI failed on
 
 
 @pytest.mark.parametrize("change", ["legacy_wait", "missing_result", "generic_unblock", "new_pr", "new_pr_same_url",
                                     "hold_roundtrip", "stale_proof", "malformed_proof"])
-def test_absent_stale_or_superseded_proof_keeps_duplicate_pr_guard(scenario, change, monkeypatch):
+def test_requeue_grants_one_continuation_but_a_newer_pr_or_stale_comment_window_guards(scenario, change, monkeypatch):
     conn, task, run, binding = scenario
+    _backdate_pr_comment(conn, task)
     assert kb.schedule_task(conn, task, expected_run_id=run,
                             **({} if change == "legacy_wait" else {"ci_wait": binding}))
     if change in {"legacy_wait", "missing_result"}:
@@ -128,7 +136,10 @@ def test_absent_stale_or_superseded_proof_keeps_duplicate_pr_guard(scenario, cha
             with kb.write_txn(conn):
                 conn.execute("UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'unblocked'",
                              ('{"ci_resume": {"wait": []}}', task))
-    assert dispatch.check_respawn_guard(conn, task) == "active_pr"
+    # A deliberate unblock (with or without CI proof) is one continuation; a newer PR
+    # comment after it, or the PR comment moving past the re-queue, guards again.
+    requeued = {"legacy_wait", "missing_result", "generic_unblock", "hold_roundtrip", "malformed_proof"}
+    assert dispatch.check_respawn_guard(conn, task) == (None if change in requeued else "active_pr")
 
 
 @pytest.mark.parametrize("change", ["owner", "hold", "new_wait", "different_task"])
