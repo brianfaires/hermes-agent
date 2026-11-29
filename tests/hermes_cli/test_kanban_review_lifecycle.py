@@ -535,6 +535,40 @@ def test_active_pr_guard_lifts_for_profile_handed_the_card_after_the_pr(
         assert kbd.check_respawn_guard(conn, closer_id) == "active_pr"
 
 
+@pytest.mark.parametrize("states, expected", [
+    ({"44": "closed"}, None),                      # merged or closed: nothing to duplicate
+    ({"44": "open"}, "active_pr"),                 # still open: duplicate-PR risk
+    ({"44": None}, "active_pr"),                   # lookup failed: fail closed
+    ({"44": "closed", "45": "open"}, "active_pr"),  # any open PR keeps the guard
+])
+def test_active_pr_guard_lifts_only_when_every_linked_pr_is_closed(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, states, expected,
+) -> None:
+    """2026-11-28, t_7ef30c0b: the card's PR had merged, yet ``active_pr`` refused
+    its continuation every tick. Only the dispatch path fetches; a cache-only read
+    (``pr_lookup=False``) fails closed until a fetch has populated the cache."""
+    calls = []
+
+    def fake_fetch(repo, number, assignee):
+        calls.append((repo, number, assignee))
+        return states[number]
+
+    monkeypatch.setattr(kbd, "_fetch_pr_state", fake_fetch)
+    monkeypatch.setattr(kbd, "_pr_state_cache", {})
+    body = " ".join(f"https://github.com/example/repo/pull/{n}" for n in states)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="after merge", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=f"PRs: {body}")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"          # cache-only: no fetch
+        assert calls == []
+        assert kbd.check_respawn_guard(conn, tid, pr_lookup=True) == expected
+        assert {c[2] for c in calls} == {"dev"}                           # fetched as the assignee
+        fetched = len(calls)
+        assert kbd.check_respawn_guard(conn, tid) == expected             # cache now answers
+        assert kbd.check_respawn_guard(conn, tid, pr_lookup=True) == expected
+        assert len(calls) == fetched                                      # within TTL: no refetch
+
+
 def test_active_pr_guard_holds_through_same_profile_reassign_and_unassign(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
