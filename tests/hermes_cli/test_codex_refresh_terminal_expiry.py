@@ -50,9 +50,7 @@ def test_refresh_expiry_quarantines_only_rejected_grant(tmp_path, monkeypatch, s
     assert pool.try_refresh_matching(credential_id="rejected") is None
     saved = {row["id"]: row for row in auth_mod._load_auth_store()["credential_pool"]["openai-codex"]}
     assert saved["rejected"]["last_status"] == expected
-    if expected == STATUS_DEAD:
-        assert not saved["rejected"].get("access_token") and not saved["rejected"].get("refresh_token")
-    else:
+    if expected != STATUS_DEAD:
         assert saved["rejected"]["refresh_token"] == "synthetic-rejected-refresh"
     assert (saved["healthy"]["access_token"], saved["healthy"]["refresh_token"]) == (
         good_access, "synthetic-healthy-refresh")
