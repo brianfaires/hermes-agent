@@ -111,6 +111,23 @@ def test_workflow_full_qualification_restores_excluded_plugin_suites(tmp_path, f
     assert _select(tmp_path, kept | plugins, json.loads(capture.read_text())) == (kept | plugins if full else kept)
 
 
+def test_headless_job_installs_everything_the_upstream_test_job_does():
+    """Upstream's test job is where new test prerequisites land (v0.23.5 added pnpm); the
+    headless job must follow or those tests fail on the fork only."""
+    root = POLICY.parents[2]
+    workflows = root / ".github/workflows"
+
+    def setup(job):
+        step = next(s for s in job["steps"] if s.get("uses") == "./.github/actions/setup-pm")["with"]
+        packages = {p.strip() for p in (step.get("packages") or "").split(",") if p.strip()}
+        return packages, set(json.loads(step.get("extras") or "[]"))
+
+    headless = setup(yaml.safe_load((workflows / "ci.yaml").read_text())["jobs"]["headless-tests"])
+    upstream = setup(yaml.safe_load((workflows / "tests.yml").read_text())["jobs"]["test"])
+    assert upstream[0] <= headless[0], f"headless job lacks packages {sorted(upstream[0] - headless[0])}"
+    assert upstream[1] <= headless[1], f"headless job lacks extras {sorted(upstream[1] - headless[1])}"
+
+
 @pytest.mark.platforms("linux")
 def test_full_qualification_forces_python_and_plugin_suites_for_reusable_calls(tmp_path):
     workflow = yaml.safe_load((POLICY.parents[2] / ".github/workflows/ci.yaml").read_text())
