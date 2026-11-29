@@ -723,6 +723,7 @@ gateway:
     workspace_unavailable: "⚠️ لم يعد مجلد عمل هذه المحادثة موجوداً ({path})، لذا لم تُنفَّذ رسالتك. أعد إنشاء المجلد، أو انقل المحادثة إلى مجلد آخر (`/worktree new` في واجهة سطر الأوامر، أو «Move to project» في تطبيق سطح المكتب)، ثم أرسل رسالتك مجدداً."
     launch_credentials_unavailable: "⚠️ لم تعد هذه المحادثة قادرة على استخدام مفتاح API الذي بدأت به{detail}، لذلك لا يمكن تشغيل أي شيء فيها. المحادثة المفتوحة لا تنتقل أبدًا إلى مفتاح مختلف من تلقاء نفسها، لذا سيفشل /retry بالطريقة نفسها. استخدم /new لبدء محادثة جديدة بمفتاحك الحالي."
   skills:
+    human_only: "Only a human can approve a staged skill write."
     disabled: "مهارة **{name}** مثبّتة لكنها معطّلة.\nفعّلها بـ: `hermes skills config`"
     not_installed: "مهارة **{name}** متاحة لكنها غير مثبّتة.\nثبّتها بـ: `hermes skills install {install_name}`"
     disabled_for_platform: "مهارة **{name}** معطّلة على {platform}.\nفعّلها بـ: `hermes skills config`"

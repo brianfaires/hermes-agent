@@ -1473,9 +1473,12 @@ class TestLockedGuard:
         assert lifted["success"] is True, lifted
         assert "Do the new thing." in (locked / "SKILL.md").read_text()
 
-    def test_foreground_mutations_are_refused_too(self, tmp_path, monkeypatch):
-        """The lock is the user's: a normal turn asking for the edit is refused like the review fork."""
+    def test_foreground_mutations_are_staged_for_exact_approval(self, tmp_path, monkeypatch):
+        """Fork: a normal turn's edit of a locked skill is staged, not applied or refused; the user's
+        /skills approve applies exactly the staged change and the lock stays."""
+        from hermes_cli.write_approval_commands import handle_pending_subcommand
         from tools import skill_usage
+        from tools import write_approval as wa
         skills = self._profile(tmp_path, monkeypatch)
         with _skill_dir(skills):
             d = self._make(skills, "locked-skill")
@@ -1484,9 +1487,19 @@ class TestLockedGuard:
             before = self._tree(d)
             results = [json.loads(skill_manage(name="locked-skill", **op)) for op in self._MUTATIONS]
             after = self._tree(d)
-        for op, res in zip(self._MUTATIONS, results):
-            assert res["success"] is False and "hermes curator unlock locked-skill" in res["error"], (op, res)
-        assert after == before
+            for op, res in zip(self._MUTATIONS, results):
+                assert res["success"] is True and res["staged"] is True, (op, res)
+                assert f"/skills approve {res['pending_id']}" in res["message"], (op, res)
+            assert after == before
+            patch_id = results[0]["pending_id"]
+            out = handle_pending_subcommand(wa.SKILLS, ["approve", patch_id])
+            assert "Do the new thing." in (d / "SKILL.md").read_text(), out
+            assert skill_usage.is_locked("locked-skill")
+            # Still locked: a new foreground edit is staged again, never applied directly.
+            again = json.loads(skill_manage(name="locked-skill", action="patch",
+                                            old_string="Do the new thing.", new_string="Other."))
+        assert again["staged"] is True
+        assert "Do the new thing." in (d / "SKILL.md").read_text()
 
     def test_batch_refuses_before_any_sibling_op_is_applied(self, tmp_path, monkeypatch):
         from tools import skill_usage

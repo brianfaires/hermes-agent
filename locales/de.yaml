@@ -723,6 +723,7 @@ gateway:
     workspace_unavailable: "⚠️ Der Arbeitsordner dieses Chats existiert nicht mehr ({path}), daher wurde deine Nachricht nicht ausgeführt. Lege den Ordner neu an oder verschiebe den Chat in einen anderen (`/worktree new` in der CLI, „In Projekt verschieben“ in der Desktop-App) und sende deine Nachricht dann erneut."
     launch_credentials_unavailable: "⚠️ Dieser Chat kann den API-Schlüssel, mit dem er gestartet wurde, nicht mehr verwenden{detail}, daher kann darin nichts mehr ausgeführt werden. Ein offener Chat wechselt nie von selbst zu einem anderen Schlüssel, deshalb scheitert /retry genauso. Starte mit /new einen neuen Chat mit deinem aktuellen Schlüssel."
   skills:
+    human_only: "Only a human can approve a staged skill write."
     disabled: "Der Skill **{name}** ist installiert, aber deaktiviert.\nAktivieren Sie ihn mit: `hermes skills config`"
     not_installed: "Der Skill **{name}** ist verfügbar, aber nicht installiert.\nInstallieren Sie ihn mit: `hermes skills install {install_name}`"
     disabled_for_platform: "Der Skill **{name}** ist für {platform} deaktiviert.\nAktivieren Sie ihn mit: `hermes skills config`"

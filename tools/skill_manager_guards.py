@@ -233,8 +233,10 @@ def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
     frontmatter-name forms all resolve to the same record."""
     if action == "create" or not name:
         return None
+    from tools import skill_manager_tool as _smt
+    if _smt._skill_gate_bypass.get():  # fork: replaying a user-approved staged write (/skills approve)
+        return None
     try:
-        from tools import skill_manager_tool as _smt
         from tools import skill_usage
         candidates = {name, Path(name).name}
         if existing := _smt._find_skill(name):
@@ -256,7 +258,9 @@ def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
 def _background_review_preflight(action: str, name: str) -> Optional[dict[str, Any]]:
     """Guards that run on the bare action/name before any handler, for the single-op AND the
     batch path: the content lock (every mutating action) and the ownership delete guard."""
-    if (locked := _locked_guard(name, action)) is not None:
+    # Fork: a foreground write to a locked skill is staged for the user's approval by the write gate
+    # (skill_manager_tool._locked_targets); the review fork keeps the refusal.
+    if (locked := _locked_guard(name, action)) is not None and _is_background_review():
         return locked
     if action != "delete":
         return None

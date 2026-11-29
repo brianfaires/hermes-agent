@@ -672,23 +672,38 @@ _skill_gate_bypass: _ctxvars.ContextVar[bool] = _ctxvars.ContextVar(
     "skill_gate_bypass", default=False)
 
 
-def _run_write_gate(build_staging):
+def _locked_targets(targets) -> list[str]:
+    """Fork: the user-locked skills among *targets* (``(action, name)`` pairs) that a foreground write
+    stages for the user's exact approval instead of being refused. The background review keeps the
+    lock's refusal."""
+    from tools.skill_manager_guards import _is_background_review, _locked_guard
+    if _is_background_review():
+        return []
+    return sorted({name for action, name in targets if _locked_guard(name, action) is not None})
+
+
+def _run_write_gate(build_staging, locked=()):
     """Shared write gate: None to proceed, else a JSON tool result (blocked/staged).
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
-    write_approval cannot be imported."""
+    write_approval cannot be imported. *locked* (fork) stages even with the gate off."""
     try:
         from tools import write_approval as wa
     except Exception:
+        if locked:  # never relax a lock because the staging store is unavailable
+            return tool_error(f"Locked skill {', '.join(locked)}: the change cannot be staged.", success=False)
         return None  # fail open
     decision = wa.evaluate_gate(wa.SKILLS)
-    if decision.allow:
+    if decision.allow and not locked:
         return None
     if decision.blocked:
         return tool_error(decision.message, success=False)
     payload, gist = build_staging(wa)
     record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
+    message = decision.message if not decision.allow else (
+        f"Locked skill {', '.join(locked)}: this change is staged, not applied. Ask the user to review it "
+        f"with /skills diff {record['id']} and apply it with /skills approve {record['id']}.")
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
-                       "gist": gist, "message": decision.message}, ensure_ascii=False)
+                       "gist": gist, "message": message}, ensure_ascii=False)
 
 
 def _apply_skill_write_gate(action, name, **payload_kwargs):
@@ -701,7 +716,7 @@ def _apply_skill_write_gate(action, name, **payload_kwargs):
         gist_kw = {k: payload_kwargs.get(k) or ""
                    for k in ("content", "file_path", "old_string", "new_string")}
         return payload, wa.skill_gist(action, name, **gist_kw)
-    return _run_write_gate(_staging)
+    return _run_write_gate(_staging, locked=_locked_targets([(action, name)]))
 
 
 _FLAT_OP_KEYS = ("content", "category", "file_path", "file_content", "old_string", "new_string",
