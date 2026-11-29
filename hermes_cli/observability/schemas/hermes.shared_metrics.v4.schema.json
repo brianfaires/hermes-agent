@@ -3630,6 +3630,7 @@
                 "computer_use",
                 "connections",
                 "context_engine",
+                "context_read",
                 "cronjob",
                 "custom",
                 "debugging",

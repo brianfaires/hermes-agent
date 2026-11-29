@@ -37,7 +37,13 @@ deployment or normal-day acceptance has occurred.
 
 # Next
 
-Finish exact-head PR CI, squash-merge to main and deploy with the release kit.
+As of 2026-11-29, CI exposed one contract mismatch: the active shared-metrics
+v4 schema omitted the new `context_read` toolset. Added that enum without changing
+legacy schemas or runtime metrics policy; the unchanged contract test reproduces
+the failure. The feature branch is rebased onto current main `234078656f1`.
+
+Finish focused schema and integration verification, exact-head PR CI,
+squash-merge to main and deploy with the release kit.
 Ops then maps approved documents, enables replacement tools and removes broad
 toolsets only after four-surface smoke checks, followed by a normal-day pilot.
 Rollback: revert the source PR and have Ops restore the prior tool selection.
