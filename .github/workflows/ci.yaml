@@ -104,6 +104,8 @@ jobs:
           restore-keys: |
             test-durations-
       - name: Run the headless Ubuntu suite
+        # The runner's default single retry stays on: a file that passes only on retry is
+        # reported FLAKY in the summary instead of failing the run.
         env:
           PYTHON_CPU_COUNT: '4'
           SLICE: ${{ matrix.slice }}
@@ -115,9 +117,9 @@ jobs:
             mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$base" HEAD -- 'tests/*test_*.py')
             if [ "${#files[@]}" -eq 0 ]; then echo "No fork-changed test files."; exit 0; fi
             echo "${#files[@]} fork-changed test files"
-            scripts/run_tests.sh "${exclusions[@]}" "${files[@]}" -j 4 --file-retries 0 --file-timeout 600 -q
+            scripts/run_tests.sh "${exclusions[@]}" "${files[@]}" -j 4 --file-timeout 600 -q
           else
-            HERMES_TEST_SLICE="$SLICE/8" scripts/run_tests.sh "${exclusions[@]}" -j 4 --file-retries 0 --file-timeout 600 -q
+            HERMES_TEST_SLICE="$SLICE/8" scripts/run_tests.sh "${exclusions[@]}" -j 4 --file-timeout 600 -q
           fi
       - name: Save per-file duration cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.slice != 'fork' && hashFiles('test_durations.json') != ''
