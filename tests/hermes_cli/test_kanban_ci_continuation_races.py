@@ -38,19 +38,31 @@ def test_changed_authority_after_preview_is_rechecked_inside_claim(scenario, mon
     assert all(r.ended_at is not None for r in kb.list_runs(conn, task))
 
 
-def test_owner_roundtrip_invalidates_ci_proof_not_authentic_handoff(scenario, monkeypatch):
-    from hermes_cli.kanban_db_ci import qualifies_ci_resume
+@pytest.mark.parametrize("after_resume", [False, True])
+@pytest.mark.parametrize("elapsed", [0, 1], ids=["same_second", "later_second"])
+def test_owner_roundtrip_invalidates_ci_proof_not_authentic_handoff(scenario, monkeypatch, after_resume, elapsed):
+    from hermes_cli.kanban_db_ci import matches_ci_wait, qualifies_ci_resume
     conn, task, run, binding = scenario
-    _resume(conn, task, run, binding)
     comment = conn.execute("SELECT id, body, created_at FROM task_comments WHERE task_id = ?", (task,)).fetchone()
-    assert qualifies_ci_resume(conn, task, [comment])
+    monkeypatch.setattr(dispatch.time, "time", lambda: comment["created_at"])
+    if after_resume:
+        _resume(conn, task, run, binding)
+        assert qualifies_ci_resume(conn, task, [comment])
+    else:
+        assert kb.schedule_task(conn, task, expected_run_id=run, ci_wait=binding)
+        assert matches_ci_wait(conn, task, run, binding)
     # Later-second trusted native handoffs have independent existing authority.
     # The CI proof must not authorize them, nor may this repair disable that guard rule.
-    monkeypatch.setattr(dispatch.time, "time", lambda: comment["created_at"] + 5)
+    monkeypatch.setattr(dispatch.time, "time", lambda: comment["created_at"] + elapsed)
     assert kb.assign_task(conn, task, "other")
     assert kb.assign_task(conn, task, "default")
+    before = kb.get_task(conn, task)
+    assert not matches_ci_wait(conn, task, run, binding)
+    assert not kb.unblock_task(conn, task, expected_scheduled_run_id=run, expected_ci_wait=binding,
+                               ci_result={**binding, "status": "completed", "conclusion": "success"})
+    assert kb.get_task(conn, task) == before
     assert not qualifies_ci_resume(conn, task, [comment])
-    assert dispatch.check_respawn_guard(conn, task) is None
+    assert dispatch.check_respawn_guard(conn, task) == ("active_pr" if elapsed == 0 else None)
 
 
 def test_error_result_owner_fence_is_checked_in_unblock_transaction(scenario):
