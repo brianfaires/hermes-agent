@@ -94,6 +94,15 @@ jobs:
           packages: ripgrep,pnpm
           extras: '["all", "messaging", "tts-premium", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
           test-environment: 'true'
+      - name: Restore per-file duration cache
+        # The runner raises a known-slow file's timeout to 3x its last healthy duration, so load
+        # does not SIGKILL it at the flat cap. Main pushes save it below.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test_durations.json
+          key: test-durations-never-exact
+          restore-keys: |
+            test-durations-
       - name: Run the headless Ubuntu suite
         env:
           PYTHON_CPU_COUNT: '4'
@@ -110,6 +119,12 @@ jobs:
           else
             HERMES_TEST_SLICE="$SLICE/8" scripts/run_tests.sh "${exclusions[@]}" -j 4 --file-retries 0 --file-timeout 600 -q
           fi
+      - name: Save per-file duration cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.slice != 'fork' && hashFiles('test_durations.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test_durations.json
+          key: test-durations-${{ github.run_id }}-${{ matrix.slice }}
 
   # ─────────────────────────────────────────────────────────────────────
   # detect: run the classifier once. Every downstream job reads its outputs
