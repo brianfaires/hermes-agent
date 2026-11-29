@@ -1705,6 +1705,20 @@ def check_respawn_guard(
                 conn, "task_events", task_id, max(pr_times),
                 "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
             return None
+        # A deliberate re-queue AFTER the newest PR comment (an unblock, including a CI
+        # result of any conclusion, or a promote) grants the owner ONE continuation on that
+        # PR: it lifts the guard until any non-benign event (claim, run outcome, block...) uses it up.
+        # Crash/reclaim respawns stay guarded. 2026-11-28: a failed-CI continuation
+        # (t_c240272b) and a controller unblock (t_a93cb692) sat refused for 10 hours.
+        # Event ids order exactly; timestamps are per-second.
+        requeue = conn.execute(
+            "SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind IN ('unblocked', 'promoted') "
+            "AND created_at > ?", (task_id, max(pr_times))).fetchone()[0]
+        if requeue is not None and conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id = ? AND id > ? AND kind NOT IN ("
+                "'commented', 'attached', 'respawn_guarded', 'heartbeat', 'edited', 'linked', "
+                "'unlinked') LIMIT 1", (task_id, requeue)).fetchone() is None:
+            return None
         from hermes_cli.kanban_db_ci import qualifies_ci_resume
         if qualifies_ci_resume(conn, task_id, [c for _, c in pr_comments]):
             return None
