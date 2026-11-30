@@ -12,6 +12,8 @@ import logging
 import os
 from typing import Any, Iterable, Optional
 
+logger = logging.getLogger(__name__)
+
 from agent.delegation_context import owned_kanban_task
 
 
@@ -20,7 +22,6 @@ from agent.delegation_context import owned_kanban_task
 # finalize prompts tell builders to call it) and ``kanban_request_changes`` returns it to
 # ``ready`` (the sdlc-review skill tells reviewers to). Nudging after either asks a worker
 # that did the right thing to ``kanban_complete`` a card it must not close.
-logger = logging.getLogger(__name__)
 
 _TERMINAL_KANBAN_TOOLS = frozenset({
     "kanban_complete",
@@ -78,7 +79,7 @@ def _card_handed_off(task_id: str) -> bool:
         path = kb.kanban_db_path()
         if not path.exists():
             return False
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+        conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=2)
         try:
             row = conn.execute(
                 "SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)
@@ -118,8 +119,8 @@ def build_kanban_stop_nudge(
     if _card_handed_off(tid):
         return None
     tid = tid or "this task"
-    # Reached only when the transcript has no handoff call and the board still shows this run
-    # holding the card, so it never tells a worker to close a card it already sent to review.
+    # Reached unless the transcript has a handoff call or the board positively shows the card
+    # left this run (lookup failures still nudge), so it never tells a worker to close a card it already sent to review.
     return (
         "[System: You are a Hermes kanban worker. A plain-text reply is NOT a "
         "terminal state for the board.\n\n"

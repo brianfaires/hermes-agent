@@ -174,7 +174,7 @@ def claimed_card(clear_kanban_env, tmp_path):
     home.mkdir()
     clear_kanban_env.setenv("HERMES_HOME", str(home))
     clear_kanban_env.setattr(_Path, "home", lambda: tmp_path)
-    clear_kanban_env.setattr(kb, "_INITIALIZED_PATHS", set())
+    clear_kanban_env.setattr(kbc, "_INITIALIZED_PATHS", set())
     kb.init_db()
     conn = kbc.connect()
     try:
