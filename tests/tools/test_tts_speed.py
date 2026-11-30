@@ -48,6 +48,36 @@ class TestEdgeTtsSpeed:
 
 
 # ---------------------------------------------------------------------------
+# ElevenLabs speed
+# ---------------------------------------------------------------------------
+
+class TestElevenLabsSpeed:
+    def _kwargs(self, tts_config, tmp_path):
+        from tools import tts_tool
+
+        with patch("hermes_cli.config.get_env_value", return_value="k"), \
+             patch.object(tts_tool, "_import_elevenlabs") as mock_import:
+            convert = mock_import.return_value.return_value.text_to_speech.convert
+            convert.side_effect = lambda **kw: iter([b"audio"])
+            tts_tool._generate_elevenlabs("hi", str(tmp_path / "out.mp3"), tts_config)
+            return convert.call_args.kwargs
+
+    @pytest.mark.parametrize("cfg, expected", [
+        ({"elevenlabs": {"speed": 1.1}}, 1.1),
+        ({"speed": 0.9}, 0.9),
+        ({"speed": 0.9, "elevenlabs": {"speed": 1.1}}, 1.1),
+        ({"elevenlabs": {"speed": 5}}, 1.2),
+        ({"elevenlabs": {"speed": 0.1}}, 0.7),
+    ])
+    def test_speed_sent(self, cfg, expected, tmp_path):
+        assert self._kwargs(cfg, tmp_path)["voice_settings"] == {"speed": expected}
+
+    @pytest.mark.parametrize("cfg", [{}, {"elevenlabs": {"speed": 1.0}}, {"elevenlabs": {"speed": "fast"}}])
+    def test_speed_omitted(self, cfg, tmp_path):
+        assert "voice_settings" not in self._kwargs(cfg, tmp_path)
+
+
+# ---------------------------------------------------------------------------
 # OpenAI TTS speed
 # ---------------------------------------------------------------------------
 

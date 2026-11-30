@@ -216,17 +216,22 @@ def _elevenlabs_environment_kwargs(el_config: dict[str, Any]) -> dict[str, Any]:
     return {"environment": ElevenLabsEnvironment(base=base_url, wss=wss_url)}
 
 
+def _elevenlabs_voice_settings_kwargs(el_config: dict[str, Any], tts_config: dict[str, Any]) -> dict[str, Any]:
+    """``voice_settings`` kwarg for ElevenLabs ``convert``: speed (0.7-1.2) from ``tts.elevenlabs.speed``,
+    else ``tts.speed``. Empty when unset or 1.0, leaving the voice's saved settings untouched."""
+    speed = _clamped_number(el_config.get("speed", tts_config.get("speed")), float, 0.7, 1.2)
+    return {} if speed is None or speed == 1.0 else {"voice_settings": {"speed": speed}}
+
+
 def _generate_elevenlabs(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
     api_key = _require_key("ELEVENLABS_API_KEY", "elevenlabs", "Get one at https://elevenlabs.io/")
     el_config = tts_config.get("elevenlabs") or {}
     client = _origin()._import_elevenlabs()(api_key=api_key, **_elevenlabs_environment_kwargs(el_config))
-    extra: dict[str, Any] = {}
-    if el_config.get("speed") is not None:
-        extra["voice_settings"] = {"speed": float(el_config["speed"])}
     audio_generator = client.text_to_speech.convert(
         text=text, voice_id=el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
         model_id=el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
-        output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128", **extra)
+        output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128",
+        **_elevenlabs_voice_settings_kwargs(el_config, tts_config))
     with open(output_path, "wb") as f:
         f.writelines(audio_generator)
     return output_path
