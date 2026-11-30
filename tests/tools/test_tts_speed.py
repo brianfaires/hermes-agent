@@ -72,9 +72,26 @@ class TestElevenLabsSpeed:
     def test_speed_sent(self, cfg, expected, tmp_path):
         assert self._kwargs(cfg, tmp_path)["voice_settings"] == {"speed": expected}
 
-    @pytest.mark.parametrize("cfg", [{}, {"elevenlabs": {"speed": 1.0}}, {"elevenlabs": {"speed": "fast"}}])
+    @pytest.mark.parametrize("cfg", [{}, {"elevenlabs": {"speed": 1.0}}, {"elevenlabs": {"speed": "fast"}},
+                                     {"elevenlabs": {"speed": ""}}, {"speed": ""}])
     def test_speed_omitted(self, cfg, tmp_path):
         assert "voice_settings" not in self._kwargs(cfg, tmp_path)
+
+
+    def test_blank_elevenlabs_speed_falls_back_to_global(self, tmp_path):
+        kw = self._kwargs({"speed": 0.9, "elevenlabs": {"speed": None}}, tmp_path)
+        assert kw["voice_settings"] == {"speed": 0.9}
+
+    def test_streamer_passes_voice_settings(self):
+        from tools import tts_streaming
+
+        with patch.object(tts_streaming, "_resolve_key", return_value="k"), \
+             patch("tools.tts_tool._import_elevenlabs") as mock_import:
+            convert = mock_import.return_value.return_value.text_to_speech.convert
+            convert.side_effect = lambda **kw: iter([b"pcm"])
+            streamer = tts_streaming.ElevenLabsStreamer({"speed": 1.1}, {})
+            assert list(streamer.stream("hi")) == [b"pcm"]
+            assert convert.call_args.kwargs["voice_settings"] == {"speed": 1.1}
 
 
 # ---------------------------------------------------------------------------

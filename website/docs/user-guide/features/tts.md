@@ -56,7 +56,7 @@ tts:
   elevenlabs:
     voice_id: "pNInz6obpgDQGcFmaJgB"  # Adam
     model_id: "eleven_multilingual_v2"
-    speed: 1.0                  # 0.7-1.2 (falls back to tts.speed)
+    # speed: 1.0               # 0.7-1.2; overrides tts.speed
   openai:
     model: "gpt-4o-mini-tts"
     voice: "alloy"              # alloy, echo, fable, onyx, nova, shimmer

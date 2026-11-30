@@ -218,8 +218,15 @@ def _elevenlabs_environment_kwargs(el_config: dict[str, Any]) -> dict[str, Any]:
 
 def _elevenlabs_voice_settings_kwargs(el_config: dict[str, Any], tts_config: dict[str, Any]) -> dict[str, Any]:
     """``voice_settings`` kwarg for ElevenLabs ``convert``: speed (0.7-1.2) from ``tts.elevenlabs.speed``,
-    else ``tts.speed``. Empty when unset or 1.0, leaving the voice's saved settings untouched."""
-    speed = _clamped_number(el_config.get("speed", tts_config.get("speed")), float, 0.7, 1.2)
+    else ``tts.speed``. Empty when unset, blank, unparseable or 1.0. ElevenLabs applies a request's
+    voice_settings in place of the voice's stored settings for that request (fields not sent may use
+    API defaults), hence the omission at 1.0."""
+    raw = el_config.get("speed")
+    if raw is None:
+        raw = tts_config.get("speed")
+    if raw is None or raw == "":
+        return {}
+    speed = _clamped_number(raw, float, 0.7, 1.2)
     return {} if speed is None or speed == 1.0 else {"voice_settings": {"speed": speed}}
 
 
