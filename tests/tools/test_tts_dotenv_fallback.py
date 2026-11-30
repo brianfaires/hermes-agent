@@ -56,6 +56,19 @@ class TestDotenvFallbackPerProvider:
 
             mock_import.return_value.assert_called_once_with(api_key="el-dotenv-key")
 
+    def test_elevenlabs_sends_configured_speed(self, tmp_path):
+        from tools import tts_tool
+
+        with patch("hermes_cli.config.get_env_value", return_value="k"), \
+             patch.object(tts_tool, "_import_elevenlabs") as mock_import:
+            convert = mock_import.return_value.return_value.text_to_speech.convert
+            convert.side_effect = lambda **kw: iter([b"audio"])
+            out = str(tmp_path / "out.mp3")
+            tts_tool._generate_elevenlabs("hi", out, {"elevenlabs": {"speed": 1.2}})
+            assert convert.call_args.kwargs["voice_settings"] == {"speed": 1.2}
+            tts_tool._generate_elevenlabs("hi", out, {})
+            assert "voice_settings" not in convert.call_args.kwargs
+
     def test_xai_reads_dotenv_key(self, tmp_path):
         """xAI TTS resolves credentials through ``tools.xai_http``, which reads the
         canonical ``hermes_cli.config.get_env_value`` — the dotenv contract from #17140.
