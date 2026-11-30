@@ -174,15 +174,18 @@ def claimed_card(clear_kanban_env, tmp_path):
     home.mkdir()
     clear_kanban_env.setenv("HERMES_HOME", str(home))
     clear_kanban_env.setattr(_Path, "home", lambda: tmp_path)
-    kb._INITIALIZED_PATHS.clear()
+    clear_kanban_env.setattr(kb, "_INITIALIZED_PATHS", set())
     kb.init_db()
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="ci-wait", assignee="test-worker")
-        kb.claim_task(conn, tid)
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.get_task(conn, tid).status == "running"
+        run_id = kb._current_run_id(conn, tid)
     finally:
         conn.close()
     clear_kanban_env.setenv("HERMES_KANBAN_TASK", tid)
+    clear_kanban_env.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
     return kb, kbc, tid
 
 
@@ -215,3 +218,8 @@ def test_card_still_running_keeps_the_nudge(claimed_card):
     _, _, tid = claimed_card
     nudge = build_kanban_stop_nudge(messages=_plugin_handoff_transcript(), attempts=0)
     assert nudge is not None and tid in nudge
+
+
+def test_no_nudge_when_another_run_owns_the_card(claimed_card, clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_RUN_ID", "999999")
+    assert build_kanban_stop_nudge(messages=_plugin_handoff_transcript(), attempts=0) is None
