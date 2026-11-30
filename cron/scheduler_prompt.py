@@ -290,6 +290,19 @@ _CRON_HINT = (
 )
 
 
+# ``deliver: local`` saves the response without sending it, so the default DELIVERY promise is
+# false there. A separate constant keeps both hints byte-stable for prompt caching.
+_CRON_HINT_LOCAL = _CRON_HINT.replace(
+    "DELIVERY: Your final response will be automatically delivered "
+    "to the user — do NOT use send_message or try to deliver "
+    "the output yourself. Just produce your report/output as your "
+    "final response and the system handles the rest. ",
+    "DELIVERY: Your final response is NOT delivered to anyone; it is "
+    "only saved locally. If your task or skills define a posting "
+    "route, use it. ",
+)
+assert _CRON_HINT_LOCAL != _CRON_HINT
+
 def _run_time_line(job: Optional[dict] = None) -> str:
     """This fire's wall-clock time in the job's pinned zone, else the configured one. The system
     prompt is date-only (byte-stable for caching), so without it a 07:00 brief can't tell itself
@@ -360,7 +373,10 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    prompt = _CRON_HINT + _run_time_line(job) + prompt
+    from cron.scheduler_delivery import _normalize_deliver_value
+
+    hint = _CRON_HINT_LOCAL if _normalize_deliver_value(job.get("deliver")) == "local" else _CRON_HINT
+    prompt = hint + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:
         return _scan_assembled_cron_prompt(
