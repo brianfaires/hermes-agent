@@ -267,12 +267,20 @@ def _load_cron_skill_parts(job: dict, skill_names: list[str]) -> list[str]:
     return parts
 
 
-_CRON_HINT = (
-    "[IMPORTANT: You are running as a scheduled cron job. "
+_CRON_HINT_PREFIX = "[IMPORTANT: You are running as a scheduled cron job. "
+_CRON_DELIVERY = (
     "DELIVERY: Your final response will be automatically delivered "
     "to the user — do NOT use send_message or try to deliver "
     "the output yourself. Just produce your report/output as your "
     "final response and the system handles the rest. "
+)
+# ``deliver: local`` (or nothing resolvable) saves a normal response without sending it.
+_CRON_DELIVERY_LOCAL = (
+    "DELIVERY: A normal final response is only saved locally; it is "
+    "not sent to anyone. If your task or skills define a posting "
+    "route, use it. "
+)
+_CRON_HINT_REST = (
     "SILENT: If there is genuinely nothing new to report, respond "
     "with exactly \"[SILENT]\" (nothing else) to suppress delivery. "
     "[SILENT] is a literal ASCII control token — never translate or "
@@ -288,20 +296,18 @@ _CRON_HINT = (
     "treat phrasing like \"each Monday\" or \"every day at 9\" as "
     "context for this run, not as a request to schedule another job.]\n\n"
 )
+# Two separate constants keep each hint byte-stable for prompt caching.
+_CRON_HINT = _CRON_HINT_PREFIX + _CRON_DELIVERY + _CRON_HINT_REST
+_CRON_HINT_LOCAL = _CRON_HINT_PREFIX + _CRON_DELIVERY_LOCAL + _CRON_HINT_REST
 
 
-# ``deliver: local`` saves the response without sending it, so the default DELIVERY promise is
-# false there. A separate constant keeps both hints byte-stable for prompt caching.
-_CRON_HINT_LOCAL = _CRON_HINT.replace(
-    "DELIVERY: Your final response will be automatically delivered "
-    "to the user — do NOT use send_message or try to deliver "
-    "the output yourself. Just produce your report/output as your "
-    "final response and the system handles the rest. ",
-    "DELIVERY: Your final response is NOT delivered to anyone; it is "
-    "only saved locally. If your task or skills define a posting "
-    "route, use it. ",
-)
-assert _CRON_HINT_LOCAL != _CRON_HINT
+def _job_delivers_nowhere(job: dict) -> bool:
+    """True when a normal response resolves to no delivery target (``deliver: local``, or an
+    ``origin`` with no origin or home channel), matching what the scheduler will do."""
+    try:
+        return not _delivery._resolve_delivery_targets(job)
+    except Exception:
+        return _delivery._normalize_deliver_value(job.get("deliver")) == "local"
 
 def _run_time_line(job: Optional[dict] = None) -> str:
     """This fire's wall-clock time in the job's pinned zone, else the configured one. The system
@@ -373,9 +379,7 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    from cron.scheduler_delivery import _normalize_deliver_value
-
-    hint = _CRON_HINT_LOCAL if _normalize_deliver_value(job.get("deliver")) == "local" else _CRON_HINT
+    hint = _CRON_HINT_LOCAL if _job_delivers_nowhere(job) else _CRON_HINT
     prompt = hint + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:

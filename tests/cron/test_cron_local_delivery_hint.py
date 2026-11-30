@@ -13,7 +13,7 @@ def _prompt(job):
         return _build_job_prompt(job)
 
 
-@pytest.mark.parametrize("deliver", [None, "", "local"])
+@pytest.mark.parametrize("deliver", [None, "", "local", ["local"], "origin"])
 def test_local_job_is_told_its_response_is_only_saved(deliver):
     job = {"prompt": "report"}
     if deliver is not None:
@@ -25,4 +25,8 @@ def test_local_job_is_told_its_response_is_only_saved(deliver):
 
 
 def test_delivering_job_keeps_the_default_hint():
-    assert _prompt({"prompt": "report", "deliver": "telegram"}).startswith(_CRON_HINT)
+    assert _prompt({"prompt": "report", "deliver": "telegram:12345"}).startswith(_CRON_HINT)
+
+
+def test_skills_job_gets_the_local_hint_too():
+    assert _CRON_HINT_LOCAL in _prompt({"skills": ["ghost-skill"], "prompt": "go", "deliver": "local"})
