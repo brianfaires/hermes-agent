@@ -61,6 +61,26 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
     return False
 
 
+def _card_no_longer_running(task_id: Optional[str]) -> bool:
+    """True when the board shows the card already left ``running``: a plugin tool such as
+    kanban-ci-wait's ``kanban_ci_wait`` parked it, so the worker did hand off. Any lookup
+    failure keeps the nudge."""
+    if not task_id:
+        return False
+    try:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect as kbc
+
+        conn = kbc.connect(board=None)
+        try:
+            task = kb.get_task(conn, task_id)
+        finally:
+            conn.close()
+        return task is not None and task.status != "running"
+    except Exception:
+        return False
+
+
 def build_kanban_stop_nudge(
     *,
     messages: Iterable[dict] | None = None,
@@ -77,7 +97,10 @@ def build_kanban_stop_nudge(
     ):
         return None
 
-    tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
+    tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if _card_no_longer_running(tid):
+        return None
+    tid = tid or "this task"
     # The transcript is the status source: this text is only reached when the session made no
     # handoff call, so it never tells a worker to close a card it already sent to review.
     return (
