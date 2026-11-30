@@ -1,11 +1,15 @@
 """A fresh reaction from an authorized human in a DM or group chat reaches the conversation as their turn."""
 
+import asyncio
+import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from gateway import rich_sent_store
 from gateway.platforms.event import MessageEvent
 from plugins.platforms.telegram.telegram_live_gates import refresh_telegram_gates
+
+logger = logging.getLogger(__name__)
 
 # Telegram re-delivers queued updates after a reconnect; an old reaction is not a fresh answer.
 _MAX_AGE_SECONDS = 120
@@ -50,7 +54,13 @@ async def handle_reaction(adapter, update):
     target = str(reaction.message_id)
     # The update carries only the message id; the sent index holds the text of what the bot said,
     # so the turn reads like a reply to that message rather than a bare id.
-    reacted_to = rich_sent_store.lookup(chat_id, target)
+    try:  # an index failure must never cost the reaction its turn
+        reacted_to = await asyncio.to_thread(rich_sent_store.lookup, chat_id, target)
+    except Exception:
+        logger.debug("[Telegram] sent-index lookup failed for reaction target %s", target, exc_info=True)
+        reacted_to = None
+    if reacted_to is None:
+        logger.info("[Telegram] reaction target %s has no indexed text; the turn carries only its id", target)
     source = adapter.build_source(
         chat_id=chat_id, chat_type="dm" if dm else "group", user_id=str(user.id),
         message_id=event_id, thread_id=None, is_bot=False)
