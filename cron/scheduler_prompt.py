@@ -274,11 +274,11 @@ _CRON_DELIVERY = (
     "the output yourself. Just produce your report/output as your "
     "final response and the system handles the rest. "
 )
-# ``deliver: local`` (or nothing resolvable) saves a normal response without sending it.
+# ``deliver: local`` (or unset) saves a normal response without sending it.
 _CRON_DELIVERY_LOCAL = (
     "DELIVERY: A normal final response is only saved locally; it is "
-    "not sent to anyone. If your task or skills define a posting "
-    "route, use it. "
+    "not sent to anyone. Post it elsewhere only if the task below "
+    "explicitly tells you where; otherwise do not send it. "
 )
 _CRON_HINT_REST = (
     "SILENT: If there is genuinely nothing new to report, respond "
@@ -300,14 +300,6 @@ _CRON_HINT_REST = (
 _CRON_HINT = _CRON_HINT_PREFIX + _CRON_DELIVERY + _CRON_HINT_REST
 _CRON_HINT_LOCAL = _CRON_HINT_PREFIX + _CRON_DELIVERY_LOCAL + _CRON_HINT_REST
 
-
-def _job_delivers_nowhere(job: dict) -> bool:
-    """True when a normal response resolves to no delivery target (``deliver: local``, or an
-    ``origin`` with no origin or home channel), matching what the scheduler will do."""
-    try:
-        return not _delivery._resolve_delivery_targets(job)
-    except Exception:
-        return _delivery._normalize_deliver_value(job.get("deliver")) == "local"
 
 def _run_time_line(job: Optional[dict] = None) -> str:
     """This fire's wall-clock time in the job's pinned zone, else the configured one. The system
@@ -379,7 +371,8 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    hint = _CRON_HINT_LOCAL if _job_delivers_nowhere(job) else _CRON_HINT
+    local = _delivery._normalize_deliver_value(job.get("deliver")) == "local"
+    hint = _CRON_HINT_LOCAL if local else _CRON_HINT
     prompt = hint + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:
