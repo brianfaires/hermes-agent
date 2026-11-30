@@ -8,8 +8,11 @@ instead of exiting.
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any, Iterable, Optional
+
+logger = logging.getLogger(__name__)
 
 from agent.delegation_context import owned_kanban_task
 
@@ -19,6 +22,7 @@ from agent.delegation_context import owned_kanban_task
 # finalize prompts tell builders to call it) and ``kanban_request_changes`` returns it to
 # ``ready`` (the sdlc-review skill tells reviewers to). Nudging after either asks a worker
 # that did the right thing to ``kanban_complete`` a card it must not close.
+
 _TERMINAL_KANBAN_TOOLS = frozenset({
     "kanban_complete",
     "kanban_block",
@@ -61,6 +65,39 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
     return False
 
 
+def _card_handed_off(task_id: str) -> bool:
+    """True when the board shows this worker no longer holds the card: it left ``running`` (a
+    plugin tool such as kanban-ci-wait's ``kanban_ci_wait`` parked it) or another run now owns
+    it. Read-only with a short timeout; a missing board or any lookup failure keeps the nudge."""
+    if not task_id:
+        return False
+    try:
+        import sqlite3
+
+        from hermes_cli import kanban_db as kb
+
+        path = kb.kanban_db_path()
+        if not path.exists():
+            return False
+        conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=2)
+        try:
+            row = conn.execute(
+                "SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        logger.debug("kanban stop guard: board lookup for %s failed", task_id, exc_info=True)
+        return False
+    if row is None:
+        return False
+    status, run_id = row
+    if status != "running":
+        return True
+    mine = os.environ.get("HERMES_KANBAN_RUN_ID", "").strip()
+    return bool(mine) and run_id is not None and str(run_id) != mine
+
+
 def build_kanban_stop_nudge(
     *,
     messages: Iterable[dict] | None = None,
@@ -69,7 +106,8 @@ def build_kanban_stop_nudge(
     task_id: Optional[str] = None,
 ) -> Optional[str]:
     """Synthetic follow-up when a kanban worker exits without a terminal tool; ``None`` when
-    the guard should not fire (not a kanban worker, already completed/blocked, budget exhausted)."""
+    the guard should not fire (not a kanban worker, already completed/blocked, budget exhausted,
+    or the board shows the card left this worker's run)."""
     if (
         not kanban_stop_nudge_enabled()
         or attempts >= max_attempts
@@ -77,9 +115,12 @@ def build_kanban_stop_nudge(
     ):
         return None
 
-    tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
-    # The transcript is the status source: this text is only reached when the session made no
-    # handoff call, so it never tells a worker to close a card it already sent to review.
+    tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if _card_handed_off(tid):
+        return None
+    tid = tid or "this task"
+    # Reached unless the transcript has a handoff call or the board positively shows the card
+    # left this run (lookup failures still nudge), so it never tells a worker to close a card it already sent to review.
     return (
         "[System: You are a Hermes kanban worker. A plain-text reply is NOT a "
         "terminal state for the board.\n\n"

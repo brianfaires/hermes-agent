@@ -160,3 +160,66 @@ def test_nudge_still_fires_for_non_terminal_kanban_tool(clear_kanban_env):
     # The nudge offers every worker exit, not just close-out; a card that must go
     # through review must never be steered to ``kanban_complete`` alone.
     assert "kanban_request_review" in nudge and "kanban_block" in nudge
+
+
+@pytest.fixture
+def claimed_card(clear_kanban_env, tmp_path):
+    """A real board with one card claimed by this worker (status ``running``)."""
+    from pathlib import Path as _Path
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    clear_kanban_env.setenv("HERMES_HOME", str(home))
+    clear_kanban_env.setattr(_Path, "home", lambda: tmp_path)
+    clear_kanban_env.setattr(kbc, "_INITIALIZED_PATHS", set())
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="ci-wait", assignee="test-worker")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.get_task(conn, tid).status == "running"
+        run_id = kb._current_run_id(conn, tid)
+    finally:
+        conn.close()
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", tid)
+    clear_kanban_env.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    return kb, kbc, tid
+
+
+def _plugin_handoff_transcript():
+    return [
+        {"role": "user", "content": "work kanban task"},
+        {
+            "role": "assistant",
+            "content": "Parking until CI finishes.",
+            "tool_calls": [
+                {"id": "1", "type": "function", "function": {"name": "kanban_ci_wait", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "name": "kanban_ci_wait", "tool_call_id": "1", "content": "scheduled"},
+    ]
+
+
+def test_no_nudge_once_a_plugin_tool_parked_the_card(claimed_card):
+    kb, kbc, tid = claimed_card
+    conn = kbc.connect()
+    try:
+        kb.schedule_task(conn, tid, reason="waiting on CI")
+        assert kb.get_task(conn, tid).status == "scheduled"
+    finally:
+        conn.close()
+    assert build_kanban_stop_nudge(messages=_plugin_handoff_transcript(), attempts=0) is None
+
+
+def test_card_still_running_keeps_the_nudge(claimed_card):
+    _, _, tid = claimed_card
+    nudge = build_kanban_stop_nudge(messages=_plugin_handoff_transcript(), attempts=0)
+    assert nudge is not None and tid in nudge
+
+
+def test_no_nudge_when_another_run_owns_the_card(claimed_card, clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_RUN_ID", "999999")
+    assert build_kanban_stop_nudge(messages=_plugin_handoff_transcript(), attempts=0) is None
