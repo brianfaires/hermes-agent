@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from gateway.platforms.event import MessageEvent
+from plugins.platforms.telegram.telegram_live_gates import refresh_telegram_gates
 
 # Telegram re-delivers queued updates after a reconnect; an old reaction is not a fresh answer.
 _MAX_AGE_SECONDS = 120
@@ -31,8 +32,10 @@ async def handle_reaction(adapter, update):
     chat_id = str(chat.id)
     dm = chat.type == "private"
     if dm:
-        # A reaction carries no topic, so a DM with topic lanes has nowhere to route it. Strangers
-        # never get a turn: only a positive authorization counts (not the pairing pass-through).
+        # A reaction carries no topic, so a DM with configured topic lanes has nowhere to route it;
+        # in a native private-chat topic it lands in the root DM session. Strangers never get a
+        # turn: only a positive authorization counts (not the pairing pass-through).
+        refresh_telegram_gates(adapter)
         if (chat_id in adapter._dm_topic_chat_ids
                 or adapter._is_sender_authorized(str(user.id), "dm", chat_id) is not True):
             return
