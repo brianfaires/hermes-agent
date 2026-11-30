@@ -116,10 +116,25 @@ async def test_not_a_fresh_authorized_reaction_does_not_handoff(adapter, changes
 
 
 @pytest.mark.asyncio
-async def test_private_chat_reaction_is_not_a_turn(adapter):
-    await adapter._handle_reaction_message(
+async def test_dm_reaction_from_an_allowed_user_is_their_turn():
+    dm_adapter = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra={
+        "allow_from": ["88"], "allowed_chats": ["-100"]}))
+    dm_adapter.handle_message = AsyncMock()
+    await dm_adapter._handle_reaction_message(
         ordinary_update(chat=SimpleNamespace(id=88, type="private", is_forum=None)), None)
-    adapter.handle_message.assert_not_awaited()
+    event = dm_adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "dm" and event.source.chat_id == "88"
+    assert event.text == "[Reacted 👍 to message 472]"
+
+
+@pytest.mark.asyncio
+async def test_dm_reaction_from_an_unlisted_user_is_not_a_turn():
+    dm_adapter = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra={
+        "allow_from": ["77"]}))
+    dm_adapter.handle_message = AsyncMock()
+    await dm_adapter._handle_reaction_message(
+        ordinary_update(chat=SimpleNamespace(id=88, type="private", is_forum=None)), None)
+    dm_adapter.handle_message.assert_not_awaited()
 
 
 @pytest.mark.asyncio

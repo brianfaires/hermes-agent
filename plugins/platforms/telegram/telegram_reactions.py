@@ -1,4 +1,4 @@
-"""A fresh reaction from an authorized human in a group chat reaches the conversation as their turn."""
+"""A fresh reaction from an authorized human in a DM or group chat reaches the conversation as their turn."""
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -18,9 +18,9 @@ async def handle_reaction(adapter, update):
     reaction = getattr(update, "message_reaction", None)
     user = getattr(reaction, "user", None)
     chat = getattr(reaction, "chat", None)
-    # Group chats only (private-chat reactions stay platform events). Anonymous admins/channels
-    # react as actor_chat; forum reactions carry no topic to route to.
-    if (user is None or chat is None or chat.type not in ("group", "supergroup") or chat.is_forum
+    # DMs and plain groups. Anonymous admins/channels react as actor_chat; forum reactions carry
+    # no topic to route to.
+    if (user is None or chat is None or chat.type not in ("private", "group", "supergroup") or chat.is_forum
             or user.is_bot or reaction.actor_chat is not None):
         return
     if (datetime.now(UTC) - reaction.date).total_seconds() > _MAX_AGE_SECONDS:
@@ -29,15 +29,16 @@ async def handle_reaction(adapter, update):
     if not added:  # a removal or an unchanged state
         return
     chat_id = str(chat.id)
-    allowed = adapter._telegram_allowed_chats()
-    if (allowed and chat_id not in allowed) or adapter._topic_gates_pass(None, warn_non_numeric=False) is False:
+    dm = chat.type == "private"
+    allowed = adapter._telegram_allowed_chats()  # group allowlist; DMs are never filtered by it
+    if (not dm and allowed and chat_id not in allowed) or adapter._topic_gates_pass(None, warn_non_numeric=False) is False:
         return
     if not adapter._is_user_authorized_from_message(SimpleNamespace(from_user=user, chat=chat)):
         return
     event_id = f"reaction:{update.update_id}"
     target = str(reaction.message_id)
     source = adapter.build_source(
-        chat_id=chat_id, chat_type="group", user_id=str(user.id),
+        chat_id=chat_id, chat_type="dm" if dm else "group", user_id=str(user.id),
         message_id=event_id, thread_id=None, is_bot=False)
     await adapter.handle_message(MessageEvent(
         text=f"[Reacted {' '.join(added)} to message {target}]",
