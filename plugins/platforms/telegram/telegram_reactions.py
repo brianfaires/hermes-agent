@@ -30,11 +30,18 @@ async def handle_reaction(adapter, update):
         return
     chat_id = str(chat.id)
     dm = chat.type == "private"
-    allowed = adapter._telegram_allowed_chats()  # group allowlist; DMs are never filtered by it
-    if (not dm and allowed and chat_id not in allowed) or adapter._topic_gates_pass(None, warn_non_numeric=False) is False:
-        return
-    if not adapter._is_user_authorized_from_message(SimpleNamespace(from_user=user, chat=chat)):
-        return
+    if dm:
+        # A reaction carries no topic, so a DM with topic lanes has nowhere to route it. Strangers
+        # never get a turn: only a positive authorization counts (not the pairing pass-through).
+        if (chat_id in adapter._dm_topic_chat_ids
+                or adapter._is_sender_authorized(str(user.id), "dm", chat_id) is not True):
+            return
+    else:
+        allowed = adapter._telegram_allowed_chats()
+        if (allowed and chat_id not in allowed) or adapter._topic_gates_pass(None, warn_non_numeric=False) is False:
+            return
+        if not adapter._is_user_authorized_from_message(SimpleNamespace(from_user=user, chat=chat)):
+            return
     event_id = f"reaction:{update.update_id}"
     target = str(reaction.message_id)
     source = adapter.build_source(

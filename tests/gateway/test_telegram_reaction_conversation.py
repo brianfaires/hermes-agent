@@ -115,26 +115,34 @@ async def test_not_a_fresh_authorized_reaction_does_not_handoff(adapter, changes
     adapter.handle_message.assert_not_awaited()
 
 
+def dm_adapter(extra=None, authorized=("88",)):
+    instance = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra=extra or {}))
+    instance.set_authorization_check(lambda user_id, *_a, **_k: user_id in authorized)
+    instance.handle_message = AsyncMock()
+    return instance
+
+
+DM = SimpleNamespace(id=88, type="private", is_forum=None)
+
+
 @pytest.mark.asyncio
-async def test_dm_reaction_from_an_allowed_user_is_their_turn():
-    dm_adapter = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra={
-        "allow_from": ["88"], "allowed_chats": ["-100"]}))
-    dm_adapter.handle_message = AsyncMock()
-    await dm_adapter._handle_reaction_message(
-        ordinary_update(chat=SimpleNamespace(id=88, type="private", is_forum=None)), None)
-    event = dm_adapter.handle_message.await_args.args[0]
+async def test_dm_reaction_from_an_authorized_user_is_their_turn():
+    adapter = dm_adapter({"allowed_chats": ["-100"], "allowed_topics": ["5"]})  # group-only gates
+    await adapter._handle_reaction_message(ordinary_update(chat=DM), None)
+    event = adapter.handle_message.await_args.args[0]
     assert event.source.chat_type == "dm" and event.source.chat_id == "88"
     assert event.text == "[Reacted 👍 to message 472]"
 
 
 @pytest.mark.asyncio
-async def test_dm_reaction_from_an_unlisted_user_is_not_a_turn():
-    dm_adapter = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra={
-        "allow_from": ["77"]}))
-    dm_adapter.handle_message = AsyncMock()
-    await dm_adapter._handle_reaction_message(
-        ordinary_update(chat=SimpleNamespace(id=88, type="private", is_forum=None)), None)
-    dm_adapter.handle_message.assert_not_awaited()
+@pytest.mark.parametrize("adapter_args", [
+    {"authorized": ()},  # stranger: no turn, no pairing reply
+    {"extra": {"dm_topics": [{"chat_id": 88, "topics": []}]}},  # topic lanes: nowhere to route
+])
+async def test_dm_reaction_is_dropped(adapter_args):
+    adapter = dm_adapter(**adapter_args)
+    await adapter._handle_reaction_message(ordinary_update(chat=DM), None)
+    adapter.handle_message.assert_not_awaited()
 
 
 @pytest.mark.asyncio
