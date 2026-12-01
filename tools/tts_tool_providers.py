@@ -218,24 +218,27 @@ def _elevenlabs_environment_kwargs(el_config: dict[str, Any]) -> dict[str, Any]:
 
 
 _ELEVENLABS_SETTING_KEYS = ("stability", "similarity_boost", "style", "use_speaker_boost")
-_ELEVENLABS_SETTINGS_TTL_S = 600.0
-_elevenlabs_settings_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_ELEVENLABS_SETTINGS_TTL_S = 600.0  # dashboard edits to a voice reach speed-adjusted requests within this
+_ELEVENLABS_SETTINGS_FAILURE_TTL_S = 60.0
+_elevenlabs_settings_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
 
 
 def _elevenlabs_stored_settings(client: Any, voice_id: str) -> Optional[dict[str, Any]]:
     """The voice's stored settings (known keys only), cached per voice for 10 minutes; ``None`` when
-    unreadable (e.g. a key without Voices: Read). Failures are not cached, so the next call retries."""
+    unreadable (e.g. a key without Voices: Read) or empty, remembered for a minute so streamed
+    sentences don't each wait on (and warn about) the same failing read."""
     hit = _elevenlabs_settings_cache.get(voice_id)
     now = time.monotonic()
-    if hit is not None and now - hit[0] < _ELEVENLABS_SETTINGS_TTL_S:
+    if hit is not None and now - hit[0] < (_ELEVENLABS_SETTINGS_TTL_S if hit[1] is not None
+                                            else _ELEVENLABS_SETTINGS_FAILURE_TTL_S):
         return hit[1]
     try:
         stored = client.voices.get_settings(voice_id, request_options={"timeout_in_seconds": 5}).model_dump()
+        settings = {key: stored[key] for key in _ELEVENLABS_SETTING_KEYS if stored.get(key) is not None} or None
     except Exception as exc:
         logger.warning("ElevenLabs: could not read voice %s settings (%s); speaking at its stored speed",
                        voice_id, exc)
-        return None
-    settings = {key: stored[key] for key in _ELEVENLABS_SETTING_KEYS if stored.get(key) is not None}
+        settings = None
     _elevenlabs_settings_cache[voice_id] = (now, settings)
     return settings
 
@@ -247,14 +250,12 @@ def _elevenlabs_voice_settings_kwargs(client: Any, voice_id: str, el_config: dic
     ElevenLabs applies a request's voice_settings in place of the voice's stored settings, so the
     stored ones are read and only the speed changes; without them nothing is sent (a speed-only
     payload would reset the voice)."""
-    raw = None
+    speed = None
     for candidate in (tts_config.get("_call_speed"), el_config.get("speed"), tts_config.get("speed")):
         if candidate is not None and candidate != "":
-            raw = candidate
-            break
-    if raw is None:
-        return {}
-    speed = _clamped_number(raw, float, 0.7, 1.2)
+            speed = _clamped_number(candidate, float, 0.7, 1.2)
+            if speed is not None:
+                break
     if speed is None or speed == 1.0:
         return {}
     stored = _elevenlabs_stored_settings(client, voice_id)

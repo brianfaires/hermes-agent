@@ -65,7 +65,7 @@ class TestElevenLabsSpeed:
         with patch("hermes_cli.config.get_env_value", return_value="k"), \
              patch.object(tts_tool, "_import_elevenlabs") as mock_import:
             client = mock_import.return_value.return_value
-            client.voices.get_settings.return_value.model_dump.return_value = stored or {}
+            client.voices.get_settings.return_value.model_dump.return_value = stored or {"stability": 0.5}
             convert = client.text_to_speech.convert
             convert.side_effect = lambda **kw: iter([b"audio"])
             tts_tool._generate_elevenlabs("hi", str(tmp_path / "out.mp3"), tts_config)
@@ -90,13 +90,32 @@ class TestElevenLabsSpeed:
             # A speed-only payload would reset the voice: keep the voice, lose only the speed.
             assert "voice_settings" not in client.text_to_speech.convert.call_args.kwargs
 
+    def test_failed_settings_read_is_remembered_briefly(self, tmp_path):
+        from tools import tts_tool
+
+        with patch("hermes_cli.config.get_env_value", return_value="k"), \
+             patch.object(tts_tool, "_import_elevenlabs") as mock_import:
+            client = mock_import.return_value.return_value
+            client.voices.get_settings.side_effect = RuntimeError("401")
+            client.text_to_speech.convert.side_effect = lambda **kw: iter([b"audio"])
+            for _ in range(3):
+                tts_tool._generate_elevenlabs("hi", str(tmp_path / "out.mp3"), {"elevenlabs": {"speed": 1.1}})
+            assert client.voices.get_settings.call_count == 1
+
+    def test_empty_stored_settings_send_nothing(self, tmp_path):
+        kw = self._kwargs({"elevenlabs": {"speed": 1.1}}, tmp_path, {"stability": None, "speed": 1.0})
+        assert "voice_settings" not in kw
+
+    def test_unparseable_section_speed_falls_back_to_global(self, tmp_path):
+        assert self._kwargs({"speed": 0.9, "elevenlabs": {"speed": "fast"}}, tmp_path)["voice_settings"] == {"stability": 0.5, "speed": 0.9}
+
     def test_per_call_speed_beats_the_elevenlabs_section(self, tmp_path):
         from tools.tts_tool import _apply_call_overrides
         cfg, _ = _apply_call_overrides({"provider": "elevenlabs", "elevenlabs": {"speed": 1.1}}, 0.8)
-        assert self._kwargs(cfg, tmp_path)["voice_settings"] == {"speed": 0.8}
+        assert self._kwargs(cfg, tmp_path)["voice_settings"] == {"stability": 0.5, "speed": 0.8}
 
     def test_blank_elevenlabs_speed_string_falls_back_to_global(self, tmp_path):
-        assert self._kwargs({"speed": 0.9, "elevenlabs": {"speed": ""}}, tmp_path)["voice_settings"] == {"speed": 0.9}
+        assert self._kwargs({"speed": 0.9, "elevenlabs": {"speed": ""}}, tmp_path)["voice_settings"] == {"stability": 0.5, "speed": 0.9}
 
     @pytest.mark.parametrize("cfg, expected", [
         ({"elevenlabs": {"speed": 1.1}}, 1.1),
@@ -106,7 +125,7 @@ class TestElevenLabsSpeed:
         ({"elevenlabs": {"speed": 0.1}}, 0.7),
     ])
     def test_speed_sent(self, cfg, expected, tmp_path):
-        assert self._kwargs(cfg, tmp_path)["voice_settings"] == {"speed": expected}
+        assert self._kwargs(cfg, tmp_path)["voice_settings"] == {"stability": 0.5, "speed": expected}
 
     @pytest.mark.parametrize("cfg", [{}, {"elevenlabs": {"speed": 1.0}}, {"elevenlabs": {"speed": "fast"}},
                                      {"elevenlabs": {"speed": ""}}, {"speed": ""}])
@@ -116,7 +135,7 @@ class TestElevenLabsSpeed:
 
     def test_blank_elevenlabs_speed_falls_back_to_global(self, tmp_path):
         kw = self._kwargs({"speed": 0.9, "elevenlabs": {"speed": None}}, tmp_path)
-        assert kw["voice_settings"] == {"speed": 0.9}
+        assert kw["voice_settings"] == {"stability": 0.5, "speed": 0.9}
 
     def test_streamer_passes_voice_settings(self):
         from tools import tts_streaming
