@@ -2,6 +2,9 @@
 import asyncio
 import hashlib
 import json
+import logging
+import random
+import time
 import uuid
 
 
@@ -51,6 +54,8 @@ def _lift_pause(job_id, pause):
         except ValueError:  # a one-shot whose instant has passed stays paused for the operator
             pass
 
+
+_log = logging.getLogger(__name__)
 
 # Seconds between gateway connect attempts that failed in transport, before anything was submitted.
 _CONNECT_RETRY_DELAYS = (10, 30, 60)
@@ -137,17 +142,24 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     async def remote():
         from hermes_cli.gateway_client import GatewayClientError
         for delay in (*_CONNECT_RETRY_DELAYS, None):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError('cron fire cancelled before submit')
             try:
                 async with connect_gateway() as client:
                     return await observe(lambda op, data: client.rpc('cron.' + op, **data))
-            except GatewayClientError as exc:
-                # A saturated host (the catch-up burst after `hermes resume`) can miss the WebSocket
-                # open timeout. Nothing was submitted yet, so another connect cannot double-run.
-                transport = isinstance(exc.__cause__, (OSError, TimeoutError))
-                if attempted or not transport or delay is None or (
-                        cancel_event is not None and cancel_event.is_set()):
+            except (GatewayClientError, OSError, TimeoutError) as exc:
+                # A saturated host (the catch-up burst after `hermes resume`) can miss the ticket or
+                # WebSocket open timeout. Nothing was submitted yet, so another connect cannot double-run.
+                transport = (isinstance(exc, (OSError, TimeoutError))
+                             or isinstance(exc.__cause__, (OSError, TimeoutError)))
+                if attempted or not transport or delay is None:
                     raise
-                await asyncio.sleep(delay)
+                wait = delay * random.uniform(0.5, 1.5)  # spread a burst's retries apart
+                _log.warning('cron %s: gateway connect failed (%s); retrying in %.0fs',
+                             job['id'], exc.__cause__ or exc, wait)
+                deadline = time.monotonic() + wait
+                while time.monotonic() < deadline and not (cancel_event is not None and cancel_event.is_set()):
+                    await asyncio.sleep(min(1.0, deadline - time.monotonic()))
 
     try:
         if owner is not None:
