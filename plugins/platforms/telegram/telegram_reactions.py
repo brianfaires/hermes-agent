@@ -5,7 +5,6 @@ import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from gateway import rich_sent_store
 from gateway.platforms.event import MessageEvent
 from plugins.platforms.telegram.telegram_live_gates import refresh_telegram_gates
 
@@ -54,11 +53,7 @@ async def handle_reaction(adapter, update):
     target = str(reaction.message_id)
     # The update carries only the message id; the sent index holds the text of what the bot said,
     # so the turn reads like a reply to that message rather than a bare id.
-    try:  # an index failure must never cost the reaction its turn
-        reacted_to = await asyncio.to_thread(rich_sent_store.lookup, chat_id, target)
-    except Exception:
-        logger.debug("[Telegram] sent-index lookup failed for reaction target %s", target, exc_info=True)
-        reacted_to = None
+    reacted_to = await asyncio.to_thread(adapter._sent_text, chat_id, target)
     if reacted_to is None:
         logger.info("[Telegram] reaction target %s has no indexed text; the turn carries only its id", target)
     source = adapter.build_source(
