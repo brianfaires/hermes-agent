@@ -2,6 +2,9 @@
 import asyncio
 import hashlib
 import json
+import logging
+import random
+import time
 import uuid
 
 
@@ -50,6 +53,12 @@ def _lift_pause(job_id, pause):
             resume_job(job_id)
         except ValueError:  # a one-shot whose instant has passed stays paused for the operator
             pass
+
+
+_log = logging.getLogger(__name__)
+
+# Seconds between gateway connect attempts that failed in transport, before anything was submitted.
+_CONNECT_RETRY_DELAYS = (10, 30, 60)
 
 
 def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
@@ -131,8 +140,36 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+        from cron.cancellation import cancel_reason
+        from hermes_cli.gateway_client import GatewayClientError, GatewayUnavailableError
+        from websockets.exceptions import InvalidHandshake, InvalidMessage
+
+        def transient(exc):
+            # Transport trouble a saturated host causes. A permission error, or an HTTP status the owner
+            # answered the upgrade with (InvalidStatus), never heals by waiting.
+            if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+                return False
+            return (isinstance(exc, (OSError, TimeoutError, InvalidMessage))
+                    or isinstance(exc.__cause__, (OSError, TimeoutError))
+                    or (isinstance(exc, GatewayUnavailableError) and exc.state == 'starting'))
+
+        for delay in (*_CONNECT_RETRY_DELAYS, None):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError(f'cron fire cancelled before submit ({cancel_reason(cancel_event)})')
+            try:
+                async with connect_gateway() as client:
+                    return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            except (GatewayClientError, OSError, TimeoutError, InvalidHandshake) as exc:
+                # A saturated host (the catch-up burst after `hermes resume`) can miss the ticket or
+                # WebSocket open timeout. Nothing was submitted yet, so another connect cannot double-run.
+                if attempted or not transient(exc) or delay is None:
+                    raise
+                wait = delay * random.uniform(0.5, 1.5)  # spread a burst's retries apart
+                _log.warning('cron %s: gateway connect failed (%r, cause %r); retrying in %.0fs',
+                             job['id'], exc, exc.__cause__, wait)
+                deadline = time.monotonic() + wait
+                while time.monotonic() < deadline and not (cancel_event is not None and cancel_event.is_set()):
+                    await asyncio.sleep(min(1.0, deadline - time.monotonic()))
 
     try:
         if owner is not None:

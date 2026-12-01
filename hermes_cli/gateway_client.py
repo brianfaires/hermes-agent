@@ -268,7 +268,7 @@ def private_control_query(home: Path, request: bytes, timeout: float = 5) -> byt
         while b"\n" not in data:
             budget = deadline - time.monotonic()
             if budget <= 0:
-                raise GatewayClientError("Gateway bootstrap timed out")
+                raise GatewayClientError("Gateway bootstrap timed out") from TimeoutError()
             peer.settimeout(budget)
             chunk = peer.recv(4096)
             if not chunk or len(data) + len(chunk) > 65536:
