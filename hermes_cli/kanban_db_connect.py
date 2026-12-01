@@ -712,6 +712,28 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
         raise ValueError(f"kanban board {slug!r} does not exist; create it with `hermes kanban boards create {slug}`")
 
 
+def connect_readonly(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> sqlite3.Connection:
+    """Open an existing initialized board without initialization or migrations."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
+    _refuse_dead_board_resurrection(path, board)
+    conn = connect_tracked(
+        path.resolve().as_uri() + "?mode=ro", tracking_path=path,
+        connect_fn=sqlite3.connect, uri=True, isolation_level=None,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.text_factory = _kb._lossy_text
+        conn.execute("PRAGMA query_only=ON")
+        if not _schema_is_present(conn):
+            raise ValueError("Recent completions require an existing initialized Kanban board")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
 def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> sqlite3.Connection:
     """Open (and initialize if needed) the kanban DB. WAL is (re)enabled on
     every connection so a re-created file stays robust; the first connection

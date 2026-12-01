@@ -68,7 +68,14 @@ KANBAN_LIST_SCHEMA = _schema(
         "status, tenant, include_archived, and limit. Returns compact rows "
         "with ids, title, status, assignee, priority, parent/child ids, and "
         "counts. Bounded to 50 rows by default, 200 max, with truncation "
-        "metadata. Also recomputes ready tasks before listing, matching the "
+        "metadata. With completed_since AND completed_until (integer Unix seconds, "
+        "[since,until)), strictly read-only: no initialization, migrations, or ready recomputation. "
+        "Lists CURRENT done cards, not historical completion events; status must be done or omitted "
+        "and include_archived must be false. Compact redacted rows ordered completed_at DESC, id DESC. "
+        "When truncated, repeat kanban_list with cursor=next_cursor and the SAME board, "
+        "completed_since, completed_until, assignee and tenant; keep limit <=200. "
+        "next_cursor=null means exhausted. Use a fixed interval; pages are not a frozen snapshot. "
+        "Without an interval, recomputes ready tasks before listing, matching the "
         "CLI. Orchestrator-only — dispatcher-spawned task workers never see "
         "this tool."
     ),
@@ -82,6 +89,9 @@ KANBAN_LIST_SCHEMA = _schema(
         "tenant": _prop("string", "Optional tenant/project namespace filter."),
         "include_archived": _prop("boolean", "Include archived tasks. Defaults to false."),
         "limit": _prop("integer", "Optional maximum rows to return (default 50, max 200)."),
+        "completed_since": _prop("integer", "Inclusive nonnegative Unix seconds; requires completed_until, since < until, max 9223372036854775807."),
+        "completed_until": _prop("integer", "Exclusive nonnegative Unix seconds; requires completed_since, max 9223372036854775807."),
+        "cursor": _prop("string", "Opaque next_cursor from the prior interval page; repeat the same board, interval, assignee and tenant. No cursor without an interval."),
     },
     [],
 )
