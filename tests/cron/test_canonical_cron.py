@@ -179,3 +179,28 @@ def test_existing_admission_journal_is_not_reconnected(monkeypatch):
     with pytest.raises(CronExecutionUnknown):
         run_canonical_job({'id': 'job'}, execution_id='fire')
     assert calls == ['connect']
+
+
+def test_permission_error_is_not_retried(monkeypatch):
+    from cron.scheduler_authority import run_canonical_job
+    calls = _fail_fast_case(monkeypatch, PermissionError('unsafe control socket'))
+    assert run_canonical_job({'id': 'job'}, execution_id='fire')[0] is False
+    assert calls == ['connect']
+
+
+def test_rejected_handshake_is_retried(monkeypatch):
+    from cron import scheduler_authority
+    from hermes_cli import gateway_client
+    from websockets.exceptions import InvalidHandshake
+    calls = []
+
+    @asynccontextmanager
+    async def rejected():
+        calls.append('connect')
+        raise InvalidHandshake('ticket expired')
+        yield
+
+    monkeypatch.setattr(scheduler_authority, '_CONNECT_RETRY_DELAYS', (0,))
+    monkeypatch.setattr(gateway_client, 'connect_gateway', rejected)
+    assert scheduler_authority.run_canonical_job({'id': 'job'}, execution_id='fire')[0] is False
+    assert calls == ['connect', 'connect']
