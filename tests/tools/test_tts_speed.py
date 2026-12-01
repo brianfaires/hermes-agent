@@ -52,6 +52,13 @@ class TestEdgeTtsSpeed:
 # ---------------------------------------------------------------------------
 
 class TestElevenLabsSpeed:
+    @pytest.fixture(autouse=True)
+    def _fresh_settings_cache(self):
+        from tools import tts_tool_providers
+        tts_tool_providers._elevenlabs_settings_cache.clear()
+        yield
+        tts_tool_providers._elevenlabs_settings_cache.clear()
+
     def _kwargs(self, tts_config, tmp_path, stored=None):
         from tools import tts_tool
 
@@ -65,12 +72,13 @@ class TestElevenLabsSpeed:
             return convert.call_args.kwargs
 
     def test_speed_keeps_the_voices_stored_settings(self, tmp_path):
-        stored = {"stability": 0.3, "similarity_boost": 0.8, "style": None, "use_speaker_boost": True, "speed": 1.0}
+        stored = {"stability": 0.3, "similarity_boost": 0.8, "style": None, "use_speaker_boost": True, "speed": 1.0,
+                  "unknown_field": "x"}
         kw = self._kwargs({"elevenlabs": {"speed": 1.1}}, tmp_path, stored)
         assert kw["voice_settings"] == {"stability": 0.3, "similarity_boost": 0.8, "use_speaker_boost": True,
                                         "speed": 1.1}
 
-    def test_unreadable_stored_settings_send_speed_alone(self, tmp_path):
+    def test_unreadable_stored_settings_send_no_voice_settings(self, tmp_path):
         from tools import tts_tool
 
         with patch("hermes_cli.config.get_env_value", return_value="k"), \
@@ -79,7 +87,16 @@ class TestElevenLabsSpeed:
             client.voices.get_settings.side_effect = RuntimeError("offline")
             client.text_to_speech.convert.side_effect = lambda **kw: iter([b"audio"])
             tts_tool._generate_elevenlabs("hi", str(tmp_path / "out.mp3"), {"elevenlabs": {"speed": 1.1}})
-            assert client.text_to_speech.convert.call_args.kwargs["voice_settings"] == {"speed": 1.1}
+            # A speed-only payload would reset the voice: keep the voice, lose only the speed.
+            assert "voice_settings" not in client.text_to_speech.convert.call_args.kwargs
+
+    def test_per_call_speed_beats_the_elevenlabs_section(self, tmp_path):
+        from tools.tts_tool import _apply_call_overrides
+        cfg, _ = _apply_call_overrides({"provider": "elevenlabs", "elevenlabs": {"speed": 1.1}}, 0.8)
+        assert self._kwargs(cfg, tmp_path)["voice_settings"] == {"speed": 0.8}
+
+    def test_blank_elevenlabs_speed_string_falls_back_to_global(self, tmp_path):
+        assert self._kwargs({"speed": 0.9, "elevenlabs": {"speed": ""}}, tmp_path)["voice_settings"] == {"speed": 0.9}
 
     @pytest.mark.parametrize("cfg, expected", [
         ({"elevenlabs": {"speed": 1.1}}, 1.1),
