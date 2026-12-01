@@ -79,3 +79,45 @@ def test_lost_cron_ack_retains_identity_instead_of_reporting_failure(tmp_path, m
     records = list((get_hermes_home() / 'cron' / 'admissions').glob('*.json'))
     assert len(records) == 1
     assert json.loads(records[0].read_text())['params']['request_id'] == 'fire'
+
+
+def test_transport_connect_failure_is_retried_before_submit(monkeypatch):
+    from cron import scheduler_authority
+    from hermes_cli import gateway_client
+    calls = []
+
+    class Peer:
+        async def rpc(self, method, **params):
+            calls.append(method)
+            return {'status': 'terminal', 'result': [True, 'doc', 'ok', None]} if method == 'cron.status' else {}
+
+    @asynccontextmanager
+    async def flaky():
+        calls.append('connect')
+        if calls.count('connect') < 3:
+            raise gateway_client.GatewayClientError('Gateway connection failed') from TimeoutError()
+        yield Peer()
+
+    monkeypatch.setattr(scheduler_authority, '_CONNECT_RETRY_DELAYS', (0, 0, 0))
+    monkeypatch.setattr(gateway_client, 'connect_gateway', flaky)
+    result = scheduler_authority.run_canonical_job({'id': 'job'}, execution_id='fire')
+    assert calls == ['connect', 'connect', 'connect', 'cron.submit', 'cron.status']
+    assert result == (True, 'doc', 'ok', None)
+
+
+def test_transport_connect_retries_are_bounded(monkeypatch):
+    from cron import scheduler_authority
+    from hermes_cli import gateway_client
+    calls = []
+
+    @asynccontextmanager
+    async def down():
+        calls.append('connect')
+        raise gateway_client.GatewayClientError('Gateway connection failed') from OSError()
+        yield
+
+    monkeypatch.setattr(scheduler_authority, '_CONNECT_RETRY_DELAYS', (0, 0))
+    monkeypatch.setattr(gateway_client, 'connect_gateway', down)
+    result = scheduler_authority.run_canonical_job({'id': 'job'}, execution_id='fire')
+    assert calls == ['connect'] * 3
+    assert result[0] is False and 'connection failed' in result[3]

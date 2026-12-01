@@ -52,6 +52,10 @@ def _lift_pause(job_id, pause):
             pass
 
 
+# Seconds between gateway connect attempts that failed in transport, before anything was submitted.
+_CONNECT_RETRY_DELAYS = (10, 30, 60)
+
+
 def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
     from gateway.session_cron import owner_for_home, operation
     from hermes_cli.gateway_client import connect_gateway
@@ -131,8 +135,19 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+        from hermes_cli.gateway_client import GatewayClientError
+        for delay in (*_CONNECT_RETRY_DELAYS, None):
+            try:
+                async with connect_gateway() as client:
+                    return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            except GatewayClientError as exc:
+                # A saturated host (the catch-up burst after `hermes resume`) can miss the WebSocket
+                # open timeout. Nothing was submitted yet, so another connect cannot double-run.
+                transport = isinstance(exc.__cause__, (OSError, TimeoutError))
+                if attempted or not transport or delay is None or (
+                        cancel_event is not None and cancel_event.is_set()):
+                    raise
+                await asyncio.sleep(delay)
 
     try:
         if owner is not None:
