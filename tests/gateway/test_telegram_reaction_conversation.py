@@ -115,10 +115,45 @@ async def test_not_a_fresh_authorized_reaction_does_not_handoff(adapter, changes
     adapter.handle_message.assert_not_awaited()
 
 
+def dm_adapter(extra=None, authorized=("88",)):
+    instance = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra=extra or {}))
+    instance.set_authorization_check(lambda user_id, *_a, **_k: user_id in authorized)
+    instance.handle_message = AsyncMock()
+    return instance
+
+
+DM = SimpleNamespace(id=88, type="private", is_forum=None)
+
+
 @pytest.mark.asyncio
-async def test_private_chat_reaction_is_not_a_turn(adapter):
-    await adapter._handle_reaction_message(
-        ordinary_update(chat=SimpleNamespace(id=88, type="private", is_forum=None)), None)
+async def test_dm_reaction_from_an_authorized_user_is_their_turn():
+    adapter = dm_adapter({"allowed_chats": ["-100"], "allowed_topics": ["5"]})  # group-only gates
+    await adapter._handle_reaction_message(ordinary_update(chat=DM), None)
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == "dm" and event.source.chat_id == "88"
+    assert event.text == "[Reacted 👍 to message 472]"
+    assert event.reply_to_text is None  # nothing indexed for 472
+
+
+@pytest.mark.asyncio
+async def test_reaction_carries_the_text_of_the_message_it_targets():
+    from gateway import rich_sent_store
+    rich_sent_store.record("88", "472", "Deploy v2 now?")
+    adapter = dm_adapter()
+    await adapter._handle_reaction_message(ordinary_update(chat=DM), None)
+    event = adapter.handle_message.await_args.args[0]
+    assert (event.reply_to_message_id, event.reply_to_text, event.reply_to_is_own_message) == (
+        "472", "Deploy v2 now?", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_args", [
+    {"authorized": ()},  # stranger: no turn, no pairing reply
+    {"extra": {"dm_topics": [{"chat_id": 88, "topics": []}]}},  # topic lanes: nowhere to route
+])
+async def test_dm_reaction_is_dropped(adapter_args):
+    adapter = dm_adapter(**adapter_args)
+    await adapter._handle_reaction_message(ordinary_update(chat=DM), None)
     adapter.handle_message.assert_not_awaited()
 
 

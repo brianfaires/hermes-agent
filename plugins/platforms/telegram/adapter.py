@@ -6371,6 +6371,16 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 break
         return chat_topic, topic_skill
 
+    @staticmethod
+    def _sent_text(chat_id: Any, message_id: Any) -> Optional[str]:
+        """Text of a message we sent, from the sent index (Telegram never echoes it back to us);
+        ``None`` when the index has no entry or cannot be read."""
+        try:
+            from gateway import rich_sent_store
+            return rich_sent_store.lookup(str(chat_id), str(message_id))
+        except Exception:
+            return None
+
     def _reply_context(self, message: Message) -> tuple:
         """``(reply_to_id, reply_to_text)`` for the replied-to message: Telegram's native partial quote
         first, then text/caption (hidden link URLs inlined), rich echo, then the sent index."""
@@ -6385,17 +6395,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if not reply_to_text:
             reply_to_text = rich_message_text(message.reply_to_message) or None
         if not reply_to_text:
-            try:
-                from gateway import rich_sent_store
-                reply_to_text = rich_sent_store.lookup(str(message.chat.id), reply_to_id)
-            except Exception:
-                # Extract reply context if this message is a reply. Prefer Telegram's native partial quote
-                # (message.quote, TextQuote) so a user replying to a single selected substring of a prior
-                # multi-section message doesn't get the whole replied-to message injected into the agent's
-                # context — which can cause the agent to act on unrelated actionable-looking text the user
-                # didn't quote (#22619). Fall back to the full replied-to message text / caption when no
-                # native quote is present.
-                reply_to_text = None
+            reply_to_text = self._sent_text(message.chat.id, reply_to_id)
         if not reply_to_text:
             # The quoted body is unrecoverable: Telegram echoed nothing and the sent index has no
             # entry. Say so — a silently dropped quote makes the agent answer a question whose
