@@ -52,15 +52,34 @@ class TestEdgeTtsSpeed:
 # ---------------------------------------------------------------------------
 
 class TestElevenLabsSpeed:
-    def _kwargs(self, tts_config, tmp_path):
+    def _kwargs(self, tts_config, tmp_path, stored=None):
         from tools import tts_tool
 
         with patch("hermes_cli.config.get_env_value", return_value="k"), \
              patch.object(tts_tool, "_import_elevenlabs") as mock_import:
-            convert = mock_import.return_value.return_value.text_to_speech.convert
+            client = mock_import.return_value.return_value
+            client.voices.get_settings.return_value.model_dump.return_value = stored or {}
+            convert = client.text_to_speech.convert
             convert.side_effect = lambda **kw: iter([b"audio"])
             tts_tool._generate_elevenlabs("hi", str(tmp_path / "out.mp3"), tts_config)
             return convert.call_args.kwargs
+
+    def test_speed_keeps_the_voices_stored_settings(self, tmp_path):
+        stored = {"stability": 0.3, "similarity_boost": 0.8, "style": None, "use_speaker_boost": True, "speed": 1.0}
+        kw = self._kwargs({"elevenlabs": {"speed": 1.1}}, tmp_path, stored)
+        assert kw["voice_settings"] == {"stability": 0.3, "similarity_boost": 0.8, "use_speaker_boost": True,
+                                        "speed": 1.1}
+
+    def test_unreadable_stored_settings_send_speed_alone(self, tmp_path):
+        from tools import tts_tool
+
+        with patch("hermes_cli.config.get_env_value", return_value="k"), \
+             patch.object(tts_tool, "_import_elevenlabs") as mock_import:
+            client = mock_import.return_value.return_value
+            client.voices.get_settings.side_effect = RuntimeError("offline")
+            client.text_to_speech.convert.side_effect = lambda **kw: iter([b"audio"])
+            tts_tool._generate_elevenlabs("hi", str(tmp_path / "out.mp3"), {"elevenlabs": {"speed": 1.1}})
+            assert client.text_to_speech.convert.call_args.kwargs["voice_settings"] == {"speed": 1.1}
 
     @pytest.mark.parametrize("cfg, expected", [
         ({"elevenlabs": {"speed": 1.1}}, 1.1),
@@ -87,11 +106,15 @@ class TestElevenLabsSpeed:
 
         with patch.object(tts_streaming, "_resolve_key", return_value="k"), \
              patch("tools.tts_tool._import_elevenlabs") as mock_import:
-            convert = mock_import.return_value.return_value.text_to_speech.convert
+            client = mock_import.return_value.return_value
+            client.voices.get_settings.return_value.model_dump.return_value = {"stability": 0.4}
+            convert = client.text_to_speech.convert
             convert.side_effect = lambda **kw: iter([b"pcm"])
             streamer = tts_streaming.ElevenLabsStreamer({"speed": 1.1}, {})
             assert list(streamer.stream("hi")) == [b"pcm"]
-            assert convert.call_args.kwargs["voice_settings"] == {"speed": 1.1}
+            assert list(streamer.stream("again")) == [b"pcm"]
+            assert convert.call_args.kwargs["voice_settings"] == {"stability": 0.4, "speed": 1.1}
+            assert client.voices.get_settings.call_count == 1  # once per streamer, not per sentence
 
 
 # ---------------------------------------------------------------------------

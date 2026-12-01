@@ -216,29 +216,39 @@ def _elevenlabs_environment_kwargs(el_config: dict[str, Any]) -> dict[str, Any]:
     return {"environment": ElevenLabsEnvironment(base=base_url, wss=wss_url)}
 
 
-def _elevenlabs_voice_settings_kwargs(el_config: dict[str, Any], tts_config: dict[str, Any]) -> dict[str, Any]:
+def _elevenlabs_voice_settings_kwargs(client: Any, voice_id: str, el_config: dict[str, Any],
+                                      tts_config: dict[str, Any]) -> dict[str, Any]:
     """``voice_settings`` kwarg for ElevenLabs ``convert``: speed (0.7-1.2) from ``tts.elevenlabs.speed``,
-    else ``tts.speed``. Empty when unset, blank, unparseable or 1.0. ElevenLabs applies a request's
-    voice_settings in place of the voice's stored settings for that request (fields not sent may use
-    API defaults), hence the omission at 1.0."""
+    else ``tts.speed`` (the same precedence as Edge). Empty when unset, blank, unparseable or 1.0.
+    ElevenLabs applies a request's voice_settings in place of the voice's stored settings, so the
+    stored ones are read and only the speed changes."""
     raw = el_config.get("speed")
     if raw is None:
         raw = tts_config.get("speed")
     if raw is None or raw == "":
         return {}
     speed = _clamped_number(raw, float, 0.7, 1.2)
-    return {} if speed is None or speed == 1.0 else {"voice_settings": {"speed": speed}}
+    if speed is None or speed == 1.0:
+        return {}
+    try:
+        stored = client.voices.get_settings(voice_id)
+        settings = {k: v for k, v in stored.model_dump().items() if v is not None}
+    except Exception as exc:
+        logger.warning("ElevenLabs: could not read voice %s settings (%s); sending speed alone", voice_id, exc)
+        settings = {}
+    return {"voice_settings": {**settings, "speed": speed}}
 
 
 def _generate_elevenlabs(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
     api_key = _require_key("ELEVENLABS_API_KEY", "elevenlabs", "Get one at https://elevenlabs.io/")
     el_config = tts_config.get("elevenlabs") or {}
     client = _origin()._import_elevenlabs()(api_key=api_key, **_elevenlabs_environment_kwargs(el_config))
+    voice_id = el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID)
     audio_generator = client.text_to_speech.convert(
-        text=text, voice_id=el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
+        text=text, voice_id=voice_id,
         model_id=el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
         output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128",
-        **_elevenlabs_voice_settings_kwargs(el_config, tts_config))
+        **_elevenlabs_voice_settings_kwargs(client, voice_id, el_config, tts_config))
     with open(output_path, "wb") as f:
         f.writelines(audio_generator)
     return output_path
