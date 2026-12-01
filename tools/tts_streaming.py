@@ -238,15 +238,18 @@ class ElevenLabsStreamer(StreamingTTSProvider):
         from tools.tts_tool import _import_elevenlabs
         from tools.tts_tool_providers import (
             DEFAULT_ELEVENLABS_STREAMING_MODEL_ID, DEFAULT_ELEVENLABS_VOICE_ID, _elevenlabs_environment_kwargs,
+            _elevenlabs_voice_settings_kwargs,
         )
         client = _import_elevenlabs()(
             api_key=_resolve_key("ELEVENLABS_API_KEY", "elevenlabs"), **_elevenlabs_environment_kwargs(self.section),
         )
+        voice_id = self.section.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID)
         yield from client.text_to_speech.convert(
-            text=text, voice_id=self.section.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
+            text=text, voice_id=voice_id,
             model_id=self.section.get("streaming_model_id",
                                       self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID)),
-            output_format="pcm_24000")
+            output_format="pcm_24000",
+            **_elevenlabs_voice_settings_kwargs(client, voice_id, self.section, self.tts_config))
 
 
 def _openai_config_api_key() -> str:

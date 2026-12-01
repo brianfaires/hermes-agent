@@ -13,6 +13,7 @@ import base64
 import contextlib
 import json
 import logging
+import time
 import os
 import re
 from dataclasses import dataclass, field
@@ -216,14 +217,61 @@ def _elevenlabs_environment_kwargs(el_config: dict[str, Any]) -> dict[str, Any]:
     return {"environment": ElevenLabsEnvironment(base=base_url, wss=wss_url)}
 
 
+_ELEVENLABS_SETTING_KEYS = ("stability", "similarity_boost", "style", "use_speaker_boost")
+_ELEVENLABS_SETTINGS_TTL_S = 600.0  # dashboard edits to a voice reach speed-adjusted requests within this
+_ELEVENLABS_SETTINGS_FAILURE_TTL_S = 60.0
+_elevenlabs_settings_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
+
+
+def _elevenlabs_stored_settings(client: Any, voice_id: str) -> Optional[dict[str, Any]]:
+    """The voice's stored settings (known keys only), cached per voice for 10 minutes; ``None`` when
+    unreadable (e.g. a key without Voices: Read) or empty, remembered for a minute so streamed
+    sentences don't each wait on (and warn about) the same failing read."""
+    hit = _elevenlabs_settings_cache.get(voice_id)
+    now = time.monotonic()
+    if hit is not None and now - hit[0] < (_ELEVENLABS_SETTINGS_TTL_S if hit[1] is not None
+                                            else _ELEVENLABS_SETTINGS_FAILURE_TTL_S):
+        return hit[1]
+    try:
+        stored = client.voices.get_settings(voice_id, request_options={"timeout_in_seconds": 5}).model_dump()
+        settings = {key: stored[key] for key in _ELEVENLABS_SETTING_KEYS if stored.get(key) is not None} or None
+    except Exception as exc:
+        logger.warning("ElevenLabs: could not read voice %s settings (%s); speaking at its stored speed",
+                       voice_id, exc)
+        settings = None
+    _elevenlabs_settings_cache[voice_id] = (now, settings)
+    return settings
+
+
+def _elevenlabs_voice_settings_kwargs(client: Any, voice_id: str, el_config: dict[str, Any],
+                                      tts_config: dict[str, Any]) -> dict[str, Any]:
+    """``voice_settings`` kwarg for ElevenLabs ``convert``: speed (0.7-1.2) from the per-call speed,
+    else ``tts.elevenlabs.speed``, else ``tts.speed``. Empty when unset, blank, unparseable or 1.0.
+    ElevenLabs applies a request's voice_settings in place of the voice's stored settings, so the
+    stored ones are read and only the speed changes; without them nothing is sent (a speed-only
+    payload would reset the voice)."""
+    speed = None
+    for candidate in (tts_config.get("_call_speed"), el_config.get("speed"), tts_config.get("speed")):
+        if candidate is not None and candidate != "":
+            speed = _clamped_number(candidate, float, 0.7, 1.2)
+            if speed is not None:
+                break
+    if speed is None or speed == 1.0:
+        return {}
+    stored = _elevenlabs_stored_settings(client, voice_id)
+    return {} if stored is None else {"voice_settings": {**stored, "speed": speed}}
+
+
 def _generate_elevenlabs(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
     api_key = _require_key("ELEVENLABS_API_KEY", "elevenlabs", "Get one at https://elevenlabs.io/")
     el_config = tts_config.get("elevenlabs") or {}
     client = _origin()._import_elevenlabs()(api_key=api_key, **_elevenlabs_environment_kwargs(el_config))
+    voice_id = el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID)
     audio_generator = client.text_to_speech.convert(
-        text=text, voice_id=el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
+        text=text, voice_id=voice_id,
         model_id=el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
-        output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128")
+        output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128",
+        **_elevenlabs_voice_settings_kwargs(client, voice_id, el_config, tts_config))
     with open(output_path, "wb") as f:
         f.writelines(audio_generator)
     return output_path

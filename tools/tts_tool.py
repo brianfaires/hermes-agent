@@ -263,7 +263,10 @@ def _apply_call_overrides(tts_config: dict[str, Any], speed: Optional[float]):
     (#90109): there is no per-call override, so a leaked platform hint cannot reroute speech to
     another vendor behind the operator's back."""
     if speed is not None:
-        tts_config = {**tts_config, "speed": max(0.25, min(4.0, float(speed)))}
+        clamped = max(0.25, min(4.0, float(speed)))
+        # ``_call_speed`` lets a provider whose own section speed outranks ``tts.speed`` (ElevenLabs)
+        # still honour the per-call value.
+        tts_config = {**tts_config, "speed": clamped, "_call_speed": clamped}
     return tts_config, _get_provider(tts_config)
 
 
