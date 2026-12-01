@@ -540,6 +540,51 @@ kanban_create(
 kanban_complete(summary="decomposed into 2 research tasks + 1 writer; linked dependencies")
 ```
 
+### Read-only recent completions
+
+For a daily report, call the existing `kanban_list` with **both** `completed_since`
+and `completed_until`: nonnegative integer Unix seconds defining `[since, until)`.
+Booleans, floats, strings, values above `9223372036854775807`, and `since >= until`
+are rejected. In this mode, `status` must be omitted (defaults to `done`) or `done`,
+and `include_archived=true` is rejected. `board`, `assignee`, and `tenant` retain
+their usual filtering and board-resolution behavior.
+
+```json
+{"board":"operations","completed_since":1795996800,"completed_until":1796083200,"limit":50}
+```
+
+This path opens an **existing initialized board read-only**, without creating a
+board, initializing or migrating its schema, backfilling data, or recomputing
+ready tasks. Missing or uninitialized boards return an error. Worker/delegated
+admission is unchanged. Ordinary calls without an interval retain their existing
+behavior, including ready-task recomputation.
+
+Results describe **currently done cards**, ordered by `completed_at DESC, id DESC`.
+They are not an immutable history of completion events: reopened and archived cards
+are excluded. Recent-mode rows contain `id`, a bounded redacted `title`, `status`,
+`priority`, `completed_at`, and bounded redacted `assignee` and `tenant`; they do not
+include bodies, results, events, or relationship lists.
+
+The default page size is 50, maximum 200. Each response preserves `tasks`, `count`,
+`limit`, `truncated`, `next_limit` (null in this mode), and `promoted` (always zero).
+When `truncated` is true, call `kanban_list` again with `cursor` equal to the returned
+`next_cursor`, repeating the **same `board`, `completed_since`, `completed_until`,
+`assignee`, and `tenant`** (including omitted filters). Keep `limit` at most 200:
+
+```json
+{"board":"operations","completed_since":1795996800,"completed_until":1796083200,"limit":50,"cursor":"<next_cursor from previous response>"}
+```
+
+Stop when `next_cursor` is null. Cursors are opaque continuation tokens, not secrets
+or authorization grants; malformed tokens and tokens for another scope are rejected
+before opening the database. A cursor without an interval is invalid. No raw SQL
+or arbitrary sorting arguments are accepted.
+
+Keep the interval fixed across pages. Keyset pagination resolves timestamp ties
+without repeating stable rows, but it is **not a frozen historical snapshot**:
+concurrent completion, reopening, reassignment, or archival can change which cards
+qualify between calls.
+
 The "(Orchestrators)" tools — `kanban_list`, `kanban_create`, `kanban_link`, `kanban_unblock`, and `kanban_comment` on foreign tasks — are available through the same toolset; the convention (encoded in the auto-injected kanban guidance) is that worker profiles don't fan out or route unrelated work, and orchestrator profiles don't execute implementation work. Dispatcher-spawned workers are still task-scoped for destructive lifecycle operations and cannot mutate unrelated tasks.
 
 ### Why tools instead of shelling to `hermes kanban`
