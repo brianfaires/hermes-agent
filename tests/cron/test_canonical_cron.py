@@ -188,16 +188,16 @@ def test_permission_error_is_not_retried(monkeypatch):
     assert calls == ['connect']
 
 
-def test_rejected_handshake_is_retried(monkeypatch):
+def test_handshake_dropped_mid_upgrade_is_retried(monkeypatch):
     from cron import scheduler_authority
     from hermes_cli import gateway_client
-    from websockets.exceptions import InvalidHandshake
+    from websockets.exceptions import InvalidMessage
     calls = []
 
     @asynccontextmanager
     async def rejected():
         calls.append('connect')
-        raise InvalidHandshake('ticket expired')
+        raise InvalidMessage('did not receive a valid HTTP response')
         yield
 
     monkeypatch.setattr(scheduler_authority, '_CONNECT_RETRY_DELAYS', (0,))

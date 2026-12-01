@@ -142,13 +142,14 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     async def remote():
         from cron.cancellation import cancel_reason
         from hermes_cli.gateway_client import GatewayClientError, GatewayUnavailableError
-        from websockets.exceptions import InvalidHandshake
+        from websockets.exceptions import InvalidHandshake, InvalidMessage
 
         def transient(exc):
-            # Transport trouble a saturated host causes; a permission error never heals by waiting.
+            # Transport trouble a saturated host causes. A permission error, or an HTTP status the owner
+            # answered the upgrade with (InvalidStatus), never heals by waiting.
             if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
                 return False
-            return (isinstance(exc, (OSError, TimeoutError, InvalidHandshake))
+            return (isinstance(exc, (OSError, TimeoutError, InvalidMessage))
                     or isinstance(exc.__cause__, (OSError, TimeoutError))
                     or (isinstance(exc, GatewayUnavailableError) and exc.state == 'starting'))
 
