@@ -23,6 +23,10 @@ from tests.waiting import async_wait_until
 FOLLOWERS = ('FOLLOWER_1', 'FOLLOWER_2', 'FOLLOWER_3')
 
 
+def first_word(text):
+    return str(text).split(' ', 1)[0]
+
+
 class CompactingModel(BaseHTTPRequestHandler):
     """Summarizes on the `summary` model; the first post-summary turn request parks until released."""
 
@@ -194,11 +198,17 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
         order = [r['text'] for r in peer.requests if r['model'] == 'original' and r['text'] in FOLLOWERS]
         assert order == list(FOLLOWERS), order
         assert executed(compacting['text'][:12]) == before['compacting_requests'], 'compacted turn replayed'
+        # Which turn crosses the threshold shifts with the environment's system prompt size, so the
+        # folded middle is read from the compacted transcript: sent before it, but not kept verbatim.
+        kept = {first_word(c) for _, _, c in before['compacted']}
+        last = int(compacting['input_id'].split('-')[1])
+        folded = {m for i in range(last) for m in (f'PRESSURE_{i}', f'ACK_PRESSURE_{i}')} - kept
+        assert folded and 'PRESSURE_0' in kept, before['compacted']
         for name in FOLLOWERS:
             wire = next(r['wire'] for r in peer.requests if r['text'] == name)
             # protect_first_n keeps PRESSURE_0 verbatim; the compacted middle is only inside the summary.
-            turns = [str(m.get('content', '')) for m in json.loads(wire)]
-            assert 'SUMMARY_RETAINED_FACTS' in wire and not any(t.startswith('PRESSURE_1 ') for t in turns), name
+            turns = {first_word(m.get('content', '')) for m in json.loads(wire)}
+            assert 'SUMMARY_RETAINED_FACTS' in wire and not turns & folded, (name, turns & folded)
         settled = admissions()
         assert {r['target_session_id'] for r in settled} == {sid}
         assert [r['request_id'] for r in settled][-3:] == list(FOLLOWERS)

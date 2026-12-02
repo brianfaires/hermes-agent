@@ -134,6 +134,22 @@ def recorded_served(root):
     return json.loads((root / 'gateway_state.json').read_text(encoding='utf-8')).get('served_profiles')
 
 
+def rescan_parks(root, mux, names):
+    """Rescan and return ``identify`` once exactly ``names`` are parked by it.
+
+    The verb waits 5s for the reconcile, then answers ``pending`` while it continues: building a
+    runtime before the config is refused can outlast that on a loaded runner, so the verdict is read
+    from ``identify`` rather than from the reply alone."""
+    result = control(root, 'rescan-profiles')
+    if not result.get('pending'):
+        assert sorted(result['parked']) == sorted(names), (result, tail(mux))
+
+    def parked():
+        desc = control(root, 'identify')
+        return desc if set(names) <= set(desc.get('parked_profiles', {})) else None
+    return wait_until(parked, timeout=60, interval=.2, what=f'{names} parked')
+
+
 def wait_recorded(root, predicate, what):
     """gateway_state.json is written by the runtime-status writer thread after the control reply
     (publish_runtime_status enqueues, never waits), so the recorded set is eventually consistent."""
@@ -290,9 +306,7 @@ def test_invalid_hot_profile_config_is_parked_and_unserved(mux):
         added = root / 'profiles' / 'invalid-hot'
         added.mkdir(parents=True, mode=0o700)
         (added / 'config.yaml').write_text(json.dumps(invalid), encoding='utf-8')
-        result = control(root, 'rescan-profiles')
-        desc = control(root, 'identify')
-        assert result['parked'] == ['invalid-hot'], (result, tail(mux))
+        desc = rescan_parks(root, mux, ['invalid-hot'])
         assert added.resolve() not in served_homes(desc), desc
         assert 'invalid-hot' in desc.get('parked_profiles', {}), desc
         wait_recorded(root, lambda r: 'invalid-hot' not in r, 'invalid-hot never recorded')
@@ -301,11 +315,9 @@ def test_invalid_hot_profile_config_is_parked_and_unserved(mux):
         # into an invalid configuration.
         assert mux['boot'].resolve() in served_homes(desc)
         (mux['boot'] / 'config.yaml').write_text(json.dumps(invalid), encoding='utf-8')
-        result = control(root, 'rescan-profiles')
-        desc = control(root, 'identify')
         # An explicit control-socket rescan retries parked profiles by design, so the still-invalid
         # 'invalid-hot' is re-parked alongside 'boot' (never served in between).
-        assert sorted(result['parked']) == ['boot', 'invalid-hot'], (result, tail(mux))
+        desc = rescan_parks(root, mux, ['boot', 'invalid-hot'])
         assert added.resolve() not in served_homes(desc), desc
         assert mux['boot'].resolve() not in served_homes(desc), desc
         assert 'boot' in desc.get('parked_profiles', {}), desc
