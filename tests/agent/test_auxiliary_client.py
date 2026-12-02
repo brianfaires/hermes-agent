@@ -4217,16 +4217,19 @@ class TestAuxUnhealthyCache:
         _reset_aux_unhealthy_cache()
 
 
-    def test_ttl_expiry_evicts(self):
+    def test_ttl_expiry_evicts(self, monkeypatch):
+        import agent.auxiliary_client as aux
         from agent.auxiliary_client import (
             _mark_provider_unhealthy,
             _is_provider_unhealthy,
             _aux_unhealthy_until,
         )
-        _mark_provider_unhealthy("openrouter", ttl=0.01)
+        # A pinned clock: a real sub-second TTL can lapse before the first check on a loaded runner.
+        now = [1_000_000.0]
+        monkeypatch.setattr(aux.time, "time", lambda: now[0])
+        _mark_provider_unhealthy("openrouter", ttl=60)
         assert _is_provider_unhealthy("openrouter") is True
-        import time
-        time.sleep(0.02)
+        now[0] += 61
         # Lazy eviction: first lookup after expiry returns False AND removes the entry.
         assert _is_provider_unhealthy("openrouter") is False
         assert "openrouter" not in _aux_unhealthy_until
