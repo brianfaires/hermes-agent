@@ -3,6 +3,9 @@
 # matched staged files to the job: a commit no job matches never sets up an environment.
 # An unactivated shell has no `just`, a PM tool: it comes from this checkout's own
 # environment (scripts/run-in-hermes-env), never from a venv on PATH or `uv run`.
+# A hook never installs that environment: a commit from a fresh worktree fails fast
+# with setup instructions instead of provisioning a runtime (HERMES_NO_SYNC).
+export HERMES_NO_SYNC=1
 if command -v just >/dev/null 2>&1; then
     exec just "$@"
 fi

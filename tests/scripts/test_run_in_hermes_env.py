@@ -95,10 +95,14 @@ def _record(root: Path, *, test_environment: bool = True) -> None:
                              test_environment=test_environment)
 
 
-def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json"):
+def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json",
+            no_sync: bool = False):
     """Drive the runner as a caller would; the shim dir is on PATH like any tool dir."""
     env = {**os.environ, "PATH": f"{posix(root / 'shim')}{os.pathsep}{os.environ.get('PATH', '')}"}
     env.pop("__HERMES_ACTIVATED", None)
+    env.pop("HERMES_NO_SYNC", None)
+    if no_sync:
+        env["HERMES_NO_SYNC"] = "1"
     if sentinel is not None:
         env["__HERMES_ACTIVATED"] = sentinel.replace("{root}", posix(root))
     return subprocess.run(
@@ -178,3 +182,25 @@ def test_no_command_is_a_usage_error(checkout: Path):
     run = _run_in(checkout, sentinel=None)
     assert run.returncode == 2
     assert "usage" in run.stderr
+
+
+def test_no_sync_fails_fast_instead_of_provisioning(checkout: Path):
+    """Git hooks set HERMES_NO_SYNC: a fresh worktree's commit must not install
+    a runtime (the 2026-12-01 /fast-all incident), only explain what to do."""
+    ran = checkout / "ran"
+    run = _run_in(checkout, "touch", posix(ran), sentinel=None, no_sync=True)
+    assert run.returncode != 0
+    assert "SYNCED" not in run.stderr
+    assert "--no-verify" in run.stderr
+    assert not ran.exists()
+
+
+def test_no_sync_still_runs_in_a_current_environment(checkout: Path):
+    _record(checkout)
+    run = _run_in(checkout, "true", no_sync=True)
+    assert run.returncode == 0, run.stderr
+    assert "SYNCED" not in run.stderr
+
+
+def test_git_hook_jobs_never_sync():
+    assert "export HERMES_NO_SYNC=1" in (REPO_ROOT / "scripts" / "hook-just").read_text(encoding="utf-8")
