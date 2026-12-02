@@ -7,6 +7,7 @@
 #   hermes_apply_env SCRIPT         evaluate a composed `sh` script into this shell
 #   hermes_activation_current REPO  is the inherited environment still REPO's?
 #   hermes_ensure_env REPO          sync, compose and apply unless it is current
+#                                   (with HERMES_NO_SYNC set, fail instead of syncing)
 #
 # pm records, beside the installed-state file named by __HERMES_ACTIVATED, one
 # stamp per dependency input carrying the exact mtime that input had when the
@@ -117,6 +118,11 @@ hermes_activation_current() {
 hermes_ensure_env() {
     local repo="$1" script
     hermes_activation_current "$repo" && return 0
+    if [ -n "${HERMES_NO_SYNC:-}" ]; then
+        echo "This checkout's Hermes dev environment is missing or stale, and HERMES_NO_SYNC forbids setting one up here." >&2
+        echo "Set it up with \`source ./activate\`, or run the lint yourself and commit with --no-verify." >&2
+        return 1
+    fi
     hermes_sync "$repo" || {
         echo "setup failed" >&2
         return 1
