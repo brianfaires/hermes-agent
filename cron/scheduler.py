@@ -2559,6 +2559,9 @@ def run_job(
         if setup.blocked is not None:
             return setup.blocked
         model = setup.model
+        # The provider this run actually resolved to (after any fallback): only a model run on the
+        # exhausted provider itself closes its usage outage (cron/provider_outage.py).
+        job["_run_provider"] = str((setup.runtime or {}).get("provider") or "")
 
         # Open state.db only after every early-return gate has passed.
         _session_db = _open_cron_session_db(job)
@@ -2605,12 +2608,13 @@ def run_job(
             from cron.unreachable_retry import is_model_unreachable_failure
             if is_model_unreachable_failure(e, agent):
                 job["_model_unreachable"] = True
-            # Provider usage window closed for a known duration (cron/quota_hold.py): flag it so the
-            # bookkeeping tail parks the job past the window instead of re-firing into it (#89376).
+            # Provider usage exhausted: one alert per outage, schedule kept (cron/provider_outage.py).
+            from cron.provider_outage import provider_of_failure
             from cron.quota_hold import hold_seconds_from_failure
-            _hold_s = hold_seconds_from_failure(e)
-            if _hold_s:
-                job["_quota_hold_seconds"] = _hold_s
+            _quota_provider = provider_of_failure(e)
+            if _quota_provider:
+                job["_quota_provider"] = _quota_provider
+                job["_quota_hold_seconds"] = hold_seconds_from_failure(e)
         except Exception:  # classification must never mask the real failure
             logger.debug("Job '%s': unreachable-failure classification failed", job_id)
         # No audit row when we failed before the agent existed; the audit write must never raise.
@@ -2892,6 +2896,11 @@ def _compose_run_delivery(
     elif success:
         deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
+        from cron import provider_outage
+        if provider_outage.close_outage(job.get("_run_provider")):
+            notice = provider_outage.recovery_notice(job["_run_provider"])
+            silent = not (final_response or "").strip() or _is_cron_silence_response(final_response)
+            deliver_content = notice if silent else f"{final_response}\n\n{notice}"
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
         # already acked it (closed) or was already told (alerted, inside the reminder cooldown).
@@ -2909,12 +2918,17 @@ def _compose_run_delivery(
             deliver_content = generic_failure_notice(
                 job.get("name") or job["id"], job["id"], err.strip().rstrip("."),
             ) + _failure_streak_nudge(job)
+        elif job.get("_quota_provider"):
+            # One alert opens a provider usage outage; later usage failures stay quiet.
+            from cron import provider_outage
+            provider = job["_quota_provider"]
+            deliver_content = (
+                _summarize_cron_failure_for_delivery(job, error)
+                + provider_outage.outage_notice(provider, job.get("_quota_hold_seconds"))
+            ) if provider_outage.open_outage(provider, job) else ""
         else:
-            from cron.quota_hold import hold_notice
             deliver_content = (
                 _summarize_cron_failure_for_delivery(job, error) + _failure_streak_nudge(job)
-                # The one alert on entering a provider-window hold says so (#89376).
-                + hold_notice(job, job.get("_quota_hold_seconds"))
             )
     return deliver_content, blocked_config, blocked_config_silent, incident_acked, failure_incident_id
 

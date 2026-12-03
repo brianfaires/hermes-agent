@@ -83,11 +83,9 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if is_retry_run(job):
         # A re-run of an occurrence that already counted: must not spend another repeat slot.
         mark_kwargs["ladder_rung"] = True
-    _hold_s = job.pop("_quota_hold_seconds", None)
-    if not d.success and _hold_s:
-        # Provider window closed for a known duration: park past it (cron/quota_hold.py, #89376).
-        mark_kwargs["quota_hold_seconds"] = _hold_s
-        mark_kwargs["recover_consumed_fire"] = bool(job.get("_scheduled_instant"))
+    # Usage-outage verdicts only shape delivery; the job keeps its schedule (cron/provider_outage.py).
+    for flag in ("_quota_hold_seconds", "_quota_provider", "_run_provider"):
+        job.pop(flag, None)
     if d.success and not d.delivery_error and d.should_deliver and job.get("last_delivery_queued"):
         mark_kwargs["status"] = "delivery_queued"
     if fire_owner is not None:
