@@ -155,10 +155,10 @@ def _create(authority, actor, params):
 # ``gateway.errors.cron_session_read_only``, rendered in the owning profile's language.
 CRON_SESSION_READ_ONLY_SURFACE = {'layer': 'gateway', 'code': 'cron_session_read_only', 'retryable': False}
 
-# Run-side verdicts run_job stamps on the job dict for the firing scheduler's bookkeeping tail
-# (cron/quota_hold.py parks past a closed usage window; cron/unreachable_retry.py re-runs a
-# never-reached model). They cross the authority boundary inside the cron result.
-RUN_JOB_FLAGS = ('_model_unreachable', '_quota_hold_seconds')
+# Run-side verdicts run_job stamps on the job dict for the firing scheduler's delivery and
+# bookkeeping tail (cron/provider_outage.py alerts once per usage outage; cron/unreachable_retry.py
+# re-runs a never-reached model). They cross the authority boundary inside the cron result.
+RUN_JOB_FLAGS = ('_model_unreachable', '_quota_hold_seconds', '_quota_provider', '_run_provider')
 
 
 async def operation(authority, name, params, actor=None):

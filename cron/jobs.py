@@ -2459,8 +2459,6 @@ def mark_job_run(
     execution_id: Optional[str] = None,
     model_unreachable: bool = False,
     ladder_rung: bool = False,
-    quota_hold_seconds: Optional[float] = None,
-    recover_consumed_fire: bool = False,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
@@ -2478,11 +2476,9 @@ def mark_job_run(
     re-runs (``is_retry_run``); its occurrence already counted, so ``repeat.completed`` is not
     bumped again.
 
-    ``quota_hold_seconds``: the provider said it stays closed for this long (a quota 429 with
-    ``retry after <N>s``). Recurring jobs are parked through the window instead of re-firing into
-    it on every tick. ``recover_consumed_fire`` lets a scheduled sparse cron recover its
-    consumed fire when the provider reopens; manual runs retain the natural schedule
-    (cron/quota_hold.py, #89376).
+    A provider usage failure keeps the natural schedule: each fire re-checks usage, so an early
+    reset is honored at the next fire (cron/provider_outage.py). Legacy ``quota_hold_until``
+    markers are cleared here.
     """
     def apply(jobs, _i, job):
         if execution_id is not None and execution_id in job.get("canonical_completions", []):
@@ -2514,10 +2510,7 @@ def mark_job_run(
         else:
             # Any run that reached the model (either outcome) resets the re-run ladder.
             clear_state(job)
-        if not success and quota_hold_seconds and not is_terminal_job(job):
-            quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
-        else:
-            quota_hold.clear_state(job)
+        quota_hold.clear_state(job)
         # A run rewrites all jobs, including legacy failure stamps on idle siblings.
         for stored_job in jobs:
             jobs_error_text.scrub_retained_stamps(stored_job)
