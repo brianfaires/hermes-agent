@@ -3170,7 +3170,13 @@ def block_task(
                 "kind": kind, "reason": reason, "classified_in_place": True,
             })
             return True
-        source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
+        # A parked card (``scheduled`` until a time, ``todo`` on a dependency) can turn into a
+        # decision wait; without this the controller had no supported way to ask a human
+        # (2026-12-02: a scheduled card could not become ``needs_input``). Blocking drops the
+        # parked release trigger: ``release_due_scheduled`` only releases ``scheduled`` cards.
+        status_now = cur_row["status"]
+        source_status = (_retry_status_for_run(conn, task_id) if status_now == "running"
+                         else status_now if status_now in ("scheduled", "todo") else "ready")
         requested_kind = kind
         rekind_reason = None
         # ``dependency`` only waits on incomplete parents. A worker filing that
@@ -3195,7 +3201,8 @@ def block_task(
                        worker_pid    = NULL,
                        {set_sql}
                  WHERE id = ?
-                   AND status IN ('running', 'ready')
+                   AND (status IN ('running', 'ready')
+                        OR (status IN ('scheduled', 'todo') AND claim_lock IS NULL))
                 """
         params = (*params, task_id)
         if expected_run_id is not None:
@@ -3223,7 +3230,7 @@ def _route_block(
     as something to "unblock". Callers that pass ``dependency`` with no
     incomplete parent are re-kinded to ``needs_input`` before this runs
     (see :func:`block_task`). Every other kind counts unblock-loop
-    recurrences: block_task only fires from running/ready (AFTER an unblock
+    recurrences: block_task fires from running/ready (AFTER an unblock
     returned the task to the pool), so a stored ``block_kind`` equal to the
     incoming one means blocked -> unblocked -> re-block for the same cause
     (un-typed None compares equal to a prior un-typed block). At
