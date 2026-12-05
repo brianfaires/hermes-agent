@@ -615,19 +615,72 @@ def _board_files(scope: ReconcileScope, records: dict[str, Checkout]) -> list[Pa
     return sorted(path.resolve(strict=True) for path in paths)
 
 
-def _read_board(path: Path) -> dict:
+def _board_storage_identity(path: Path) -> list:
+    """Conservatively detect even unrelated writes without reading historical bodies.
+
+    Include WAL and rollback journal custody; never open/close raw SQLite fds (POSIX locks).
+    A checkpoint can invalidate a receipt too: re-report rather than accept uncertain drift.
+    """
+    identity = []
+    for name in (str(path), str(path) + "-wal", str(path) + "-journal"):
+        try:
+            value = Path(name).stat()
+        except FileNotFoundError:
+            identity.append(None)
+        else:
+            identity.append((value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns))
+    return identity
+
+
+def _checkout_prose_references(record: Checkout) -> set[str]:
+    values = {record.path, record.branch.removeprefix("refs/heads/")}
+    escaped = {json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+               for value in values for ascii_only in (False, True)}
+    return values | escaped | {value.replace("/", "\\/") for value in escaped}
+
+
+def _board_task_ids(conn, path: Path, records: dict[str, Checkout], budget: _InventoryBudget) -> list[str]:
+    ids, branches, references = set(), set(), set()
+    roots = {Path(record.path) for record in records.values()}
+    for record in records.values():
+        ids.update(owner.task_id for owner in (record.owner, *record.holders, *record.former_owners)
+                   if owner.db == str(path))
+        ids.update(Path(record.path).parts)
+        ids.update(record.branch.split("/"))
+        branches.update((record.branch, record.branch.removeprefix("refs/heads/")))
+        # A literal newline in a path may span the prose fields joined by _board_reasons.
+        references.update(max(value.split("\n"), key=len) for value in _checkout_prose_references(record))
+    conn.create_function("hermes_checkout_path", 1,
+                         lambda value: bool(value) and any(Path(value).is_relative_to(root) for root in roots))
+    queries = ["SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?)) "
+               "OR branch_name IN (SELECT value FROM json_each(?)) OR hermes_checkout_path(workspace_path)"]
+    params = [json.dumps(sorted(ids)), json.dumps(sorted(branches))]
+    for table, key, fields, guard in (
+        ("tasks", "id", ("body", "result"), "1"),
+        ("task_comments", "task_id", ("body",), "1"),
+        ("task_events", "task_id", ("payload",), "substr(kind,1,9) != 'checkout_'"),
+        ("task_runs", "task_id", ("summary", "metadata"), "1"),
+    ):
+        contains = " OR ".join(f"instr(COALESCE({field},''), needle.value)>0" for field in fields)
+        queries.append(f"SELECT {key} AS id FROM {table} WHERE {guard} AND EXISTS "
+                       f"(SELECT 1 FROM json_each(?) needle WHERE {contains})")
+        params.append(json.dumps(sorted(references)))
+    try:
+        return [row["id"] for row in _bounded_rows(conn, " UNION ".join(queries), budget, params)]
+    finally:
+        conn.create_function("hermes_checkout_path", 1, None)
+
+
+def _read_board(path: Path, records: dict[str, Checkout]) -> dict:
     """Read existing native tables only; never connect through the migration/repair path."""
     budget = _InventoryBudget()
+    storage = _board_storage_identity(path)
     with contextlib.closing(connect_tracked(path.as_uri() + "?mode=ro", tracking_path=path,
                                             connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
         conn.row_factory = sqlite3.Row
         _bound_connection(conn, budget)
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
-        tasks = _bounded_rows(conn, "SELECT * FROM tasks ORDER BY id LIMIT 10001", budget)
-        comments = _bounded_rows(conn, "SELECT * FROM task_comments ORDER BY id LIMIT 10001", budget)
-        events = _bounded_rows(conn, "SELECT * FROM task_events ORDER BY id LIMIT 10001", budget)
-        runs = _bounded_rows(conn, "SELECT * FROM task_runs ORDER BY id LIMIT 10001", budget)
         required = {
             "tasks": {"id", "status", "workspace_path", "branch_name", "body", "result",
                       "worker_pid", "claim_lock", "current_run_id"},
@@ -639,7 +692,14 @@ def _read_board(path: Path) -> dict:
             columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             if not fields <= columns:
                 raise ValueError(f"Unknown board schema: {path}/{table}")
-    board = {"db": str(path), "tasks": tasks, "comments": comments, "events": events, "runs": runs}
+        ids = json.dumps(_board_task_ids(conn, path, records, budget))
+        board = {"db": str(path), "storage": storage}
+        for table, key, label in (("tasks", "id", "tasks"), ("task_comments", "task_id", "comments"),
+                                  ("task_events", "task_id", "events"), ("task_runs", "task_id", "runs")):
+            board[label] = _bounded_rows(conn, f"SELECT * FROM {table} WHERE {key} IN "
+                                         "(SELECT value FROM json_each(?)) ORDER BY id", budget, (ids,))
+    if _board_storage_identity(path) != storage:
+        raise ValueError(f"Board changed during inventory: {path}")
     _board_identity(board)
     return board
 
@@ -662,8 +722,7 @@ def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
                        or task["branch_name"] in {record.branch, record.branch.removeprefix("refs/heads/")}
                        or task["id"] in Path(record.path).parts or task["id"] in record.branch.split("/")
                        or (task["workspace_path"] and Path(task["workspace_path"]).is_relative_to(record.path))
-                       or record.path in prose
-                       or record.branch.removeprefix("refs/heads/") in prose)
+                       or any(value in prose for value in _checkout_prose_references(record)))
             if not matched:
                 continue
             label = f"{owner.db}#{owner.task_id}"
@@ -800,7 +859,7 @@ def _job_consumes(jobs: list[dict], path: str, chats, budget: _InventoryBudget) 
 def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, jobs: list[dict]) -> dict[str, list[str]]:
     # Share the native maintenance predicates, but bypass empty-on-error compatibility helpers.
     # The explicitly named profile DB is read-only: no ambient profile, migration or secret hydration.
-    from persistence.sqlite.housekeeping.maintenance import read_retained_tree, read_served_tree
+    from persistence.sqlite.housekeeping.maintenance import read_tree_sessions
     hits = {path: [] for path in paths}
     with contextlib.closing(connect_tracked(db.resolve().as_uri() + "?mode=ro", tracking_path=db,
                                             connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
@@ -808,18 +867,27 @@ def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, job
         _bound_connection(conn, budget)
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
-        # Bound rows/bytes that the shared predicates can inspect, never transcript content.
-        _bounded_rows(conn, "SELECT id, cwd, chat_id FROM sessions LIMIT 10001", budget)
+        served, retained = set(), set()
+        chats = {path: set() for path in paths}
+        with contextlib.closing(read_tree_sessions(conn, paths)) as sessions:
+            for matches, row in sessions:
+                budget.charge(len(json.dumps(row, ensure_ascii=True).encode()))
+                for path in matches:
+                    if row["served"]:
+                        served.add(path)
+                    if row["retained"]:
+                        retained.add(path)
+                    if row["chat_id"] is not None:
+                        chats[path].add(row["chat_id"])
         delegates = _bounded_rows(conn,
             "SELECT state, record_json FROM resumable_subagents WHERE pinned=1 "
             "AND state IN ('resumable','superseded','running','claimed') "
             "AND (expires_at IS NULL OR expires_at > ?) LIMIT 10001", budget, (time.time(),))
         for path in paths:
             budget.charge()
-            facts = read_served_tree(conn, path)
-            if read_retained_tree(conn, path) or facts.served:
+            if path in retained or path in served:
                 hits[path].append(f"session-binding:{db}")
-            if _job_consumes(jobs, path, facts.chat_ids, budget):
+            if _job_consumes(jobs, path, () if path in served else chats[path], budget):
                 hits[path].append(f"session-job-binding:{db}")
             for row in delegates:
                 document = json.loads(row["record_json"])
@@ -928,7 +996,7 @@ def reconcile_report(scope: ReconcileScope) -> dict:
             paths.add(str(root))
     boards = []
     try:
-        boards = [_read_board(path) for path in _board_files(scope, records)]
+        boards = [_read_board(path, records) for path in _board_files(scope, records)]
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         errors.append(f"board-inventory (bounded read; inspect schema/size or narrow scope):{exc}")
     consumers = {path: [] for path in paths}
@@ -1146,7 +1214,7 @@ def _write_action(receipt: Path, journal: dict, path: str, phase: str, **details
 def _verify_board_and_consumers(scope: ReconcileScope, report: dict, record: Checkout,
                                 custody: str | None = None) -> None:
     records = checkout_records(Path(record.common))
-    boards = [_read_board(path) for path in _board_files(scope, records)]
+    boards = [_read_board(path, records) for path in _board_files(scope, records)]
     identities = [{"db": b["db"], "identity": _board_identity(b)} for b in boards]
     if identities != report["boards"]:
         raise ValueError("Board discovery or ownership changed since report")

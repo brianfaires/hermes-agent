@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
@@ -205,37 +206,77 @@ def _row_bytes_sql(holder) -> str:
 _WORKTREE_READ_BUSY_S = 2.0
 
 
+def _tree_path_key(value) -> str:
+    return os.path.normcase(str(value)).replace("\\", "/").rstrip("/")
+
+
 def _inside_tree(worktree_path: str):
     """``inside(path) -> 0/1``: *path* is the tree or under it (native path identity: Windows is
     case-insensitive, either separator; the tree's own spelling and its resolved one)."""
-    def key(value) -> str:
-        return os.path.normcase(str(value)).replace("\\", "/").rstrip("/")
-
-    roots = {key(Path(worktree_path)), key(Path(worktree_path).resolve())}
+    roots = {_tree_path_key(Path(worktree_path)), _tree_path_key(Path(worktree_path).resolve())}
 
     def inside(cwd) -> int:
-        return int(bool(cwd) and any(key(cwd) == r or key(cwd).startswith(r + "/") for r in roots))
+        return int(bool(cwd) and any(_tree_path_key(cwd) == r or _tree_path_key(cwd).startswith(r + "/") for r in roots))
     return inside
 
 
 # Whether the tree still serves a session: the gateway's own records that it will still act in a session after its
 # last viewer quits (an active /loop, /heartbeat or /goal row, status ``active`` when the field is absent) and a row
 # no viewer close ended.
-_SERVED_TREE_SQL = (
-    "SELECT 1 FROM sessions s WHERE hermes_inside_tree(s.cwd) AND (s.ended_at IS NULL OR EXISTS ("
+_SERVED_SESSION_SQL = (
+    "(s.ended_at IS NULL OR EXISTS ("
     "SELECT 1 FROM state_meta m WHERE m.key IN ('loop:'||s.id, 'heartbeat:'||s.id, 'goal:'||s.id) "
-    "AND (json_valid(m.value)=0 OR COALESCE(json_extract(m.value,'$.status'),'active')='active'))) LIMIT 1")
+    "AND (json_valid(m.value)=0 OR COALESCE(json_extract(m.value,'$.status'),'active')='active')))"
+)
+_PENDING_SESSION_SQL = (
+    "EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id=s.id AND a.status!='terminal')"
+)
+_RETAINED_SESSION_SQL = f"(s.message_count>0 OR {_PENDING_SESSION_SQL})"
+_SERVED_TREE_SQL = f"SELECT 1 FROM sessions s WHERE hermes_inside_tree(s.cwd) AND {_SERVED_SESSION_SQL} LIMIT 1"
+
+
+def read_tree_sessions(conn, worktree_paths: list[str]):
+    """Stream relevant compact rows for a multi-tree inventory on the caller's snapshot.
+
+    Match native path ancestors once per cwd, independent of the number of candidate trees.
+    Keep the scalar maintenance reads as the policy oracle; both use the same SQL predicates.
+    The caller must bound iteration (rows, bytes and SQLite execution time).
+    """
+    roots: dict[str, set[str]] = {}
+    for path in worktree_paths:
+        for spelling in (Path(path), Path(path).resolve()):
+            roots.setdefault(_tree_path_key(spelling), set()).add(path)
+
+    def matches(cwd):
+        found = set()
+        if cwd:
+            key = _tree_path_key(cwd)
+            while True:
+                found.update(roots.get(key, ()))
+                key, separator, _ = key.rpartition("/")
+                if not separator:
+                    break
+        return found
+
+    conn.create_function("hermes_inside_trees", 1, lambda cwd: bool(matches(cwd)), deterministic=True)
+    try:
+        with closing(conn.execute(
+            f"SELECT s.id, s.cwd, s.chat_id, {_SERVED_SESSION_SQL} AS served, "
+            f"{_RETAINED_SESSION_SQL} AS retained FROM sessions s WHERE hermes_inside_trees(s.cwd)"
+        )) as rows:
+            for row in rows:
+                yield matches(row[1]), dict(zip(("id", "cwd", "chat_id", "served", "retained"), row))
+    finally:
+        conn.create_function("hermes_inside_trees", 1, None)
 
 
 def read_retained_tree(conn, worktree_path: str, *, pending_only: bool = False) -> bool:
     """The native retention predicate, also used by bounded read-only retirement inventory."""
     conn.create_function("hermes_inside_tree", 1, _inside_tree(worktree_path), deterministic=True)
     try:
+        predicate = _PENDING_SESSION_SQL if pending_only else _RETAINED_SESSION_SQL
         row = conn.execute(
-            "SELECT 1 FROM sessions s WHERE hermes_inside_tree(s.cwd) AND ("
-            + ("" if pending_only else "s.message_count>0 OR ")
-            + "EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id=s.id "
-            "AND a.status!='terminal')) LIMIT 1").fetchone()
+            f"SELECT 1 FROM sessions s WHERE hermes_inside_tree(s.cwd) AND {predicate} LIMIT 1").fetchone()
     finally:
         conn.create_function("hermes_inside_tree", 1, None)
     return row is not None

@@ -15,16 +15,17 @@ explicit selection and durable receipts. Keep source-ref retirement separate fro
 
 ## State
 
-As of 2026-12-05, implementation and bounded corrections are committed on PR291.
-Independent Standards and focused Spec/adversarial reviews passed with no remaining P0/P1.
-The parent-owned seven-file canonical suite passed 201 tests with one host-specific skip;
-additional CI compatibility checks cover UTF-8 subprocess output and retained LSP clients.
-Exact-head hosted CI, merge and live release remain outstanding. No production cleanup,
-launcher change or deployment has been performed.
+PR291 shipped on 2026-12-05. Its live report retained all targets safely but exhausted
+the board inventory budget and interrupted consumer inventory. Same-card corrective work
+selects relevant task IDs in SQLite before loading their complete history, and batches
+native session bindings using compact projections. Database/WAL/journal identities keep
+unrelated writes conservative for report/apply drift. The original entry, byte and time
+limits remain enforced. Disposable portfolio regressions reproduce the two failures
+independently; correction qualification and live acceptance remain outstanding.
 
 ## Next
 
-Ang owns exact-head CI qualification, squash merge and supported live release, followed by
-report-only live reconciliation and explicit owner-controlled checkout closeout. Ops activation remains
-dependent on that release. See the user guide's [checkout custody operations](../../website/docs/user-guide/git-worktrees.md#task-checkout-custody)
+Ang owns checkpoint, independent review, exact-head CI qualification and corrective release,
+followed by a new report-only live reconciliation and explicit owner-controlled checkout
+closeout. Ops activation remains dependent on useful live acceptance. See the user guide's [checkout custody operations](../../website/docs/user-guide/git-worktrees.md#task-checkout-custody)
 for commands, records, preservation gates and recovery.
