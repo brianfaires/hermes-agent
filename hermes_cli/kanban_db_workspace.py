@@ -17,6 +17,13 @@ from pathlib import Path
 from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
+import json
+from dataclasses import asdict, replace
+
+from hermes_cli.worktree_registry import (
+    Checkout, CheckoutOwner, checkout_records, lifecycle_lock, observe_checkout,
+    save_checkout_records, protect_checkout_registration, legacy_hold_fingerprint,
+)
 
 from hermes_cli.worktree_ops import release_lsp_clients
 
@@ -58,19 +65,23 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     :func:`noninteractive_repo_git_env` (GHSA-7x36-8jrh-v4pw): the dispatcher runs ``worktree add``
     unattended, which executes the repo's hooks, ``core.fsmonitor`` and smudge filters.
     """
+    from hermes_cli.worktree_registry import legacy_mutation_guard
     from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, noninteractive_repo_git_env
     env = noninteractive_repo_git_env(repo_root)
     if env is None:
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True, encoding='utf-8', errors='replace',
-        timeout=timeout,
-        check=False,
-        stdin=subprocess.DEVNULL,
-        env=env,
-    )
+    with legacy_mutation_guard(repo_root, args) as why:
+        if why:
+            return subprocess.CompletedProcess(args, 1, "", why)
+        return subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True, encoding='utf-8', errors='replace',
+            timeout=timeout,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
 
 
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -103,6 +114,12 @@ _ANY_LIVE_PATHS_SQL = (
 def _conn_uses_path(
     conn: sqlite3.Connection, task_id: str, key: str, *, exclude_task_id: bool = True
 ) -> bool:
+    # Checkout custody outlives task status and may be nested inside execution scratch.
+    adopted = conn.execute("SELECT DISTINCT task_id FROM task_events WHERE kind = 'checkout_adopted'")
+    for (owner_id,) in adopted:
+        record = get_checkout(conn, owner_id)
+        if record is not None and Path(_path_key(record.path)).is_relative_to(Path(key)):
+            return True
     if exclude_task_id:
         rows = conn.execute(_OTHER_LIVE_PATHS_SQL, (task_id,)).fetchall()
     else:
@@ -187,7 +204,7 @@ def _workspace_in_use_by_other(
     try:
         if _conn_uses_path(conn, task_id, key):
             return "shared"
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
         _kb._log.warning("Cannot read live workspaces for task %s: %s", task_id, exc)
         return "unknown"
     try:
@@ -199,7 +216,7 @@ def _workspace_in_use_by_other(
         try:
             if _other_board_uses_path(db_file, task_id, key):
                 return "shared"
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
             _kb._log.warning(
                 "Cannot read board db %s for task %s: %s", db_file, task_id, exc,
             )
@@ -426,74 +443,13 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
 def _cleanup_worktree_workspace(
     task_id: str, path: str, branch_name: Optional[str] = None
 ) -> None:
-    """Remove a finished task's linked git worktree when it holds no work.
-    Mirrors the CLI startup pruner (``cli._prune_stale_worktrees``): removal
-    requires a clean tree AND every commit reachable from a remote-tracking
-    ref; any doubt (dirty, unpushed, unresolvable repo, failing git) preserves
-    it. The auto-generated ``wt/<task-id>`` branch is deleted with it; custom
-    branches are kept. Best-effort."""
-    try:
-        from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty
-    except Exception:
-        return  # CLI safety predicates unavailable — preserve
-    try:
-        wp = Path(path).expanduser()
-        if not wp.is_dir():
-            return
-        common = _git_common_dir(wp)
-        if common is None or common.name != ".git":
-            return  # not a linked worktree of a normal repo — never guess
-        repo_root = common.parent
-        if _path_key(wp.resolve(strict=False)) == _path_key(repo_root.resolve(strict=False)):
-            return  # never remove the main checkout
-        if _worktree_is_dirty(str(wp), str(repo_root)) or _worktree_has_unpushed_commits(str(wp)):
-            _kb._log.info(
-                "Preserving worktree for task %s: dirty or unpushed work at %s",
-                task_id, wp,
-            )
-            return
-        # Windows cannot delete a directory while this process has its current
-        # directory inside it. Completed workers normally run from their own
-        # linked worktree, so move this process back to the main checkout
-        # before asking Git to remove the worktree.
-        worktree_path = wp.resolve(strict=False)
-        try:
-            cwd = Path.cwd().resolve(strict=False)
-        except OSError:
-            # cwd was already deleted (a scratch-kind child's own workspace is
-            # rmtree'd before this deferred parent cleanup runs, #33774). A
-            # dead cwd cannot hold the worktree open, so leaving it is safe.
-            cwd = None
-        if cwd is None or cwd == worktree_path or cwd.is_relative_to(worktree_path):
-            try:
-                os.chdir(repo_root)
-            except OSError as exc:
-                _kb._log.warning(
-                    "Preserving worktree for task %s: cannot leave %s for %s: %s",
-                    task_id, cwd or "<deleted cwd>", repo_root, exc,
-                )
-                return
-        # No --force: git's own dirty guard re-verifies at removal time, so if
-        # the tree became dirty since our check (TOCTOU) removal fails safe.
-        release_lsp_clients(str(worktree_path))
-        result = _git(repo_root, "worktree", "remove", str(wp), timeout=60)
-        if result.returncode != 0:
-            # Windows can retain a directory handle briefly after cwd changes.
-            # Retry once without --force; Git still enforces its dirty guard.
-            time.sleep(0.1)
-            result = _git(repo_root, "worktree", "remove", str(wp), timeout=60)
-        if result.returncode != 0:
-            _kb._log.warning(
-                "git worktree remove failed for task %s at %s: %s",
-                task_id, wp, (result.stderr or result.stdout or "").strip(),
-            )
-            return
-        _kb._log.debug("Removed worktree workspace: %s", wp)
-        branch = (branch_name or "").strip() or f"wt/{task_id}"
-        if branch.startswith("wt/"):
-            _git(repo_root, "branch", "-D", branch, timeout=30)
-    except Exception:
-        pass  # best-effort — never block completion
+    """Terminal transitions retain physical checkout custody for explicit reconciliation.
+
+    Legacy paths have no verified custody record. Managed paths require fresh controller
+    gates and Trash receipts. Neither can be retired by the old best-effort remover.
+    """
+    _kb._log.info("Retaining checkout %s for task %s (%s): explicit lifecycle reconciliation required",
+                  path, task_id, branch_name or "unknown source ref")
 
 
 def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> None:
@@ -766,9 +722,11 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
             if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
                 _ensure_git_worktree(fallback_root, fallback, branch_name)
                 return fallback.resolve(strict=False), branch_name
-        # No repo to anchor a fallback on (or the occupied path IS this task's
-        # own canonical worktree): keep the legacy reuse rather than fail dispatch.
-        return requested_resolved, actual_branch or branch_name
+        raise ValueError(
+            f"task {task.id}: branch ownership conflict at {requested_resolved}: "
+            f"expected {branch_name!r}, found {actual_branch!r}; explicitly adopt "
+            "the checkout or choose an unoccupied path"
+        )
 
     repo_root = _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
@@ -836,6 +794,272 @@ def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str)
 
 def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
     _set_task_column(conn, task_id, "branch_name", str(branch_name))
+
+
+def _checkout_owner(conn: sqlite3.Connection, task_id: str) -> CheckoutOwner:
+    files = [file for _, name, file in conn.execute("PRAGMA database_list") if name == "main"]
+    if not files or not files[0]:
+        raise ValueError("Checkout ownership requires a durable board database")
+    if _kb.get_task(conn, task_id) is None:
+        raise ValueError(f"Unknown checkout owner task {task_id}")
+    return CheckoutOwner(str(Path(files[0]).resolve()), task_id)
+
+
+def _checkout_authority(conn: sqlite3.Connection, task_id: str, expected_run_id: int | None) -> None:
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"Unknown task {task_id}")
+    if expected_run_id is not None and row["current_run_id"] != expected_run_id:
+        raise ValueError("Stale checkout run identity")
+    if expected_run_id is None and _kb._claim_is_live(row):
+        raise _kb.LiveClaimError(task_id)
+
+
+def get_checkout(conn: sqlite3.Connection, task_id: str) -> Checkout | None:
+    """Actual checkout custody; absent on legacy tasks, never inferred from scratch."""
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'checkout_adopted' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    value = json.loads(row["payload"])
+    return checkout_records(Path(value["common"]))[value["path"]]
+
+
+def adopt_checkout(conn: sqlite3.Connection, task_id: str, path: Path | str, *,
+                   expected_run_id: int | None = None) -> Checkout:
+    """Adopt the actual checkout without replacing execution scratch or clearing prose holds.
+
+    Repository custody is written pending before the board event. An interrupted adoption
+    remains protected; repeating the same adoption completes it without duplicating events.
+    """
+    owner = _checkout_owner(conn, task_id)
+    observed = observe_checkout(Path(path), owner)
+    common = Path(observed.common)
+    with lifecycle_lock(common), _kb.write_txn(conn):
+        _checkout_authority(conn, task_id, expected_run_id)
+        records = checkout_records(common)
+        previous = get_checkout(conn, task_id)
+        if previous is not None and previous.path != observed.path:
+            raise ValueError("Task already owns a different checkout; transfer or dispose it explicitly")
+        record = records.get(observed.path)
+        if record is not None:
+            if record.owner != owner:
+                raise ValueError("Checkout already owned; use explicit share or transfer")
+            for field in ("common", "path", "admin", "branch", "path_identity", "admin_identity", "common_identity"):
+                if getattr(record, field) != getattr(observed, field):
+                    raise ValueError(f"Checkout {field} drift; adoption refused")
+            if record.state != "pending":
+                return record
+        else:
+            record = observed
+            if any(r.feature == record.feature and r.path != record.path for r in records.values()):
+                raise ValueError("Feature already has a checkout; explicit successor mapping required")
+            records[record.path] = record
+            save_checkout_records(common, records)
+        record = replace(record, managed_lock=protect_checkout_registration(record))
+        records[record.path] = record
+        save_checkout_records(common, records)
+        if previous is None:
+            _kb._append_event(conn, task_id, "checkout_adopted", asdict(record))
+    # A failed board COMMIT leaves pending protection; never publish ready beforehand.
+    with lifecycle_lock(common):
+        records = checkout_records(common)
+        current = records[record.path]
+        if current != record:
+            raise ValueError("Checkout changed during adoption; retained pending reconciliation")
+        ready = replace(record, state="ready")
+        records[ready.path] = ready
+        save_checkout_records(common, records)
+    return ready
+
+
+def set_checkout_disposition(
+    conn: sqlite3.Connection, task_id: str, *, expected_revision: int,
+    physical: str, source: str, reason: str, source_hold: str | None = None, physical_hold: str | None = None,
+    expected_run_id: int | None = None,
+    resolve_legacy_hold: str | None = None,
+) -> Checkout:
+    """Request custody disposition, never removal. Explicit holds survive all task statuses."""
+    if physical not in {"retain", "trash"} or source not in {"retain", "retire"} or not reason.strip():
+        raise ValueError("Disposition needs retain/trash, retain/retire and a concrete reason")
+    current = get_checkout(conn, task_id)
+    if current is None:
+        raise ValueError("Adopt the actual checkout before requesting disposition")
+    common = Path(current.common)
+    with lifecycle_lock(common), _kb.write_txn(conn):
+        _checkout_authority(conn, task_id, expected_run_id)
+        records = checkout_records(common)
+        current = records[current.path]
+        if current.owner != _checkout_owner(conn, task_id) or current.revision != expected_revision:
+            raise ValueError("Checkout owner or revision drift")
+        if current.state != "ready":
+            raise ValueError("Checkout custody is pending or already acted upon")
+        observed = observe_checkout(Path(current.path), current.owner)
+        for field in ("common", "path", "admin", "branch", "path_identity", "admin_identity", "common_identity"):
+            if getattr(current, field) != getattr(observed, field):
+                raise ValueError(f"Checkout {field} drift")
+        releases = dict(current.legacy_releases)
+        if resolve_legacy_hold is not None:
+            task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            related = [dict(row) for table in ("task_comments", "task_events", "task_runs")
+                       for row in conn.execute(f"SELECT * FROM {table} WHERE task_id = ?", (task_id,))]
+            digest = legacy_hold_fingerprint(task, related)
+            if not digest or digest != resolve_legacy_hold:
+                raise ValueError("Legacy hold fingerprint changed; obtain a fresh report")
+            releases[f"{current.owner.db}#{task_id}"] = digest
+        updated = replace(current, tip=observed.tip, physical=physical, source=source,
+                          reason=reason.strip(), source_hold=current.source_hold if source_hold is None else source_hold.strip(),
+                          physical_hold=current.physical_hold if physical_hold is None else physical_hold.strip(), revision=current.revision + 1,
+                          legacy_releases=tuple(sorted(releases.items())),
+                          state="pending")
+        records[current.path] = updated
+        save_checkout_records(common, records)
+        _kb._append_event(conn, task_id, "checkout_requested", asdict(updated))
+    with lifecycle_lock(common):
+        records = checkout_records(common)
+        if records[updated.path] != updated:
+            raise ValueError("Checkout changed while recording disposition")
+        updated = replace(updated, state="ready")
+        records[updated.path] = updated
+        save_checkout_records(common, records)
+    return updated
+
+
+def _record_checkout_transition(conn: sqlite3.Connection, task_id: str, transition: str) -> None:
+    """Write the disposition receipt in the SAME transaction as terminal/park events."""
+    if transition not in {"completed", "scheduled", "blocked", "archived", "gave_up", "failed", "cancelled"}:
+        return
+    record = get_checkout(conn, task_id)
+    if record is None:
+        task = _kb.get_task(conn, task_id)
+        payload = {
+            "version": 1, "revision": 0, "owner": asdict(_checkout_owner(conn, task_id)),
+            "path": task.workspace_path if task.workspace_kind == "worktree" else None,
+            "physical": "retain", "source": "retain",
+            "reason": "Legacy checkout identity is undeclared; owner must adopt before cleanup",
+        }
+    else:
+        payload = asdict(record)
+    payload["transition"] = transition
+    conn.execute(
+        "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+        (task_id, "checkout_disposition", json.dumps(payload), int(time.time())),
+    )
+
+
+def resolve_task_checkout(conn: sqlite3.Connection, task: Task, *, board: str | None = None
+                          ) -> tuple[Path, str]:
+    """Native materialization captures custody before a dispatcher can launch its worker."""
+    record = get_checkout(conn, task.id)
+    if record is not None:
+        owner = _checkout_owner(conn, task.id)
+        if owner != record.owner and owner not in record.holders:
+            raise ValueError("Checkout was transferred; this task no longer owns it")
+        actual = observe_checkout(Path(record.path), owner)
+        if (record.state != "ready" or actual.branch != record.branch
+                or actual.path_identity != record.path_identity or actual.admin_identity != record.admin_identity
+                or actual.common_identity != record.common_identity):
+            raise ValueError("Recorded checkout identity drift; refusing another worktree")
+        return Path(record.path), record.branch.removeprefix("refs/heads/")
+    path, branch = _resolve_worktree_workspace(task, board=board)
+    adopt_checkout(conn, task.id, path, expected_run_id=task.current_run_id)
+    return path, branch
+
+
+def transfer_checkout(
+    conn: sqlite3.Connection, task_id: str, successor_conn: sqlite3.Connection,
+    successor_id: str, *, expected_revision: int, reason: str, share: bool = False,
+    expected_run_id: int | None = None,
+) -> Checkout:
+    """Explicit cross-board succession/sharing, preserving feature identity and every hold.
+
+    Two board commits cannot be atomic. Pending repository custody fences every cleaner
+    until both audit events are durable. Interrupted transitions require reconciliation.
+    """
+    if not reason.strip():
+        raise ValueError("Successor ownership requires a concrete reason")
+    record = get_checkout(conn, task_id)
+    if record is None:
+        raise ValueError("Adopt checkout before assigning a successor")
+    successor = _checkout_owner(successor_conn, successor_id)
+    common = Path(record.common)
+    with lifecycle_lock(common):
+        records = checkout_records(common)
+        record = records[record.path]
+        if record.owner != _checkout_owner(conn, task_id) or record.revision != expected_revision:
+            raise ValueError("Checkout owner or revision drift")
+        if record.state != "ready" or successor == record.owner:
+            raise ValueError("Checkout is pending or successor is already the owner")
+        previous = get_checkout(successor_conn, successor_id)
+        if previous is not None and previous.path != record.path:
+            raise ValueError("Successor already owns another checkout")
+        with _kb.write_txn(successor_conn):
+            _checkout_authority(successor_conn, successor_id, None)
+        holders = tuple(dict.fromkeys((*record.holders, successor))) if share else tuple(
+            owner for owner in record.holders if owner != successor)
+        updated = replace(
+            record, owner=record.owner if share else successor, holders=holders,
+            former_owners=record.former_owners if share else tuple(dict.fromkeys(
+                (*record.former_owners, record.owner))),
+            physical="retain", source="retain", reason=reason.strip(),
+            revision=record.revision + 1, state="pending",
+        )
+        with _kb.write_txn(conn):
+            _checkout_authority(conn, task_id, expected_run_id)
+            records[record.path] = updated
+            save_checkout_records(common, records)
+            _kb._append_event(conn, task_id, "checkout_shared" if share else "checkout_transferred",
+                              asdict(updated))
+        with _kb.write_txn(successor_conn):
+            _checkout_authority(successor_conn, successor_id, None)
+            if previous is None:
+                _kb._append_event(successor_conn, successor_id, "checkout_adopted", asdict(updated))
+            _kb._append_event(successor_conn, successor_id, "checkout_received", asdict(updated))
+        updated = replace(updated, state="ready")
+        records[record.path] = updated
+        save_checkout_records(common, records)
+    return updated
+
+
+def recover_checkout(conn: sqlite3.Connection, task_id: str, *, expected_revision: int,
+                     reason: str) -> Checkout:
+    """Accept an operator-restored exact checkout; never recreate or overwrite its data.
+
+    A new revision retains both resources; old apply receipts cannot authorize it.
+    """
+    if not reason.strip():
+        raise ValueError("Recovery requires an accountable reason")
+    record = get_checkout(conn, task_id)
+    if record is None:
+        raise ValueError("No recorded checkout to recover")
+    common = Path(record.common)
+    with lifecycle_lock(common), _kb.write_txn(conn):
+        _checkout_authority(conn, task_id, None)
+        records = checkout_records(common)
+        record = records[record.path]
+        if record.owner != _checkout_owner(conn, task_id) or record.revision != expected_revision:
+            raise ValueError("Checkout owner or revision drift")
+        observed = observe_checkout(Path(record.path), record.owner)
+        for field in ("common", "path", "admin", "branch", "tip", "path_identity", "admin_identity", "common_identity"):
+            if getattr(record, field) != getattr(observed, field):
+                raise ValueError(f"Restored checkout {field} does not match custody")
+        if protect_checkout_registration(record) != record.managed_lock:
+            raise ValueError("Restored checkout lock does not match custody")
+        updated = replace(record, physical="retain", source="retain", reason=reason.strip(),
+                          revision=record.revision + 1, state="pending")
+        records[record.path] = updated
+        save_checkout_records(common, records)
+        _kb._append_event(conn, task_id, "checkout_recovered", asdict(updated))
+    with lifecycle_lock(common):
+        records = checkout_records(common)
+        if records[updated.path] != updated:
+            raise ValueError("Checkout changed during recovery")
+        updated = replace(updated, state="ready")
+        records[updated.path] = updated
+        save_checkout_records(common, records)
+    return updated
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

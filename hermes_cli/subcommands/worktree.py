@@ -48,6 +48,44 @@ def build_worktree_parser(subparsers) -> None:
     worktree_restore.add_argument("--path", help="Restore here instead of the original path")
     worktree_restore.add_argument("--repo", help="Repo root (default: current repo)")
 
+    reconcile = worktree_subparsers.add_parser(
+        "reconcile", help="Report lifecycle custody and write a durable reconciliation receipt")
+    reconcile.add_argument("--repo", required=True, help="Explicit absolute repository path")
+    reconcile.add_argument("--root", action="append", required=True, help="Explicit checkout parent root")
+    reconcile.add_argument("--board-root", action="append", default=[], help="Additional native Kanban home")
+    reconcile.add_argument("--board-db", action="append", default=[], help="Additional existing board database")
+    reconcile.add_argument("--receipt", required=True, help="Durable JSON receipt outside candidate checkouts")
+    reconcile.add_argument("--apply", action="store_true", help="Controller: apply explicitly selected eligible candidates")
+    reconcile.add_argument("--select", action="append", default=[], help="Exact candidate checkout path")
+    reconcile.add_argument("--fingerprint", help="Fingerprint of the saved report")
+    reconcile.add_argument("--actor", help="Accountable controller/Ops owner recorded with each intent")
+
+    custody_parsers = {}
+    for name, help_text in (
+        ("adopt", "Record an existing checkout separately from execution scratch"),
+        ("disposition", "Record checkout/source retention or requested retirement"),
+        ("transfer", "Explicitly transfer or share checkout ownership with a successor"),
+        ("recover", "Verify restored exact custody and retain it in a new revision"),
+    ):
+        custody = worktree_subparsers.add_parser(name, help=help_text)
+        custody.add_argument("--db", required=True, help="Existing owner board DB (absolute path)")
+        custody.add_argument("--task", required=True, help="Owner task ID")
+        custody_parsers[name] = custody
+    custody_parsers["adopt"].add_argument("--path", required=True, help="Actual existing linked checkout")
+    for name in ("disposition", "transfer", "recover"):
+        custody_parsers[name].add_argument("--revision", required=True, type=int, help="Expected custody revision")
+        custody_parsers[name].add_argument("--reason", required=True, help="Concrete accountable reason")
+    disposition = custody_parsers["disposition"]
+    disposition.add_argument("--physical", required=True, choices=("retain", "trash"))
+    disposition.add_argument("--source", required=True, choices=("retain", "retire"))
+    disposition.add_argument("--source-hold", help="Omission preserves the source hold; explicit empty clears with reason")
+    disposition.add_argument("--physical-hold", help="Omission preserves the physical hold; explicit empty clears with reason")
+    disposition.add_argument("--resolve-legacy-hold", help="Explicitly acknowledge the exact owner prose-hold fingerprint from a report")
+    transfer = custody_parsers["transfer"]
+    transfer.add_argument("--to-db", required=True, help="Existing successor board DB")
+    transfer.add_argument("--successor", required=True, help="Successor task ID")
+    transfer.add_argument("--share", action="store_true", help="Add a holder while retaining cleanup ownership")
+
     def _dispatch_worktree(_args):
         from hermes_cli.worktree_cmd import cmd_worktree
 

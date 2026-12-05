@@ -286,3 +286,164 @@ This combination gives you:
 ## Developing the UI surfaces across worktrees
 
 The TypeScript surfaces (`ui-tui/`, `apps/desktop/`) each need a `node_modules`, which a fresh `pnpm install` per worktree repeats for every branch. If you hack on the TUI or desktop app from multiple worktrees, see [TUI & Desktop from Worktrees](../developer-guide/worktree-ui-dev.md) for the `htui` / `hgui` helpers that share one install by symlink.
+
+## Task checkout custody
+
+Native Kanban worktree dispatch records its actual linked checkout before launching a
+worker. Execution scratch remains independent. Completion, archive and genuine park
+(blocked/scheduled) record a disposition and cleanup owner in the same board transaction.
+They retain the checkout until explicit reconciliation. Legacy tasks can still complete;
+their receipt says identity is undeclared and names the task/board responsible for adoption.
+The automatic cleaner retains these trees, including adopted checkouts inside task scratch.
+Task status or age alone never authorizes lifecycle retirement.
+
+All commands below run in a controller/Ops context. A delegated or task-pinned worker
+cannot run cross-board reconciliation or custody CLI commands. Paths are absolute, and
+board DB inputs must already exist. Commands print JSON; successful commands return 0,
+errors and apply skips return 1. Parser errors return 2.
+
+```sh
+hermes worktree adopt --db /boards/kanban.db --task t_example --path /trees/feature
+hermes worktree disposition --db /boards/kanban.db --task t_example \
+  --revision 1 --physical retain --source retain --reason 'Review evidence owned by Ops' \
+  --physical-hold 'Review pending'
+hermes worktree transfer --db /boards/kanban.db --task t_example \
+  --revision 2 --to-db /other/kanban.db --successor t_successor \
+  --reason 'Successor owns continued work'
+```
+
+Use `transfer --share` to add a holder while keeping the cleanup owner. Transfer reuses
+the same checkout and feature identity; it does not create a successor tree. Both operations
+retain both resources and preserve holds. A holder continues blocking retirement even
+after completing or archiving its task. Transferring cleanup ownership to that holder
+removes its separate holder entry; former owners and their unresolved holds remain visible.
+Ambiguous or conflicting ownership refuses adoption instead of creating another checkout.
+
+`disposition` requires the current `--revision`, `--physical retain|trash`,
+`--source retain|retire` and a nonempty `--reason`. Omitted `--source-hold` and
+`--physical-hold` preserve existing values. Passing an explicit empty string clears that
+structured hold with the supplied reason. Source retention and physical retention are
+independent: `--physical trash --source retain` can retire an unused clean checkout while
+keeping its exact feature branch. An active owner or worker still blocks physical removal.
+
+Legacy preservation prose in task bodies, results, comments, run summaries/metadata and
+events remains evidence. A report includes `legacy-prose-hold:DB#TASK:DIGEST` for matching
+hold-bearing prose. Its owner can acknowledge that exact digest using
+`disposition --resolve-legacy-hold DIGEST` with a concrete reason. This neither edits prose
+nor releases another task's hold. New hold-bearing prose invalidates the acknowledgment.
+
+### Report, then select eligible candidates
+
+```sh
+hermes worktree reconcile --repo /repos/project --root /trees \
+  --board-root /boards --board-db /nonstandard/kanban.db \
+  --receipt /ops/receipts/report-001.json
+hermes worktree reconcile --repo /repos/project --root /trees \
+  --board-root /boards --board-db /nonstandard/kanban.db \
+  --receipt /ops/receipts/report-001.json --apply \
+  --select /trees/feature --fingerprint REPORT_FINGERPRINT --actor ops-owner
+```
+
+Repeat `--root`, `--board-root`, `--board-db` and `--select` as needed. Report mode is the
+default and writes only its requested receipt, outside every candidate. It refuses to
+overwrite an existing receipt. It does not fetch, deepen, migrate boards, populate merge
+caches, archive content or expire archives. A fresh filename produces a new report.
+
+Inventory includes every Git registration, including external and missing paths, plus
+directories and symlinks under explicit roots. Only registered, adopted descendants of a
+selected root can be eligible. Missing and unregistered paths retain actionable reasons.
+Board discovery includes the native Kanban home and named/archived board stores independently
+of a pinned `HERMES_KANBAN_DB`, that pinned DB itself, explicit inputs and all recorded
+owners/holders/former owners. `--board-root` means a native Kanban home containing
+`kanban.db` and/or `kanban/boards/*/kanban.db`. Supply nonstandard locations explicitly.
+
+Apply requires exact eligible selections, the saved fingerprint and an accountable actor.
+It rechecks scope, boards, custody revision, registration, filesystem identity, source tips
+and consumers. Any drift retains the candidate. A lifecycle Git lock protects the registration
+from older clients; existing foreign locks remain blockers. Old cleaners cannot unlock,
+remove or delete refs owned by the lifecycle ledger.
+
+The strict gates retain dirty/staged/untracked content, **all ignored content**, any
+assume-unchanged/skip-worktree entry, private worktree refs, nested repositories, submodule
+work, protected/history/archive/backup branches, physical holds and unknown state. Expose
+hidden index entries and review their bytes before requesting a new report. This strict
+policy does not change ignored-file policy for unrelated legacy worktrees.
+
+Live process cwd/executable/open files and path references, session/delegate state,
+recorded worker PIDs, installation/job metadata and launcher references also block apply.
+Inaccessible process/store state fails closed. Historical session references can conservatively
+retain a checkout. The running installation and controller cwd are protected too; run Ops
+from outside the candidate. No process is stopped by this command.
+
+Source retirement additionally requires an eligible feature-ref prefix (`wt/`, `ang/`,
+`hermes/`, `pr-`, `feature/`), no source hold, complete nongrafted local history, and exact
+tip containment in **both** local `main` and local `origin/main`. Their observed tips are
+fingerprinted and rechecked. These are offline refs, not a remote freshness assertion.
+Patch-equivalence alone is insufficient. No remote branch is deleted. Use source retention
+when this proof is unavailable.
+
+### Version 1 records and receipts
+
+The additive repository ledger is `hermes-worktree-lifecycle.json` in Git's common directory,
+protected by `hermes-worktree-lifecycle.lock`. Existing board schemas remain compatible;
+native `task_events` carry adoption, requested disposition, transfer/share, recovery and
+terminal/park receipts. Event GC preserves custody-task provenance.
+
+The ledger envelope is `{version: 1, checkouts: {ABSOLUTE_PATH: RECORD}}`. A record contains:
+
+| Fields | Meaning |
+| --- | --- |
+| `version`, `revision`, `state` | Schema, optimistic revision, `pending/ready/trashed/retired/failed` custody state |
+| `common`, `path`, `admin` | Exact common repository, checkout and registration directory |
+| `common_identity`, `path_identity`, `admin_identity` | Device/inode pairs; replaced paths are not accepted |
+| `branch`, `tip`, `feature`, `managed_lock` | Full source ref, recorded commit, stable original DB/task identity, Git lock reason |
+| `owner`, `holders`, `former_owners` | `{db, task_id}` identities; owner is accountable for cleanup |
+| `physical`, `source`, `reason` | Requested `retain/trash`, `retain/retire`, concrete explanation |
+| `physical_hold`, `source_hold`, `legacy_releases` | Structured holds and exact acknowledged prose fingerprints |
+
+A report has `version`, `scope` (`repo/roots/board_roots/board_dbs`), `common`, sorted
+`boards` (`db/identity`), sorted `targets`, `errors` and `fingerprint`. Each target has `path`,
+`registration`, nullable `checkout`, `source_proof`, sorted `reasons`, `action`
+(`retain/trash-checkout`) and `errors`. Global discovery failures disable every apply action.
+The fingerprint excludes generated timestamps; board identity ignores volatile timestamp
+fields. The receipt envelope is `{version: 1, report: REPORT, actions: []}`.
+
+Apply appends durable phases before and after effects: `checkout-intent`, `checkout-trashed`,
+`registration-intent`, `registration-trashed`, optional `source-intent`, and `complete`.
+`skip` and `failure` include the reason. Intent records include actor and exact identity;
+completion records include verified checkout and registration Trash custody paths and source
+outcome. JSON writes are atomic with directory synchronization. Metadata becomes pending
+before physical effects. Replaying a completed selection is a byte-identical no-op; an
+unresolved intent refuses replay.
+
+### Recovery and rollback
+
+Physical retirement uses `gio trash` for the exact checkout and then its exact Git
+registration directory. It never broadly prunes registrations. Both payloads must be
+verified in freedesktop `$XDG_DATA_HOME/Trash` (or its home default). If a mount uses a
+different Trash or custody cannot be verified, the operation stops with its durable intent;
+later registration/source steps do not proceed. Preserve the receipt and inspect custody.
+
+For an interrupted operation, first inspect the last durable phase, original paths, ledger
+and Trash metadata. Do not rerun an unresolved intent or overwrite a replacement directory.
+Restore the exact moved payload and, if moved, registration to their original paths using
+the recorded Trash custody. If source retirement completed, explicitly restore the recorded
+branch at the recorded tip only if the ref is absent. A moved source ref requires separate
+operator resolution; recovery never overwrites it. Preserve receipts throughout.
+
+```sh
+hermes worktree recover --db /boards/kanban.db --task t_example \
+  --revision CURRENT_REVISION --reason 'Restored exact evidence after interrupted retirement'
+```
+
+`recover` validates the restored path, common repository, registration, branch, exact tip,
+device/inode identities and lifecycle lock. It creates a new retained revision and board
+event; it does not move files, reconstruct missing content or clear holds. Partial adoption
+can also be resumed by repeating the same `adopt`; cross-board partial transfer remains
+pending until the successor explicitly adopts the recorded checkout. Unknown identities
+require inspection, not a forced apply. A failed metadata write is likewise retained/pending.
+
+Operational rollback is to stop applying receipts and record retained dispositions. Keep
+the ledger, native Git locks, board events and receipts. Rolling back software does not
+authorize clearing these protections; older cleaners must not be permitted to bypass them.
+Deployment, real-board adoption and Ops activation are separate owner-controlled steps.
