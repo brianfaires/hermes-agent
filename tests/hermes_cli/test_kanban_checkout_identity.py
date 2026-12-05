@@ -1,6 +1,7 @@
 """Native checkout resolution must refuse ambiguous branch ownership."""
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -188,3 +189,25 @@ def test_disposition_does_not_clear_omitted_holds(checkout_board):
                                      physical="trash", source="retain", reason="Requested after completion")
     assert record.source_hold == "Keep source evidence"
     assert record.physical_hold == "Reviewer owns files"
+
+
+def test_unmapped_scratch_completion_has_no_checkout_disposition(checkout_board):
+    _repo, _checkout, conn, task = checkout_board
+    assert kb.complete_task(conn, task, result="Accepted", fire_lifecycle_hook=False)
+    assert kb.get_task(conn, task).status == "done"
+    assert not any(e.kind == "checkout_disposition" for e in kb.list_events(conn, task))
+
+
+def test_corrupt_mapped_custody_does_not_rollback_native_completion(checkout_board):
+    from hermes_cli.kanban_db_workspace import adopt_checkout
+    repo, checkout, conn, task = checkout_board
+    record = adopt_checkout(conn, task, checkout)
+    (repo / ".git" / "hermes-worktree-lifecycle.json").write_text("{broken")
+    assert kb.complete_task(conn, task, result="Accepted", fire_lifecycle_hook=False)
+    assert not conn.in_transaction
+    with connect(Path(record.owner.db)) as reader:
+        assert kb.get_task(reader, task).status == "done"
+    event = [e for e in kb.list_events(conn, task) if e.kind == "checkout_disposition"][-1]
+    assert event.payload["physical"] == "retain"
+    assert event.payload["path"] == str(checkout)
+    assert event.payload["error"]

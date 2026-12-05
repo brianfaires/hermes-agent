@@ -931,17 +931,29 @@ def _record_checkout_transition(conn: sqlite3.Connection, task_id: str, transiti
     """Write the disposition receipt in the SAME transaction as terminal/park events."""
     if transition not in {"completed", "scheduled", "blocked", "archived", "gave_up", "failed", "cancelled"}:
         return
-    record = get_checkout(conn, task_id)
-    if record is None:
-        task = _kb.get_task(conn, task_id)
-        payload = {
-            "version": 1, "revision": 0, "owner": asdict(_checkout_owner(conn, task_id)),
-            "path": task.workspace_path if task.workspace_kind == "worktree" else None,
-            "physical": "retain", "source": "retain",
-            "reason": "Legacy checkout identity is undeclared; owner must adopt before cleanup",
-        }
-    else:
-        payload = asdict(record)
+    task = _kb.get_task(conn, task_id)
+    declared = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'checkout_adopted' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if declared is None and task.workspace_kind != "worktree":
+        return
+    payload = {
+        "version": 1, "revision": 0, "owner": asdict(_checkout_owner(conn, task_id)),
+        "path": task.workspace_path if task.workspace_kind == "worktree" else None,
+        "physical": "retain", "source": "retain",
+        "reason": "Legacy checkout identity is undeclared; owner must adopt before cleanup",
+    }
+    if declared is not None:
+        try:
+            declaration = json.loads(declared["payload"])
+            payload["path"] = declaration["path"]
+            payload["common"] = declaration["common"]
+            record = get_checkout(conn, task_id)
+            payload = asdict(record)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            payload["reason"] = "Declared checkout custody unknown; reconcile before cleanup"
+            payload["error"] = str(exc)
     payload["transition"] = transition
     conn.execute(
         "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",

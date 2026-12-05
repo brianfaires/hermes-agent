@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -202,8 +201,8 @@ def test_crash_after_trash_keeps_registration_and_never_replays(inventory, tmp_p
     report = saved_report(inventory, receipt, capsys)
     real_trash = worktree_gc._trash_exact
 
-    def interrupted_trash(path, identity):
-        real_trash(path, identity)
+    def interrupted_trash(path, identity, **kwargs):
+        real_trash(path, identity, **kwargs)
         raise OSError("injected failure after Trash custody")
 
     monkeypatch.setattr(worktree_gc, "_trash_exact", interrupted_trash)
@@ -361,9 +360,10 @@ def test_stored_consumers_preserve_checkout(inventory, tmp_path, monkeypatch, ca
     home.mkdir(parents=True, exist_ok=True)
 
     def session():
-        with sqlite3.connect(home / "state.db") as db:
-            db.execute("CREATE TABLE sessions (id TEXT, cwd TEXT)")
-            db.execute("INSERT INTO sessions VALUES (?, ?)", ("fixture", str(checkout)))
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_seed import seed_session
+        with open_persistence(profile_scope(home=home)) as store:
+            seed_session(store, "fixture", "cli", cwd=str(checkout))
 
     def install():
         root = home / "installs" / "fixture"
@@ -428,3 +428,197 @@ def test_receipt_write_failure_cannot_start_trash(inventory, tmp_path, monkeypat
     assert checkout.is_dir()
     assert (checkout / "source.txt").read_text() == "source\n"
     assert json.loads(receipt.read_text())["actions"][-1]["phase"] == "failure"
+
+
+@pytest.mark.parametrize("replacement", ["directory", "symlink"])
+def test_source_swap_at_trash_cannot_trash_replacement(inventory, tmp_path, monkeypatch, capsys, replacement):
+    from hermes_cli import worktree_gc
+    _repo, _trees, checkout, _conn, _task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    receipt = tmp_path / "swap.json"
+    report = saved_report(inventory, receipt, capsys)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sentinel").write_text("outside replacement")
+    run = subprocess.run
+    swapped = False
+
+    def swap_at_trash(args, **kwargs):
+        nonlocal swapped
+        if "trash" in args and not swapped:
+            swapped = True
+            if checkout.exists():
+                checkout.rename(tmp_path / "retained-original")
+            if replacement == "symlink":
+                checkout.symlink_to(outside, target_is_directory=True)
+            else:
+                checkout.mkdir()
+                (checkout / "sentinel").write_text("replacement")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", swap_at_trash)
+    apply_saved(inventory, receipt, report)
+    assert swapped
+    assert (outside / "sentinel").read_text() == "outside replacement"
+    assert checkout.is_symlink() if replacement == "symlink" else (checkout / "sentinel").read_text() == "replacement"
+    actions = json.loads(receipt.read_text())["actions"]
+    original = tmp_path / "retained-original"
+    if not original.exists():
+        original = Path(next(a["checkout_custody"] for a in actions if a["phase"] == "checkout-trashed"))
+    assert (original / "source.txt").read_text() == "source\n"
+
+
+@pytest.mark.parametrize("consumer", ["history", "resumable", "active", "pending", "delegate"])
+def test_native_completed_claim_uses_structured_consumers(inventory, tmp_path, monkeypatch, capsys, consumer):
+    from hermes_cli import worktree_gc
+    from hermes_cli.kanban_db_workspace import adopt_checkout, set_checkout_disposition
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session, seed_messages
+    _repo, _trees, checkout, conn, task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    claimed = kb.claim_task(conn, task)
+    record = adopt_checkout(conn, task, checkout, expected_run_id=claimed.current_run_id)
+    assert kb.complete_task(conn, task, result="Accepted", fire_lifecycle_hook=False)
+    assert kb.get_task(conn, task).current_run_id is None
+    set_checkout_disposition(conn, task, expected_revision=record.revision,
+                             physical="trash", source="retain", reason="Accepted")
+    home = Path(os.environ["HERMES_HOME"])
+    home.mkdir(parents=True, exist_ok=True)
+    with open_persistence(profile_scope(home=home)) as store:
+        seed_session(store, "history", "cli", cwd=str(tmp_path / "unrelated"), end_reason="user_exit")
+        seed_messages(store, "history", {"role": "user", "content": f"Historical review of {checkout}"})
+        if consumer in {"resumable", "active", "pending"}:
+            seed_session(store, "bound", "cli", cwd=str(checkout / "pkg"),
+                         end_reason=None if consumer == "active" else "user_exit")
+            if consumer == "resumable":
+                seed_messages(store, "bound", {"role": "user", "content": "Continue work"})
+            elif consumer == "pending":
+                epoch = store.runtime.begin_epoch(instance_id="fixture")
+                store.admissions.admit(epoch=epoch, principal_id="human", session_id="bound",
+                                       request_id="fixture", payload={"input": "continue"})
+        elif consumer == "delegate":
+            from persistence.authority.subagents import SubagentState, SubagentWrite
+            store.coordination.put_subagent(subagent_id="child", expected=None, write=SubagentWrite(
+                state=SubagentState.RESUMABLE, pinned=True, stop_cause=None, owner_pid=None,
+                owner_started_at=None, document={"pin_paths": [str(checkout)]}, expires_at=None))
+    report = saved_report(inventory, tmp_path / f"{consumer}.json", capsys)
+    target = next(t for t in report["targets"] if t["path"] == str(checkout))
+    assert target["action"] == ("trash-checkout" if consumer == "history" else "retain"), target
+    if consumer != "history":
+        assert any("session" in r or "delegate" in r for r in target["reasons"])
+
+
+@pytest.mark.parametrize("change", ["directory", "symlink", "dirty", "parent", "unsupported"])
+def test_acquisition_revalidates_and_retains_recovery_custody(inventory, tmp_path, monkeypatch, capsys, change):
+    from hermes_cli import worktree_gc
+    _repo, _trees, checkout, _conn, _task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    receipt = tmp_path / "acquire.json"
+    report = saved_report(inventory, receipt, capsys)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sentinel").write_text("outside")
+    write = worktree_gc.atomic_json_write
+    changed = False
+
+    def race(path, value, **kwargs):
+        nonlocal changed
+        result = write(path, value, **kwargs)
+        actions = value.get("actions", [])
+        if actions and actions[-1]["phase"] == "acquisition-intent" and not changed:
+            changed = True
+            if change in {"directory", "symlink"}:
+                checkout.rename(tmp_path / "original")
+                if change == "symlink":
+                    checkout.symlink_to(outside, target_is_directory=True)
+                else:
+                    checkout.mkdir()
+                    (checkout / "sentinel").write_text("replacement")
+            elif change == "dirty":
+                (checkout / "late-evidence").write_text("retain this work")
+            elif change == "parent":
+                checkout.parent.rename(tmp_path / "original-parent")
+                checkout.parent.symlink_to(outside, target_is_directory=True)
+            else:
+                def unavailable(*args):
+                    raise OSError("Safe primitive unavailable in fixture")
+                monkeypatch.setattr(worktree_gc, "_rename_noreplace", unavailable)
+        return result
+
+    monkeypatch.setattr(worktree_gc, "atomic_json_write", race)
+    assert apply_saved(inventory, receipt, report) == 1
+    assert changed
+    assert (outside / "sentinel").read_text() == "outside"
+    actions = json.loads(receipt.read_text())["actions"]
+    assert not any(a["phase"] == "checkout-trashed" for a in actions)
+    intent = next(a for a in actions if a["phase"] == "acquisition-intent")
+    assert intent["original"] == str(checkout)
+    assert Path(intent["staging"]).is_absolute()
+    if change in {"directory", "symlink"}:
+        assert (tmp_path / "original" / "source.txt").read_text() == "source\n"
+        assert any(a["phase"] == "acquisition-restored" for a in actions)
+        assert checkout.is_symlink() if change == "symlink" else (checkout / "sentinel").read_text() == "replacement"
+    elif change == "dirty":
+        assert (checkout / "late-evidence").read_text() == "retain this work"
+    elif change == "parent":
+        assert (tmp_path / "original-parent" / "feature" / "source.txt").read_text() == "source\n"
+    else:
+        assert (checkout / "source.txt").read_text() == "source\n"
+
+
+def test_metadata_budget_exhaustion_retains_with_error(inventory, tmp_path, monkeypatch, capsys):
+    from hermes_cli import worktree_gc
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    root = Path(os.environ["HERMES_HOME"]) / "installs" / "fixture"
+    root.mkdir(parents=True)
+    (root / "facts.json").write_bytes(b" " * (1024 * 1024 + 1))
+    repo, trees, checkout, *_ = inventory
+    receipt = tmp_path / "budget.json"
+    assert cli("--repo", repo, "--root", trees, "--receipt", receipt) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert any("budget" in error for error in report["errors"])
+    assert next(t for t in report["targets"] if t["path"] == str(checkout))["action"] == "retain"
+
+
+def test_install_dependency_payloads_are_not_walked(inventory, tmp_path, monkeypatch, capsys):
+    from hermes_cli import worktree_gc
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    root = Path(os.environ["HERMES_HOME"]) / "installs" / "fixture"
+    payload = root / "node_modules"
+    payload.mkdir(parents=True)
+    (root / "facts.json").write_text("{}")
+    scandir = os.scandir
+
+    def refuse_payload(path):
+        if Path(path) == payload:
+            raise PermissionError("Dependency payload must not be traversed")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refuse_payload)
+    report = saved_report(inventory, tmp_path / "metadata-only.json", capsys)
+    checkout = inventory[2]
+    assert next(t for t in report["targets"] if t["path"] == str(checkout))["action"] == "trash-checkout"
+
+
+def test_apply_does_not_require_opening_filesystem_root(inventory, tmp_path, monkeypatch, capsys):
+    from hermes_cli import worktree_gc
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    receipt = tmp_path / "root-access.json"
+    report = saved_report(inventory, receipt, capsys)
+    real_open = os.open
+
+    def restricted_open(path, *args, **kwargs):
+        if path == "/":
+            raise PermissionError("Filesystem root directory cannot be opened")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", restricted_open)
+    assert apply_saved(inventory, receipt, report) == 0
+    assert not inventory[2].exists()
+    journal = json.loads(receipt.read_text())
+    assert journal["actions"][-1]["phase"] == "complete"

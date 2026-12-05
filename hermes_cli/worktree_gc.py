@@ -8,6 +8,7 @@ untracked scratch (archived first) and branches whose content is on upstream.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import configparser
 import logging
 import hashlib
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import List, Optional
@@ -542,8 +544,53 @@ def _inventory_error(error: OSError) -> None:
     raise error
 
 
+
+@dataclass
+class _InventoryBudget:
+    deadline: float = field(default_factory=lambda: time.monotonic() + 5)
+    entries: int = 0
+    bytes: int = 0
+
+    def charge(self, size: int = 0) -> None:
+        self.entries += 1
+        self.bytes += size
+        if self.entries > 10000 or self.bytes > 16 * 1024 * 1024 or time.monotonic() > self.deadline:
+            raise ValueError("Inventory budget exhausted (10000 entries, 16 MiB, 5 seconds); "
+                             "retain and narrow/reconcile the store before retrying")
+
+
+def _bounded_rows(conn, query: str, budget: _InventoryBudget, params=()) -> list[dict]:
+    rows = []
+    for row in conn.execute(query, params):
+        value = dict(row)
+        budget.charge(len(json.dumps(value, ensure_ascii=True).encode()))
+        rows.append(value)
+    return rows
+
+
+def _bound_connection(conn, budget: _InventoryBudget) -> None:
+    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
+    conn.set_progress_handler(lambda: int(time.monotonic() > budget.deadline), 1000)
+
+
+def _bounded_entries(root: Path, budget: _InventoryBudget):
+    with os.scandir(root) as entries:
+        for entry in entries:
+            budget.charge()
+            yield Path(entry.path)
+
+
+def _bounded_text(path: Path, budget: _InventoryBudget) -> str:
+    with path.open("rb") as source:
+        raw = source.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError(f"Metadata byte budget exhausted (1 MiB): {path}; retain and inspect")
+    budget.charge(len(raw))
+    return raw.decode("utf-8")
+
 def _board_files(scope: ReconcileScope, records: dict[str, Checkout]) -> list[Path]:
     from hermes_cli.kanban_db import kanban_home
+    budget = _InventoryBudget()
     roots = {kanban_home().resolve(), *scope.board_roots}
     paths = set(scope.board_dbs)
     pinned = os.environ.get("HERMES_KANBAN_DB")
@@ -559,7 +606,7 @@ def _board_files(scope: ReconcileScope, records: dict[str, Checkout]) -> list[Pa
             paths.add(default)
         boards = root / "kanban" / "boards"
         if _path_present(boards):
-            for board in sorted(boards.iterdir()):
+            for board in sorted(_bounded_entries(boards, budget)):
                 if not stat.S_ISDIR(board.stat().st_mode):
                     continue
                 db = board / "kanban.db"
@@ -570,16 +617,17 @@ def _board_files(scope: ReconcileScope, records: dict[str, Checkout]) -> list[Pa
 
 def _read_board(path: Path) -> dict:
     """Read existing native tables only; never connect through the migration/repair path."""
-    from hermes_cli.sqlite_safe_read import connect_tracked
+    budget = _InventoryBudget()
     with contextlib.closing(connect_tracked(path.as_uri() + "?mode=ro", tracking_path=path,
                                             connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
         conn.row_factory = sqlite3.Row
+        _bound_connection(conn, budget)
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
-        tasks = [dict(row) for row in conn.execute("SELECT * FROM tasks ORDER BY id")]
-        comments = [dict(row) for row in conn.execute("SELECT * FROM task_comments ORDER BY id")]
-        events = [dict(row) for row in conn.execute("SELECT * FROM task_events ORDER BY id")]
-        runs = [dict(row) for row in conn.execute("SELECT * FROM task_runs ORDER BY id")]
+        tasks = _bounded_rows(conn, "SELECT * FROM tasks ORDER BY id LIMIT 10001", budget)
+        comments = _bounded_rows(conn, "SELECT * FROM task_comments ORDER BY id LIMIT 10001", budget)
+        events = _bounded_rows(conn, "SELECT * FROM task_events ORDER BY id LIMIT 10001", budget)
+        runs = _bounded_rows(conn, "SELECT * FROM task_runs ORDER BY id LIMIT 10001", budget)
         required = {
             "tasks": {"id", "status", "workspace_path", "branch_name", "body", "result",
                       "worker_pid", "claim_lock", "current_run_id"},
@@ -732,14 +780,98 @@ def _process_consumers(paths: list[str]) -> dict[str, list[str]]:
     return hits
 
 
+
+def _job_consumes(jobs: list[dict], path: str, chats, budget: _InventoryBudget) -> bool:
+    from cron.jobs import is_job_runnable, is_terminal_job
+    for job in jobs:
+        budget.charge()
+        if not isinstance(job, dict):
+            raise ValueError("Unknown scheduled-job record")
+        if not is_job_runnable(job) or is_terminal_job(job):
+            continue
+        origin = job.get("origin") or {}
+        workdir = job.get("workdir")
+        if ((workdir and Path(workdir).is_relative_to(path))
+                or (str(origin.get("platform", "")).lower() == "local"
+                    and str(origin.get("chat_id", "")) in chats)):
+            return True
+    return False
+
+def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, jobs: list[dict]) -> dict[str, list[str]]:
+    # Share the native maintenance predicates, but bypass empty-on-error compatibility helpers.
+    # The explicitly named profile DB is read-only: no ambient profile, migration or secret hydration.
+    from persistence.sqlite.housekeeping.maintenance import read_retained_tree, read_served_tree
+    hits = {path: [] for path in paths}
+    with contextlib.closing(connect_tracked(db.resolve().as_uri() + "?mode=ro", tracking_path=db,
+                                            connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
+        conn.row_factory = sqlite3.Row
+        _bound_connection(conn, budget)
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        # Bound rows/bytes that the shared predicates can inspect, never transcript content.
+        _bounded_rows(conn, "SELECT id, cwd, chat_id FROM sessions LIMIT 10001", budget)
+        delegates = _bounded_rows(conn,
+            "SELECT state, record_json FROM resumable_subagents WHERE pinned=1 "
+            "AND state IN ('resumable','superseded','running','claimed') "
+            "AND (expires_at IS NULL OR expires_at > ?) LIMIT 10001", budget, (time.time(),))
+        for path in paths:
+            budget.charge()
+            facts = read_served_tree(conn, path)
+            if read_retained_tree(conn, path) or facts.served:
+                hits[path].append(f"session-binding:{db}")
+            if _job_consumes(jobs, path, facts.chat_ids, budget):
+                hits[path].append(f"session-job-binding:{db}")
+            for row in delegates:
+                document = json.loads(row["record_json"])
+                if not isinstance(document, dict):
+                    raise ValueError(f"Unknown delegate record: {db}")
+                locations = list(document.get("pin_paths") or ())
+                if row["state"] in {"running", "claimed"}:
+                    locations.extend([document.get("cwd"), document.get("start_cwd"),
+                                      (document.get("worktree") or {}).get("path")])
+                    # A running child can create a checkout after its baseline was taken.
+                    # Unknown repository discovery retains rather than using empty-on-error helpers.
+                    baselines = dict(document.get("repo_baselines") or {})
+                    start = document.get("start_cwd") or document.get("cwd")
+                    if start and document.get("worktrees_at_start"):
+                        baselines[start] = document["worktrees_at_start"]
+                    for root, baseline in baselines.items():
+                        budget.charge()
+                        locations.extend(p for p in registered_checkouts(Path(root)) if p not in baseline)
+                if any(p and Path(p).is_relative_to(path) for p in locations):
+                    hits[path].append(f"delegate-binding:{db}")
+    return hits
+
+
+def _install_metadata(home: Path, budget: _InventoryBudget):
+    """Only PM metadata levels, never dependency payloads or generation/venv contents."""
+    root = home / "installs"
+    if root.is_symlink():
+        yield root
+    elif _path_present(root):
+        for install in _bounded_entries(root, budget):
+            if install.is_symlink():
+                yield install
+                continue
+            if not install.is_dir():
+                continue
+            for entry in _bounded_entries(install, budget):
+                if entry.is_symlink() or entry.name in {"facts.json", ".project-root", "active.json"}:
+                    yield entry
+                elif entry.name in {"inputs", "test-environment", "environments"} and entry.is_dir():
+                    for metadata in _bounded_entries(entry, budget):
+                        if metadata.is_symlink() or metadata.name in {".project-root", "active.json", "facts.json"}:
+                            yield metadata
+
+
 def _stored_consumers(paths: list[str]) -> dict[str, list[str]]:
-    """Conservative read-only session/delegate, install and launcher reference inventory."""
+    """Bounded authoritative session/delegate bindings and install/launcher metadata."""
     from hermes_constants import get_default_hermes_root, get_hermes_home
-    from hermes_platform.resolver import locate_command
+    budget = _InventoryBudget()
     homes = {get_default_hermes_root(), get_hermes_home()}
     profiles = get_default_hermes_root() / "profiles"
     if _path_present(profiles):
-        homes.update(p for p in profiles.iterdir() if stat.S_ISDIR(p.stat().st_mode))
+        homes.update(p for p in _bounded_entries(profiles, budget) if stat.S_ISDIR(p.stat().st_mode))
     hits = {path: [] for path in paths}
 
     def reference(value, label):
@@ -749,38 +881,29 @@ def _stored_consumers(paths: list[str]) -> dict[str, list[str]]:
                 hits[path].append(label)
 
     for home in sorted(homes):
+        jobs_file = home / "cron" / "jobs.json"
+        jobs = []
+        if _path_present(jobs_file):
+            value = json.loads(_bounded_text(jobs_file, budget))
+            jobs = value.get("jobs") if isinstance(value, dict) else value
+            if not isinstance(jobs, list):
+                raise ValueError(f"Unknown scheduled-job store: {jobs_file}")
+        for path in paths:
+            if _job_consumes(jobs, path, (), budget):
+                hits[path].append(f"job-binding:{jobs_file}")
         db = home / "state.db"
         if _path_present(db):
-            with contextlib.closing(connect_tracked(db.resolve().as_uri() + "?mode=ro", tracking_path=db,
-                                                    connect_fn=sqlite3.connect, uri=True)) as conn:
-                tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-                if "sessions" not in tables:
-                    raise ValueError(f"Unknown session store schema: {db}")
-                for table in tables:
-                    quoted = '"' + table.replace('"', '""') + '"'
-                    rows = conn.execute(f"SELECT * FROM {quoted} LIMIT 100001").fetchall()
-                    if len(rows) > 100000:
-                        raise ValueError(f"Session reference scan exceeded bound: {db}/{table}")
-                    reference(rows, f"session-or-delegate-reference:{db}/{table}")
-        for root in (home / "installs", home / "cron"):
-            if _path_present(root):
-                for directory, dirs, files in os.walk(root, onerror=_inventory_error):
-                    for name in dirs:
-                        entry = Path(directory) / name
-                        if entry.is_symlink():
-                            reference(str(entry.resolve(strict=True)), f"install-or-job-reference:{entry}")
-                    for name in set(files) & {".project-root", "facts.json", "jobs.json", "active.json"}:
-                        entry = Path(directory) / name
-                        reference(entry.read_text(encoding="utf-8"), f"install-or-job-reference:{entry}")
+            for path, reasons in _session_consumers(db, paths, budget, jobs).items():
+                hits[path].extend(reasons)
+        for entry in _install_metadata(home, budget):
+            value = str(entry.resolve(strict=True)) if entry.is_symlink() else _bounded_text(entry, budget)
+            reference(value, f"install-or-job-reference:{entry}")
     locations = [sys.executable, str(Path(__file__).resolve()), *[p for p in sys.path if os.path.isabs(p)]]
     reference(locations, "running-install-reference")
     for candidate in locate_command("hermes").present:
         launcher = Path(candidate.value)
         reference(str(launcher.resolve()), "launcher-reference")
-        if launcher.stat().st_size < 1024 * 1024:
-            reference(launcher.read_bytes().decode("utf-8", "replace"), "launcher-source-reference")
-        else:
-            raise ValueError(f"Unverifiable launcher: {launcher}")
+        reference(_bounded_text(launcher, budget), "launcher-source-reference")
     return hits
 
 
@@ -807,14 +930,14 @@ def reconcile_report(scope: ReconcileScope) -> dict:
     try:
         boards = [_read_board(path) for path in _board_files(scope, records)]
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
-        errors.append(f"board-inventory:{exc}")
+        errors.append(f"board-inventory (bounded read; inspect schema/size or narrow scope):{exc}")
     consumers = {path: [] for path in paths}
     try:
         for inventory in (_process_consumers(sorted(paths)), _stored_consumers(sorted(paths))):
             for path, why in inventory.items():
                 consumers[path].extend(why)
     except (OSError, ValueError, ImportError, sqlite3.Error) as exc:
-        errors.append(f"consumer-inventory:{exc}")
+        errors.append(f"consumer-inventory (bounded read; inspect schema/size or narrow scope):{exc}")
     targets = []
     for path in sorted(paths):
         source_proof = {}
@@ -867,14 +990,129 @@ def write_reconcile_report(scope: ReconcileScope, receipt: Path) -> dict:
     return report
 
 
-def _trash_exact(path: Path, identity: tuple[int, int]) -> str:
-    """Move one exact directory to freedesktop Trash, then verify payload custody.
+def _rename_noreplace(source_fd: int, source: str, target_fd: int, target: str) -> None:
+    """Require the kernel's atomic no-clobber rename; never emulate it with stat/rename."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise OSError("Safe acquisition unavailable: renameat2(RENAME_NOREPLACE) required")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(source_fd, os.fsencode(source), target_fd, os.fsencode(target), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, f"Safe acquisition/restore refused: {os.strerror(error)}")
 
-    A non-home/mount Trash or unobservable custody fails closed after the move. The durable
-    intent then requires operator recovery; registration/ref mutation must not proceed.
+
+@contextlib.contextmanager
+def _pinned_directory(path: Path):
+    """Pin every ancestor without following symlinks, retaining fds through mutation."""
+    if not path.is_absolute() or ".." in path.parts or not hasattr(os, "O_NOFOLLOW"):
+        raise ValueError(f"Safe directory pin unavailable: {path}")
+    parts = path.parts[1:]
+    if not parts:
+        raise ValueError("A filesystem root cannot be a retirement custody directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as stack:
+        # Start at a trusted real ancestor: hardened hosts may refuse opening '/'.
+        fd = os.open(str(Path(path.anchor) / parts[0]), flags)
+        stack.callback(os.close, fd)
+        chain = []
+        for part in parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, child)
+            chain.append((fd, part, child))
+            fd = child
+
+        def validate():
+            for parent, name, child in chain:
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                pinned = os.fstat(child)
+                if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
+                    raise ValueError(f"Pinned ancestor changed: {path}")
+        validate()
+        yield fd, validate
+
+
+def _trash_exact(path: Path, identity: tuple[int, int], *, common: Path,
+                 common_identity: tuple[int, int], record_action, revalidate=None) -> str:
+    """Acquire reversible private custody before gio can see the target.
+
+    The common Git directory is trusted controller custody, not a boundary against malicious
+    same-UID code. Source-path replacement cannot redirect gio to the new original-path entry.
+    Every unresolved move remains named in the receipt; never overwrite a recovery destination.
     """
-    if filesystem_identity(path) != identity:
-        raise ValueError(f"Path identity changed before Trash: {path}")
+    data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    if not data.is_absolute() or data.resolve().is_relative_to(path):
+        raise ValueError("Trash data root must be absolute and outside the retiring directory")
+    with _pinned_directory(path.parent) as (parent_fd, validate_parent), \
+            _pinned_directory(common) as (common_fd, validate_common):
+        source_fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        with contextlib.ExitStack() as stack:
+            stack.callback(os.close, source_fd)
+            source = os.fstat(source_fd)
+            if (source.st_dev, source.st_ino) != identity:
+                raise ValueError(f"Path identity changed before acquisition: {path}")
+            pinned_common = os.fstat(common_fd)
+            if (pinned_common.st_dev, pinned_common.st_ino) != common_identity:
+                raise ValueError("Common repository identity changed before acquisition")
+            name = "hermes-retirement-" + uuid.uuid4().hex
+            os.mkdir(name, mode=0o700, dir_fd=common_fd)
+            os.fsync(common_fd)
+            stage_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=common_fd)
+            stack.callback(os.close, stage_fd)
+            stage_identity = os.fstat(stage_fd)
+            staging = common / name / "payload"
+            details = {"original": str(path), "staging": str(staging), "expected_identity": identity,
+                       "parent_identity": (os.fstat(parent_fd).st_dev, os.fstat(parent_fd).st_ino),
+                       "staging_identity": (stage_identity.st_dev, stage_identity.st_ino)}
+
+            def validate_stage():
+                validate_common()
+                current = os.stat(name, dir_fd=common_fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != (stage_identity.st_dev, stage_identity.st_ino):
+                    raise ValueError("Private staging identity changed")
+
+            record_action("acquisition-intent", **details)
+            validate_parent()
+            validate_stage()
+            _rename_noreplace(parent_fd, path.name, stage_fd, "payload")
+            os.fsync(parent_fd)
+            os.fsync(stage_fd)
+            acquired = os.stat("payload", dir_fd=stage_fd, follow_symlinks=False)
+            acquired_identity = (acquired.st_dev, acquired.st_ino)
+            record_action("acquired", **details, acquired_identity=acquired_identity)
+            try:
+                if acquired_identity != identity:
+                    raise ValueError("Acquired entry differs from pinned source; refusing Trash")
+                record_action("trash-intent", **details)
+                validate_stage()
+                if revalidate is not None:
+                    revalidate(staging)
+                validate_stage()
+                if filesystem_identity(staging) != identity:
+                    raise ValueError("Acquired identity changed before Trash")
+            except (OSError, ValueError, ArchiveError, subprocess.SubprocessError) as exc:
+                try:
+                    validate_parent()
+                    _rename_noreplace(stage_fd, "payload", parent_fd, path.name)
+                    os.fsync(stage_fd)
+                    os.fsync(parent_fd)
+                except (OSError, ValueError) as restore_error:
+                    record_action("acquisition-retained", **details, acquired_identity=acquired_identity,
+                                  error=str(exc), recovery_error=str(restore_error))
+                else:
+                    record_action("acquisition-restored", **details, acquired_identity=acquired_identity, error=str(exc))
+                raise
+            validate_stage()
+            custody = _trash_acquired(staging, identity)
+            validate_stage()
+            os.fsync(stage_fd)
+            record_action("acquired-trashed", **details, trash_custody=custody)
+            return custody
+
+
+def _trash_acquired(path: Path, identity: tuple[int, int]) -> str:
+    """gio sees only the exclusively acquired name inside trusted private custody."""
     data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
     if not data.is_absolute() or data.resolve().is_relative_to(path):
         raise ValueError("Trash data root must be absolute and outside the retiring directory")
@@ -957,12 +1195,25 @@ def _apply_checkout(scope: ReconcileScope, target: dict, report: dict,
                   checkout=asdict(record), registration=target["registration"])
     records[record.path] = replace(record, state="pending")
     save_checkout_records(common, records)
-    custody = _trash_exact(Path(record.path), record.path_identity)
+    def action(phase, **details):
+        _write_action(receipt, journal, record.path, phase, **details)
+
+    def revalidate(staging):
+        _verify_board_and_consumers(scope, report, record, str(staging))
+        _verify_registration(scope.repo, target, record)
+        acquired = replace(record, path=str(staging))
+        reasons = _strict_checkout_reasons(acquired, target["registration"])
+        if reasons:
+            raise ValueError("Acquired checkout gate: " + "; ".join(reasons))
+
+    custody = _trash_exact(Path(record.path), record.path_identity, common=common,
+                           common_identity=record.common_identity, record_action=action, revalidate=revalidate)
     _write_action(receipt, journal, record.path, "checkout-trashed", checkout_custody=custody)
     _verify_board_and_consumers(scope, report, record, custody)
     _verify_registration(scope.repo, target, record)
     _write_action(receipt, journal, record.path, "registration-intent", admin=record.admin)
-    admin_custody = _trash_exact(Path(record.admin), record.admin_identity)
+    admin_custody = _trash_exact(Path(record.admin), record.admin_identity, common=common,
+                                 common_identity=record.common_identity, record_action=action)
     _write_action(receipt, journal, record.path, "registration-trashed", registration_custody=admin_custody)
     source_state = "retained"
     if record.source == "retire":

@@ -15,7 +15,9 @@ explicit selection and durable receipts. Keep source-ref retirement separate fro
 
 ## State
 
-Uncommitted implementation candidate. Native custody, CLI reporting/apply and recovery
+Uncommitted correction candidate after checkpoint review. Accepted corrections cover private
+acquisition before Trash, bounded structured consumer reads, and checkout-only native
+disposition capture with accountable unknown-custody receipts. Native custody, CLI reporting/apply and recovery
 have disposable Git/board tests through the canonical test runner. Full-suite verification
 belongs to CI. No production cleanup, launcher changes, deployment or release performed.
 
