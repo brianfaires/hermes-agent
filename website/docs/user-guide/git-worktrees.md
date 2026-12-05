@@ -385,8 +385,20 @@ all historical prose locations before loading their complete related history. Un
 historical bodies do not consume the materialized-entry budget. Checkout events remain
 excluded as historical prose. Session inventory selects compact cwd-bound rows once for
 all candidate paths, using the native maintenance predicates without reading transcripts.
-Database/WAL/journal file identities conservatively invalidate board snapshots even when
-unrelated history changes; a checkpoint can also require a fresh report.
+Each board is read in one SQLite transaction. Main-database path/device/inode custody is
+checked around the read; ordinary DB/WAL/journal size or timestamp changes and checkpointing
+are not replacement evidence. Board identity fingerprints the relevant table/index/trigger
+schema and every field of all selected tasks and their complete related history, including
+timestamps. Unrelated heartbeats, comments and history writes can leave this identity unchanged.
+Apply rediscovers boards and reselects all relevance against current custody records at its
+existing phase gates. Newly relevant owners, holds, prose references or runs invalidate the
+saved report, as do relevant row/schema changes, replacement, missing stores and discovery changes.
+
+Snapshots are bounded per store, not a global freeze of board writers. Device/inode checks
+detect replacement present at the read boundaries; they cannot certify a path swapped away
+and restored between checks or raw file tampering outside SQLite's locking protocol.
+Cooperative lifecycle locking and repeated phase checks remain necessary; this does not add
+serialization with arbitrary external writers. Unknown or incomplete reads still fail closed.
 
 Relevant board rows and consumer metadata scans stop at 10,000 entries, 16 MiB aggregate content,
 or a five-second cooperative deadline per inventory budget; SQLite values and individual metadata files are limited
@@ -426,8 +438,10 @@ A report has `version`, `scope` (`repo/roots/board_roots/board_dbs`), `common`, 
 `boards` (`db/identity`), sorted `targets`, `errors` and `fingerprint`. Each target has `path`,
 `registration`, nullable `checkout`, `source_proof`, sorted `reasons`, `action`
 (`retain/trash-checkout`) and `errors`. Global discovery failures disable every apply action.
-The fingerprint excludes generated timestamps; board identity ignores volatile timestamp
-fields. The receipt envelope is `{version: 1, report: REPORT, actions: []}`.
+The fingerprint excludes report-generation timestamps; selected board timestamps are
+included because they can affect run and retention state. Reports made with the earlier
+file-timestamp identity must be regenerated before apply. The receipt envelope is
+`{version: 1, report: REPORT, actions: []}`.
 
 Apply appends durable phases before and after effects: `checkout-intent`, `checkout-trashed`,
 `registration-intent`, `registration-trashed`, optional `source-intent`, and `complete`.

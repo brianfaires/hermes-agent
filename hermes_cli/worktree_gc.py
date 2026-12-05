@@ -504,14 +504,8 @@ def _fingerprint(value) -> str:
 
 
 def _board_identity(board: dict) -> str:
-    def timeless(value):
-        if isinstance(value, dict):
-            return {key: timeless(item) for key, item in value.items()
-                    if not key.endswith("_at") and key not in {"timestamp", "claim_expires"}}
-        if isinstance(value, list):
-            return [timeless(item) for item in value]
-        return value
-    return _fingerprint(timeless(board))
+    # Selected timestamps (notably run ended_at) are part of the safety snapshot too.
+    return _fingerprint(board)
 
 
 def registered_checkouts(repo: Path) -> dict[str, dict]:
@@ -616,20 +610,14 @@ def _board_files(scope: ReconcileScope, records: dict[str, Checkout]) -> list[Pa
 
 
 def _board_storage_identity(path: Path) -> list:
-    """Conservatively detect even unrelated writes without reading historical bodies.
+    """Pin main-file custody; SQLite owns ordinary WAL/journal/checkpoint changes.
 
-    Include WAL and rollback journal custody; never open/close raw SQLite fds (POSIX locks).
-    A checkpoint can invalidate a receipt too: re-report rather than accept uncertain drift.
+    Never open/close raw SQLite fds here: that can release this process's POSIX locks.
     """
-    identity = []
-    for name in (str(path), str(path) + "-wal", str(path) + "-journal"):
-        try:
-            value = Path(name).stat()
-        except FileNotFoundError:
-            identity.append(None)
-        else:
-            identity.append((value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns))
-    return identity
+    value = path.lstat()
+    if not stat.S_ISREG(value.st_mode):
+        raise ValueError(f"Board is not a regular database file: {path}")
+    return [value.st_dev, value.st_ino]
 
 
 def _checkout_prose_references(record: Checkout) -> set[str]:
@@ -688,12 +676,15 @@ def _read_board(path: Path, records: dict[str, Checkout]) -> dict:
             "task_events": {"id", "task_id", "kind", "payload"},
             "task_runs": {"id", "task_id", "status", "ended_at", "worker_pid", "summary", "metadata"},
         }
+        schema = _bounded_rows(conn, "SELECT type,name,tbl_name,sql FROM sqlite_schema "
+                               "WHERE tbl_name IN (SELECT value FROM json_each(?)) ORDER BY type,name",
+                               budget, (json.dumps(sorted(required)),))
         for table, fields in required.items():
             columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             if not fields <= columns:
                 raise ValueError(f"Unknown board schema: {path}/{table}")
         ids = json.dumps(_board_task_ids(conn, path, records, budget))
-        board = {"db": str(path), "storage": storage}
+        board = {"db": str(path), "storage": storage, "schema": schema}
         for table, key, label in (("tasks", "id", "tasks"), ("task_comments", "task_id", "comments"),
                                   ("task_events", "task_id", "events"), ("task_runs", "task_id", "runs")):
             board[label] = _bounded_rows(conn, f"SELECT * FROM {table} WHERE {key} IN "
