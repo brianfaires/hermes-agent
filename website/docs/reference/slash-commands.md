@@ -84,6 +84,7 @@ Type `/` in the CLI to open the autocomplete menu. Built-in commands are case-in
 | `/verbose` | Cycle tool progress display: off → new → all → verbose. Can be [enabled for messaging](#notes) via config. |
 | `/focus [on\|off\|status]` | Toggle **focus view** — a display-only reduced-output mode showing just your prompt and the final response. Composes with `/verbose`: turning it on snaps tool progress to `off` and remembers your previous mode, and `/focus off` restores it. Each turn ends with a dim recovery line (`⋯ 7 tool lines hidden · /focus off to show`) and a persistent `◉ focus` badge sits in the status bar so you always know you're in the reduced view. Nothing is sent differently to the model — detail is hidden, never discarded. |
 | `/fast [normal\|fast\|auto\|cold\|status]` | Fast mode — OpenAI Priority Processing / Anthropic Fast Mode. `fast` = every request; `auto` = only requests in the first `agent.fast_auto_seconds` (default 60s) of each turn; `cold` = that same window on the first turn of a session only. Default `normal` (off). See [Fast mode](../user-guide/configuration.md#fast-mode). |
+| `/fast-all [on\|off\|status]` | Toggle persisted speed defaults for every existing Hermes profile and standalone Codex. See [Fleet fast defaults](#fleet-fast-defaults). |
 | `/reasoning [level\|show\|hide\|full\|clamp] [--global]` | Manage reasoning effort and display. Levels include `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. `show` / `hide` (or `on` / `off`) toggle reasoning display; `full` and `clamp` adjust how reasoning is shown. `--global` persists effort to config. |
 | `/skin` | Show or change the display skin/theme |
 | `/export [profile] [-o out.tar.gz]` | **CLI only.** Pack a profile into a shareable `.tar.gz` — skills, memory, persona, crons, plugins, settings, and (from the desktop) themes and layout. Credentials (`auth.json`, `.env`) are stripped. Defaults to the active profile and `<name>.tar.gz` in the current directory. Same archive as `hermes profile export`; for a versioned, updatable share use a [profile distribution](../user-guide/profile-distributions.md) instead. |
@@ -254,6 +255,7 @@ The messaging gateway supports the following built-in commands inside Telegram, 
 | `/codex-runtime [auto\|codex_app_server\|on\|off]` | Toggle the optional [Codex app-server runtime](../user-guide/features/codex-app-server-runtime). Persists to `model.openai_runtime` in config.yaml and evicts the cached agent so the next message picks up the new runtime. Effective on next session. |
 | `/personality [name]` | Set a personality overlay for the session. `/personality none` (or `default` / `neutral`) clears it. |
 | `/fast [normal\|fast\|auto\|cold\|status]` | Fast mode — OpenAI Priority Processing / Anthropic Fast Mode. `auto`/`cold` open a bounded fast window per turn / per session. |
+| `/fast-all [on\|off\|status]` | Toggle fleet speed defaults; Telegram's menu uses `/fast_all`. Both spellings work. Existing slash access gates and `/fast` busy restrictions apply. |
 | `/retry` | Retry the last message. |
 | `/undo` | Remove the last exchange. |
 | `/sethome` (alias: `/set-home`) | Mark the current chat as the platform home channel for deliveries. |
@@ -341,3 +343,35 @@ For each of these the CLI opens a three-choice modal: **Approve Once** (proceed 
 **Inline skip:** append `now`, `--yes`, or `-y` to bypass the modal for a single invocation — e.g. `/reset now`, `/new --yes my-session`, `/clear -y`, `/undo -y`. Useful when the modal doesn't render correctly on your terminal (see [issue #30768](https://github.com/NousResearch/hermes-agent/issues/30768) for native Windows PowerShell) or when scripting against the CLI.
 
 Set `approvals.destructive_slash_confirm: false` in `~/.hermes/config.yaml` to disable the prompts globally; set it back to `true` to re-enable. See [Security — Destructive slash command confirmation](../user-guide/security.md#dangerous-command-approval) for context.
+
+### Fleet fast defaults
+
+`/fast-all` changes only `agent.service_tier` in every existing Hermes profile and the
+standalone Codex user file (`CODEX_HOME/config.toml`, or the OS user's `.codex/config.toml`).
+On sets Hermes to `fast`, Codex `service_tier` to `fast`, and `features.fast_mode` to `true`.
+Off sets Hermes to `normal`, removes Codex's requested priority tier with native `null`, and
+sets its feature flag to `false`. Model, provider, reasoning effort and session overrides are retained.
+
+With no argument, unanimous live on/off settings are flipped. Otherwise the command flips
+`last_fast` in `fast-all.json` under the default Hermes root (missing record means off).
+`on` and `off` explicitly select a value; `status` reports each setting without changing it.
+A corrupt record, missing config, invalid typed value, unavailable native backend or unsupported
+YAML formatting refuses before any config write. YAML must have an existing `agent.service_tier`
+scalar; serialization must preserve every byte outside that scalar, including comments and quotes.
+Some layouts, including inline comments whose spacing the writer would adjust, are unsupported.
+
+Concurrent `/fast-all` calls are serialized. Codex writes use the native app-server API with
+an expected file version and readback. Each Hermes target uses the native keyed single-setting
+writer, which re-reads that target immediately before atomic replacement rather than publishing
+an earlier fleet-wide document snapshot. Unrelated edits visible at that native read are retained.
+A non-cooperating hand-edit between that read and replacement can still be lost; this is not
+race-free or a multi-file transaction. Readback confirms the requested keys at a point in time,
+not freedom from later edits. On a failure the command reports verified/unverified and unattempted
+targets without rollback. It advances the last-set record only after every target verifies; a
+failure while saving or reading back that record reports its state as unverified.
+`status` does not write settings or the last-set record, but takes the fleet lock and starts the
+native Codex config transport. Native failure details and full config contents are not returned.
+
+These are persisted defaults. Sessions following profile defaults pick them up next turn;
+explicit or frozen overrides remain, including the calling CLI's current override. Standalone
+Codex uses the defaults in a new thread. No historical pins are cleared or sessions rebuilt.

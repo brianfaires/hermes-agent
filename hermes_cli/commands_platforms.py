@@ -413,7 +413,9 @@ _SLACK_VIA_HERMES_ONLY = frozenset({
     # Recovery-only, after a restart lost a turn: `/hermes discard` reaches it.
     "discard",
     # One-time answer to the low-disk prompt; `/hermes autoprune on` reaches it.
-    "autoprune"})
+    "autoprune",
+    # Keep fast-all and recurring usage native; the rare lookup stays on `/hermes profile`.
+    "profile"})
 
 
 def _sanitize_slack_name(raw: str) -> str:
