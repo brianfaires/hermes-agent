@@ -1442,11 +1442,16 @@ class TestConfirmedFinalDeliveryConsultsCommentaryRecord:
     def _mark_streamed_delivery(consumer, final_text):
         """Drive the production gateway boundary that decides ``already_sent`` for the normal final send."""
         from gateway.run_turn import GatewayTurnMixin
+        from gateway.turn_context import TurnContext
         response = {"final_response": final_text}
-        turn_ctx = SimpleNamespace(
+        turn_ctx = TurnContext(
             stream_consumer_holder=[consumer], source=SimpleNamespace(platform="telegram"), session_key="s1",
         )
-        asyncio.run(GatewayTurnMixin()._run_agent_mark_streamed_delivery(response, turn_ctx))
+        class Harness(GatewayTurnMixin):
+            def _delivery_adapter_for(self, source):
+                return consumer.adapter
+
+        asyncio.run(Harness()._run_agent_mark_streamed_delivery(response, turn_ctx))
         return response
 
     def test_same_text_delivered_as_commentary_suppresses_normal_final_send_without_previewed_flag(self):
