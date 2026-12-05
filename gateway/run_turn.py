@@ -38,6 +38,9 @@ from gateway.session import (
 from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
 from gateway.turn_context import TurnContext
+from gateway.voice_summary import (
+    SummaryScope, begin_summary_turn, certain_stream, current_summary_turn, speak_summary, summary_scope,
+)
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
 from pathlib import Path
@@ -205,6 +208,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return None
         history, message_text = prepared.history, prepared.message_text
 
+        summary_token = summary_scope.set(SummaryScope())
         try:
             # Capture the launch session id so post-run compression publication is identity-guarded
             # (a /new may move session_entry.session_id while the old run is still unwinding).
@@ -293,6 +297,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         except Exception as e:
             return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
         finally:
+            summary_scope.reset(summary_token)
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
 
@@ -1574,12 +1579,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Delivery uses the finalized task result (empty/failure normalization), not raw ``result``.
         _delivery_result = response if isinstance(response, dict) else (result or {})
         first_response = _delivery_result.get("final_response", "")
+        summary_turn = current_summary_turn()
         _already_streamed = self._run_agent_stream_confirmed_final_delivery(
             _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")),
         )
         # Same silence predicate as the normal path, else this branch leaks the literal marker.
         _silent = False
         if self._is_intentional_silence(_delivery_result, first_response):
+            summary_turn = None
             _silent = self._silence_allowed_for_source(
                 turn_ctx.source, turn_ctx.persist_user_display_kind, turn_ctx.reply_expected, _delivery_result)
             if _silent:
@@ -1616,6 +1623,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # The text send records a delivery-ledger obligation under this key, keyed on
                     # the raw inbound id (the anchor above is only the reply target).
                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
+                    summary_turn=summary_turn if _deliver_media and not _silent else None,
                 )
             except Exception as e:
                 logger.warning("Failed to send first response before queued message: %s", e)
@@ -1849,13 +1857,38 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # A background task that died of a real error must not abort the cleanup path.
                     logger.debug("background turn task failed during cleanup", exc_info=True)
 
+    async def _edit_streamed_final_with_summary(
+        self, consumer, source, response, content, *, turn_ctx, sk, ok, fail_result, fail_exc,
+    ):
+        """Keep legacy text reconciliation while requiring a positive edit receipt for speech."""
+        from gateway.run_turn_final_reconcile import TURN_REPLACED, edit_preview_to_final
+        try:
+            result = await edit_preview_to_final(
+                consumer.adapter, source.chat_id, consumer.message_id, content,
+                getattr(consumer, "metadata", None),
+                still_current=getattr(consumer, "_run_still_current", None))
+        except Exception as error:
+            logger.warning(fail_exc, sk, error)
+            return
+        if result is TURN_REPLACED:
+            return
+        if not getattr(result, "success", True):
+            logger.warning(fail_result, sk, getattr(result, "error", None))
+            return
+        response["already_sent"] = True
+        logger.info(*ok)
+        if (getattr(result, "success", False) is True and not turn_ctx.mute_notification_reply
+                and not response.get("interrupted")):
+            await speak_summary(self, consumer.adapter, source, current_summary_turn(),
+                                content, getattr(consumer, "metadata", None), turn_ctx.event_message_id)
+
     async def _run_agent_mark_streamed_delivery(self, response: Any, turn_ctx: TurnContext) -> None:
         """Set ``response["already_sent"]`` when streaming already delivered the final reply.
 
         Never when the agent failed (unseen error), on "(empty)", or on a finite (`-z`, `chat -q`) turn:
         its viewer prints only the completion text, never the deltas (#139666). Both flags reflect call
         success, not content: a mismatch with the recorded turn-final payload never suppresses."""
-        from gateway.run_turn_final_reconcile import edit_streamed_message, owns_reconcilable_preview
+        from gateway.run_turn_final_reconcile import owns_reconcilable_preview
         from gateway.session_finite import finite_turn_required
         _sc, source, session_key = turn_ctx.stream_consumer_holder[0], turn_ctx.source, turn_ctx.session_key
         if not isinstance(response, dict) or response.get("failed") or finite_turn_required() is True:
@@ -1893,6 +1926,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             logger.info("Suppressing normal final send for session %s: final delivery already confirmed (streamed=%s previewed=%s content_delivered=%s).", _sk, _streamed, _previewed, _content_delivered)
             # A stream send counted as shown on a timeout may be lost: the ledger resends it marked.
             response["already_sent"], response["delivery_uncertain"] = True, getattr(_sc, "delivery_uncertain", False) is True
+            if not turn_ctx.mute_notification_reply and not response.get("interrupted") and certain_stream(_sc, _final):
+                await speak_summary(self, self._delivery_adapter_for(source), source,
+                                    current_summary_turn(), _final,
+                                    turn_ctx._status_thread_metadata, turn_ctx.event_message_id)
         elif not _transformed and _stale_finalized and _sc is not None:
             # Stale finalize: edit the streamed message up to the complete response (on failure the
             # normal send delivers). Not for split delivery — message_id is only the LAST chunk.
@@ -1903,8 +1940,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     _sk,
                 )
             elif _sc_msg_id and _sc_msg_id != "__no_edit__" and getattr(_sc, "adapter", None) is not None:
-                await edit_streamed_message(
-                    _sc, source, response, _final, sk=_sk,
+                await self._edit_streamed_final_with_summary(
+                    _sc, source, response, _final, turn_ctx=turn_ctx, sk=_sk,
                     ok=("Reconciled stale streamed finalize for session %s: edited message %s with the complete response (#71643).", _sk, _sc_msg_id),
                     fail_result="Stale-finalize reconciliation edit failed for session %s (%s); sending complete response via normal final send.",
                     fail_exc="Stale-finalize reconciliation edit failed for session %s: %s; sending complete response via normal final send.",
@@ -1917,8 +1954,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         elif _transformed and _sc is not None:
             # Transformed after streaming: edit the streamed message instead of sending a duplicate.
             if _sc.message_id:
-                await edit_streamed_message(
-                    _sc, source, response, response["final_response"], sk=_sk,
+                await self._edit_streamed_final_with_summary(
+                    _sc, source, response, response["final_response"], turn_ctx=turn_ctx, sk=_sk,
                     ok=("Edited streamed message %s for session %s to include plugin-transformed content.", _sc.message_id, _sk),
                     fail_result="Transformed-final edit failed for session %s (%s); sending transformed response via normal final send.",
                     fail_exc="Failed to edit streamed message for session %s: %s",
@@ -1926,8 +1963,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         elif not _transformed and owns_reconcilable_preview(_sc, getattr(source, "chat_id", ""), _final):
             # Unconfirmed final, one real preview on screen (a flood-frozen bubble, a cancelled
             # consumer): finish it in place; a plain final send would post the answer twice.
-            await edit_streamed_message(
-                _sc, source, response, _sc._clean_for_display(_final), sk=_sk,
+            await self._edit_streamed_final_with_summary(
+                _sc, source, response, _sc._clean_for_display(_final), turn_ctx=turn_ctx, sk=_sk,
                 ok=("Finished streamed preview %s in place for session %s (final not confirmed).", _sc.message_id, _sk),
                 fail_result="Unconfirmed-final preview edit failed for session %s (%s); sending normally.",
                 fail_exc="Unconfirmed-final preview edit failed for session %s: %s; sending normally.")
@@ -2055,6 +2092,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         """Run the agent; returns the full run_conversation result dict.
 
         Keys: "final_response", "messages", "api_calls", "completed"."""
+        begin_summary_turn(session_key, session_id, run_generation)
         if self._get_proxy_url():
             result = await self._run_agent_via_proxy(
                 message=message, context_prompt=context_prompt, history=history, source=source,
