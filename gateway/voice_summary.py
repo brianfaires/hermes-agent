@@ -17,7 +17,7 @@ def extract_summary(text: str) -> str:
     if not text or text.strip() in {'[SILENT]', '(empty)'}:
         return ''
     # Inline code and media directives are not a spoken summary, even if their labels are readable.
-    text = re.sub(r'(?m)^(?: {4}| {0,3}\t)[^\n]*(?:\n|$)', ' ', text)
+    text = re.sub(r'(?m)^(?: {4}| {0,3}\t)(?![ \t]*(?:[-*+]|\d+[.)])\s)[^\n]*(?:\n|$)', ' ', text)
     text = re.sub(r'```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`]*`', ' ', text)
     text = re.sub(r'\[\[(?:audio_as_voice|as_document)\]\]|!\[[^\]]*\]\([^)]*\)', ' ', text)
     spoken = prepare_spoken_text(text, max_chars=None)

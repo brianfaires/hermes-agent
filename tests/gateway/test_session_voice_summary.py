@@ -27,6 +27,14 @@ def test_extract_counts_quoted_sentence_endings(text, expected):
     assert extract_summary(text) == expected
 
 
+@pytest.mark.parametrize('marker', ['-', '*', '1.'])
+def test_extract_keeps_nested_list_sentences(marker):
+    from gateway.voice_summary import extract_summary
+
+    text = f'- First sentence.\n    {marker} Second sentence.\n- Third sentence.'
+    assert extract_summary(text) == 'First sentence. Second sentence.'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('text', ['    print("not spoken")', '\tprint("not spoken")'])
 async def test_indented_code_only_does_not_synthesize(summary_lane, text):
