@@ -393,6 +393,19 @@ def test_final_readback_failure_does_not_advance_record(fleet, monkeypatch):
     assert not (root / "fast-all.json").exists()
 
 
+def test_slack_native_fast_all_keeps_usage_and_profile_fallback(monkeypatch):
+    from hermes_cli import commands_platforms
+
+    monkeypatch.setattr(commands_platforms, "_iter_plugin_command_entries", lambda: iter(()))
+    names = {name for name, _, _ in commands_platforms.slack_native_slashes()}
+    assert {"hermes", "fast-all", "usage"} <= names
+    assert len(names) <= commands_platforms._SLACK_MAX_SLASH_COMMANDS
+    assert "profile" not in names
+    mapping = commands_platforms.slack_subcommand_map()
+    for name in ("fast-all", "fast_all", "profile"):
+        assert mapping[name] == f"/{name}"
+
+
 def test_unavailable_native_codex_backend_fails_before_profile_writes(fleet, monkeypatch):
     root, paths, server = fleet
 

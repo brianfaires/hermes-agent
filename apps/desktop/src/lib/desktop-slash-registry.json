@@ -33,6 +33,8 @@
   "/exit": "terminal",
   "/export": null,
   "/fast": "advanced",
+  "/fast-all": "advanced",
+  "/fast_all": "advanced",
   "/focus": null,
   "/footer": "terminal",
   "/fork": null,
