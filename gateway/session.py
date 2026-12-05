@@ -1171,6 +1171,23 @@ class SessionStore(
         """
         return self._update_entry(session_key, lambda e: e.metadata.__setitem__(key, value))
 
+    def voice_summary_enabled(self, session_key: str, expected_session_id: str) -> bool:
+        """Read the opt-in only while the route still names the captured conversation."""
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            return bool(entry and entry.session_id == expected_session_id
+                        and entry.metadata.get("voice_summary") is True)
+
+    def set_voice_summary(self, session_key: str, expected_session_id: str, enabled: bool) -> bool:
+        """Identity check and preference mutation share the route lock with reset."""
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None or entry.session_id != expected_session_id:
+                return False
+            entry.metadata["voice_summary"] = enabled
+        self._save_entry(session_key)
+        return True
+
     def set_model_override(self, session_key: str, override: Optional[dict[str, Any]]) -> None:
         """Persist (or clear, with ``None``) the /model override; non-secret keys only."""
         from dataclasses import replace

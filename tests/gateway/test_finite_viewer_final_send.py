@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 from gateway.run_turn import GatewayTurnMixin
 from gateway.session_finite import finite_turn_scope
+from gateway.turn_context import TurnContext
 
 
 class _Harness(GatewayTurnMixin):
@@ -35,7 +36,7 @@ def _consumer():
 
 
 def _turn_ctx():
-    return SimpleNamespace(
+    return TurnContext(
         stream_consumer_holder=[_consumer()],
         source=SimpleNamespace(platform="local"),
         session_key="agent:main:local:dm:local-139666",
