@@ -930,6 +930,14 @@ def _build_integration_lane(tmp_path, monkeypatch, diagnostics):
     monkeypatch.setattr(runner, '_get_proxy_url', lambda: None)
     monkeypatch.setattr(runner, '_resolve_session_agent_runtime', lambda **kwargs: ('synthetic-model', {'provider': 'custom'}))
     monkeypatch.setattr(runner, '_resolve_turn_agent_config', lambda message, model, runtime, **kwargs: {'model': model, 'runtime': runtime})
+    async def summary_model(**kwargs):
+        assert kwargs['task'] == 'voice_summary'
+        assert kwargs['messages'][-1]['content'] == state.reply
+        trace.append(('summary_model', state.reply))
+        return SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason='stop', message=SimpleNamespace(content='A rewritten spoken summary.'))])
+
+    monkeypatch.setattr('agent.auxiliary_client.async_call_llm', summary_model)
     runner.hooks = SimpleNamespace(loaded_hooks=False, emit=AsyncMock())
     runner._wire_adapter_handlers(adapter)
     source = adapter.build_source(chat_id='fixture-chat', chat_type='dm', user_id='fixture-user')
@@ -1000,6 +1008,7 @@ async def test_n_normal_local_worker(integration_lane, enabled, success):
     phases = [kind for kind, value in lane.trace]
     assert phases.index('model') < phases.index('text') < phases.index('callback')
     if enabled and success:
-        assert phases == ['model', 'text', 'synthesis', 'audio', 'audio', 'callback']
+        assert phases == ['model', 'text', 'summary_model', 'synthesis', 'audio', 'audio', 'callback']
+        assert lane.adapter.synthesis[0] == ('A rewritten spoken summary.', lane.source)
         assert not list(lane.folder.glob('*.ogg'))
     assert not getattr(lane.runner, '_pending_voice_summaries', {})
