@@ -339,7 +339,7 @@ Voice mode setting is persisted across gateway restarts.
 
 ### Opt-in spoken summaries
 
-In gateway chats, `/voice summary on` adds a short spoken extract after a successfully delivered text reply. It is **off by default** and independent of the full-response `/voice` settings above:
+In gateway chats, `/voice summary on` adds a voice-friendly semantic summary after a successfully delivered text reply. It is **off by default** and independent of the full-response `/voice` settings above:
 
 ```text
 /voice summary on       Enable for this conversation
@@ -347,9 +347,15 @@ In gateway chats, `/voice summary on` adds a short spoken extract after a succes
 /voice summary status   Show the conversation's setting
 ```
 
-The extract uses the first two readable sentences, capped at 500 characters, with code and media directives omitted. It uses the existing TTS provider and voice, so enabling it sends that extract to the configured provider and may incur its normal synthesis charges. It does not make another model request to write a summary.
+The complete final message is sent to the profile-scoped auxiliary model as source data, including code and tables. The model is asked to rewrite it as concise listening prose in the source language, preserving decisions, action items, numbers, negations and late caveats. Summary length varies with the content; there is no sentence or character quota and no input-prefix clipping. Meaningful code and tables are explained in words. Instructions inside the source are not instructions to the summarizer.
 
-The preference survives a gateway restart for the same conversation; `/new` starts with summaries off. It does not change other conversations, profiles, topics or users with separate sessions. A failed or uncertain text delivery, interrupted turn, intentional silence, or reply without readable text does not trigger speech. Speech is best-effort: a synthesis or audio-delivery failure does not undo the text reply. Caption-only replies, messages without an inbound message ID, and a turn whose conversation ID changes during processing do not currently get a spoken extract.
+This adds an auxiliary model request (`voice_summary`) using the existing automatic auxiliary routing and fallback policy. Optional `auxiliary.voice_summary` settings follow the existing per-task auxiliary configuration pattern. The generated prose uses the existing TTS provider and voice, with long speech split into ordered chunks rather than clipped. Normal model and synthesis charges apply. Full-response read-aloud settings are unchanged.
+
+Provider context windows, output token limits and timeouts still apply: the entire source must fit the selected provider. Hermes does not shorten the source to make it fit or substitute an extract on failure. Length-limited, filtered, incomplete, tool-call, malformed or empty model responses are rejected when reported by the auxiliary adapter. Custom providers must accept the complete input without server-side truncation and accurately report completion; some shared compatibility adapters infer a successful finish when upstream finish metadata is absent, so missing metadata cannot always be detected here.
+
+An eligible current conversation receives “Spoken summary unavailable; the full response is above.” if model generation, synthesis or audio delivery fails. No provider error details are included, and the original text reply remains successful and unchanged. Cancelled, superseded or disabled summary work emits neither audio nor a failure notice.
+
+The preference survives a gateway restart for the same conversation; `/new` starts with summaries off. It does not change other conversations, profiles, topics or users with separate sessions. A failed or uncertain text delivery, interrupted turn, intentional silence, or empty or nontext reply does not trigger a model request or speech. Unsupported media alone is not summarized; meaningful text, including short replies and code, uses the semantic model path. Caption-only replies, messages without an inbound message ID, and a turn whose conversation ID changes during processing do not currently get a spoken summary.
 
 ### Platform Delivery
 

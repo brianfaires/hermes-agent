@@ -1,48 +1,74 @@
-"""Session-only spoken extracts; all speech providers are mocked."""
+"""Session-only semantic summaries; model, speech and transport boundaries are synthetic."""
+
+from contextlib import nullcontext
 
 import pytest
 
 
-def test_extract_is_bounded_and_omits_nonspoken_content():
-    from gateway.voice_summary import extract_summary
+@pytest.mark.asyncio
+async def test_complete_source_is_semantically_rewritten_for_speech(summary_lane, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from gateway.voice_summary import SummaryTurn, speak_summary
 
-    assert extract_summary('**First sentence.** Second sentence! Third sentence.') == 'First sentence. Second sentence!'
-    assert extract_summary('```python\nprint("secret")\n```\nMEDIA:/tmp/audio.ogg [[audio_as_voice]]') == ''
-    assert extract_summary('[SILENT]') == ''
-    assert extract_summary('`print("secret")`') == ''
-    long_text = 'word ' * 150
-    spoken = extract_summary(long_text)
-    assert len(spoken) <= 500
-    assert spoken.split() == ['word'] * len(spoken.split())
-    assert extract_summary('x' * 501) == ''
+    runner, adapter, source = summary_lane
+    raw = ('Background detail. ' * 1000 + '\n```python\nretries = 7\n```\n'
+           '| Owner | Deadline |\n| Jo | Friday |\nDo not deploy: approval was withdrawn.')
+    paraphrase = ('Jo must finish by Friday and the retry count is seven. ' * 100
+                  + 'Deployment must wait because approval was withdrawn.')
+    model = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason='stop', message=SimpleNamespace(content=paraphrase))]))
+    monkeypatch.setattr('agent.auxiliary_client.async_call_llm', model)
+
+    await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), raw, {}, None)
+
+    assert model.await_count == 1
+    assert model.call_args.kwargs['task'] == 'voice_summary'
+    assert model.call_args.kwargs['messages'][-1] == {'role': 'user', 'content': raw}
+    adapter._synthesize_auto_tts.assert_awaited_once_with(paraphrase, source)
 
 
-@pytest.mark.parametrize('text,expected', [
-    ('He said “Go.” Then left. Third sentence.', 'He said “Go.” Then left.'),
-    ('She said "Ready!" Then left. Third sentence.', 'She said "Ready!" Then left.'),
-])
-def test_extract_counts_quoted_sentence_endings(text, expected):
-    from gateway.voice_summary import extract_summary
+@pytest.fixture(autouse=True)
+def summary_model(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-    assert extract_summary(text) == expected
-
-
-@pytest.mark.parametrize('marker', ['-', '*', '1.'])
-def test_extract_keeps_nested_list_sentences(marker):
-    from gateway.voice_summary import extract_summary
-
-    text = f'- First sentence.\n    {marker} Second sentence.\n- Third sentence.'
-    assert extract_summary(text) == 'First sentence. Second sentence.'
+    model = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason='stop', message=SimpleNamespace(content='A semantic summary.'))]))
+    monkeypatch.setattr('agent.auxiliary_client.async_call_llm', model)
+    return model
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('text', ['    print("not spoken")', '\tprint("not spoken")'])
-async def test_indented_code_only_does_not_synthesize(summary_lane, text):
+@pytest.mark.parametrize('text', [
+    'Short answer.', '    print("hello")', '\tprint("hello")',
+    '```python\nretries = 7\n```', '`retries = 7`',
+    '| Owner | Deadline |\n| Jo | Friday |',
+    '- First.\n    - Second.\n- Third.',
+])
+async def test_meaningful_text_uses_semantic_path(summary_lane, summary_model, text):
     from gateway.voice_summary import SummaryTurn, speak_summary
 
     runner, adapter, source = summary_lane
     await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), text, {}, None)
+    assert summary_model.call_args.kwargs['messages'][-1]['content'] == text
+    adapter._synthesize_auto_tts.assert_awaited_once_with('A semantic summary.', source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text,notice', [
+    ('', False), ('  ', False), (None, False), ([], False),
+    ('[SILENT]', False), ('(empty)', False),
+    ('MEDIA:/tmp/audio.ogg [[audio_as_voice]]', True), ('![image](https://example.test/a.png)', True),
+])
+async def test_no_text_never_calls_model_or_tts(summary_lane, summary_model, text, notice):
+    from gateway.voice_summary import SummaryTurn, speak_summary
+
+    runner, adapter, source = summary_lane
+    await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), text, {}, None)
+    summary_model.assert_not_awaited()
     adapter._synthesize_auto_tts.assert_not_awaited()
+    assert adapter.send.await_count == int(notice)
 
 
 def test_preference_is_persistent_and_exact_session_bound(tmp_path):
@@ -85,8 +111,8 @@ async def test_summary_command_never_changes_full_voice_mode(tmp_path):
         reply = await GatewaySlashCommandsMixin._handle_voice_command(
             runner, MessageEvent(text='/voice summary ' + arg, source=source))
         if arg in ('on', 'status', 'off'):
-            assert 'session-only' in reply
-            assert 'full-response' in reply
+            expected = 'off' if arg == 'off' else 'on'
+            assert reply == f'Spoken summaries: {expected} (session-only).'
         else:
             assert 'Usage:' in reply
     assert not store.voice_summary_enabled(entry.session_key, entry.session_id)
@@ -103,6 +129,7 @@ async def test_summary_delivery_continues_chunks_cleans_paths_and_deduplicates(t
         path.write_bytes(b'synthetic')
     runner = SimpleNamespace(
         session_store=SimpleNamespace(voice_summary_enabled=lambda key, sid: True),
+        _async_profile_scope_for_source=lambda source: nullcontext(),
         _is_session_run_current=lambda key, generation: generation == 3,
     )
     adapter = SimpleNamespace(
@@ -139,6 +166,7 @@ async def test_summary_rechecks_identity_before_each_chunk(tmp_path):
 
     runner = SimpleNamespace(
         session_store=SimpleNamespace(voice_summary_enabled=lambda key, sid: enabled),
+        _async_profile_scope_for_source=lambda source: nullcontext(),
         _is_session_run_current=lambda key, generation: True,
     )
     adapter = SimpleNamespace(
@@ -176,10 +204,12 @@ def summary_lane():
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='synthetic', user_id='user', thread_id='thread')
     runner = SimpleNamespace(
         session_store=SimpleNamespace(voice_summary_enabled=lambda key, sid: sid == 'sid'),
+        _async_profile_scope_for_source=lambda source: nullcontext(),
         _is_session_run_current=lambda key, generation: generation == 3,
     )
     adapter = Adapter(PlatformConfig(enabled=True), Platform.TELEGRAM)
     adapter.gateway_runner = runner
+    adapter.send = AsyncMock(return_value=SendResult(success=True))
     adapter._synthesize_auto_tts = AsyncMock(return_value=([], None))
     adapter.send_voice = AsyncMock(return_value=SendResult(success=True))
     token = summary_scope.set(SummaryScope(SummaryTurn('key', 'sid', 3)))
@@ -726,3 +756,147 @@ async def test_f3_shape_then_positive_delivery(summary_pipeline, text, allowed):
     else:
         assert output == 'Answer.'
     assert adapter._synthesize_auto_tts.await_count == int(text == 'Answer.')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [
+    'exception', 'length', 'content_filter', 'incomplete', 'tool_calls', None,
+    'empty', 'malformed', 'no_choices', 'refusal', 'tool_with_text', 'incomplete_status',
+])
+async def test_invalid_model_result_reports_generic_notice(summary_lane, summary_model, failure):
+    from types import SimpleNamespace
+    from gateway.voice_summary import SummaryTurn, speak_summary
+
+    runner, adapter, source = summary_lane
+    message = SimpleNamespace(content='Partial answer.')
+    response = SimpleNamespace(choices=[SimpleNamespace(finish_reason='stop', message=message)])
+    if failure == 'exception':
+        summary_model.side_effect = RuntimeError('private provider detail')
+    elif failure == 'empty':
+        message.content = '  '
+    elif failure == 'malformed':
+        message.content = {'text': 'not a text response'}
+    elif failure == 'no_choices':
+        response.choices = []
+    elif failure == 'refusal':
+        message.refusal = 'private refusal detail'
+    elif failure == 'tool_with_text':
+        message.tool_calls = [{'id': 'unexpected'}]
+    elif failure == 'incomplete_status':
+        response.status = 'incomplete'
+    else:
+        response.choices[0].finish_reason = failure
+    summary_model.return_value = response
+    turn = SummaryTurn('key', 'sid', 3)
+    await speak_summary(runner, adapter, source, turn, 'Full answer.', {'thread_id': 'thread'}, 'reply')
+    await speak_summary(runner, adapter, source, turn, 'Full answer.', {}, None)
+    assert summary_model.await_count == 1
+    adapter._synthesize_auto_tts.assert_not_awaited()
+    adapter.send_voice.assert_not_awaited()
+    adapter.send.assert_awaited_once_with(
+        chat_id=source.chat_id, content='Spoken summary unavailable; the full response is above.',
+        metadata={'thread_id': 'thread'}, reply_to='reply')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['disabled', 'generation', 'session', 'cancel'])
+@pytest.mark.parametrize('fails', [False, True])
+async def test_late_model_results_cannot_emit(summary_lane, summary_model, change, fails):
+    import asyncio
+    from gateway.voice_summary import SummaryTurn, speak_summary
+
+    runner, adapter, source = summary_lane
+    entered, release = asyncio.Event(), asyncio.Event()
+    response = summary_model.return_value
+
+    async def model(**kwargs):
+        entered.set()
+        await release.wait()
+        if fails:
+            raise RuntimeError('private failure')
+        return response
+
+    summary_model.side_effect = model
+    turn = SummaryTurn('key', 'sid', 3)
+    task = asyncio.create_task(speak_summary(runner, adapter, source, turn, 'Answer.', {}, None))
+    await entered.wait()
+    # A concurrent final receipt cannot claim a second model request.
+    await speak_summary(runner, adapter, source, turn, 'Answer.', {}, None)
+    if change == 'cancel':
+        task.cancel()
+    elif change == 'generation':
+        runner._is_session_run_current = lambda key, generation: False
+    elif change == 'session':
+        runner.session_store.voice_summary_enabled = lambda key, sid: sid == 'replacement'
+    else:
+        runner.session_store.voice_summary_enabled = lambda key, sid: False
+    release.set()
+    if change == 'cancel':
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await task
+    assert summary_model.await_count == 1
+    adapter._synthesize_auto_tts.assert_not_awaited()
+    adapter.send_voice.assert_not_awaited()
+    adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_request_enters_source_scope_before_model(summary_lane, summary_model):
+    from contextlib import asynccontextmanager
+    from contextvars import ContextVar
+    from gateway.voice_summary import SummaryTurn, speak_summary
+
+    runner, adapter, source = summary_lane
+    bound = ContextVar('summary_test_profile', default=None)
+    response = summary_model.return_value
+    turn = SummaryTurn('key', 'sid', 3)
+    observed = []
+
+    @asynccontextmanager
+    async def source_scope(actual_source):
+        assert actual_source is source
+        assert turn.attempted
+        token = bound.set('source-profile')
+        try:
+            yield
+        finally:
+            bound.reset(token)
+
+    async def model(**kwargs):
+        observed.append(bound.get())
+        return response
+
+    runner._async_profile_scope_for_source = source_scope
+    summary_model.side_effect = model
+    await speak_summary(runner, adapter, source, turn, 'Answer.', {}, None)
+    assert observed == ['source-profile']
+    assert bound.get() is None
+    adapter._synthesize_auto_tts.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['empty_synthesis', 'synthesis_error', 'send_error', 'declined_audio'])
+async def test_speech_failure_reports_notice_and_cleans_files(summary_lane, tmp_path, failure):
+    from gateway.platforms.base import SendResult
+    from gateway.voice_summary import SummaryTurn, speak_summary
+
+    runner, adapter, source = summary_lane
+    path = tmp_path / 'summary.ogg'
+    path.write_bytes(b'synthetic')
+    adapter._synthesize_auto_tts.return_value = ([str(path)], str(path))
+    if failure == 'empty_synthesis':
+        adapter._synthesize_auto_tts.return_value = ([], str(path))
+    elif failure == 'synthesis_error':
+        path.unlink()
+        adapter._synthesize_auto_tts.side_effect = RuntimeError('private detail')
+    elif failure == 'send_error':
+        adapter.send_voice.side_effect = RuntimeError('private detail')
+    else:
+        adapter.send_voice.return_value = SendResult(success=False)
+    await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), 'Answer.', {}, None)
+    assert not path.exists()
+    adapter.send.assert_awaited_once_with(
+        chat_id=source.chat_id, content='Spoken summary unavailable; the full response is above.',
+        metadata={}, reply_to=None)
