@@ -137,11 +137,11 @@ def _kanban_scratch(project, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mock_pyright", [False, True], ids=["single-root", "multi-root"], indirect=True)
-@pytest.mark.parametrize("entry", [_kanban_worktree, _cli_worktree, _subagent_worktree, _kanban_scratch],
+@pytest.mark.parametrize("entry", [_cli_worktree, _subagent_worktree, _kanban_scratch],
                          ids=lambda f: f.__name__.strip("_"))
 def test_workspace_removal_releases_only_its_language_servers(entry, mock_pyright, project, tmp_path,
                                                                  monkeypatch):
-    """Every in-process workspace-removal path (kanban worktree/scratch cleanup, ``hermes -w`` exit, the
+    """Every remaining in-process removal path (scratch cleanup, ``hermes -w`` exit and
     delegate_task worktree prune) shuts down (single-root) or detaches (multi-root) exactly the removed
     root's servers BEFORE the tree goes: the sibling keeps serving diagnostics, the released state is gone
     everywhere, and a repeat release is a no-op."""
@@ -170,6 +170,27 @@ def test_workspace_removal_releases_only_its_language_servers(entry, mock_pyrigh
             assert client.workspace_folders == [kept_s] and client.is_running
         assert svc.release_workspace(gone_s) == 0
         assert svc.get_diagnostics_sync(str(kept / "x.py"), delta=False)
+    finally:
+        svc.shutdown()
+
+
+@pytest.mark.parametrize("mock_pyright", [False, True], ids=["single-root", "multi-root"], indirect=True)
+def test_retained_kanban_checkout_keeps_its_language_servers(mock_pyright, project, tmp_path, monkeypatch):
+    """Native closeout retains custody; a retained live checkout must not lose its servers."""
+    checkout, sibling, retain = _kanban_worktree(project, tmp_path, monkeypatch)
+    svc = _service()
+    monkeypatch.setattr(agent.lsp, "_service", svc)
+    try:
+        assert svc.get_diagnostics_sync(str(checkout / "x.py"), delta=False)
+        assert svc.get_diagnostics_sync(str(sibling / "x.py"), delta=False)
+        clients = dict(svc._clients)
+        processes = {key: client._proc for key, client in clients.items()}
+        retain()
+        assert checkout.is_dir()
+        assert dict(svc._clients) == clients
+        assert all(process is not None and process.returncode is None for process in processes.values())
+        assert svc.get_diagnostics_sync(str(checkout / "x.py"), delta=False)
+        assert svc.get_diagnostics_sync(str(sibling / "x.py"), delta=False)
     finally:
         svc.shutdown()
 

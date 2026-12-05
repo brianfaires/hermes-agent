@@ -1120,6 +1120,7 @@ def _trash_acquired(path: Path, identity: tuple[int, int]) -> str:
     if not command:
         raise OSError("gio is required for lifecycle retirement")
     result = subprocess.run([*command, "trash", str(path)], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace",
                             stdin=subprocess.DEVNULL, timeout=60, check=False)
     if result.returncode:
         raise OSError(f"gio trash failed ({result.returncode}): {result.stderr.strip()}")

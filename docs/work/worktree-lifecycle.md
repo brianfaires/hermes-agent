@@ -15,14 +15,16 @@ explicit selection and durable receipts. Keep source-ref retirement separate fro
 
 ## State
 
-Uncommitted correction candidate after checkpoint review. Accepted corrections cover private
-acquisition before Trash, bounded structured consumer reads, and checkout-only native
-disposition capture with accountable unknown-custody receipts. Native custody, CLI reporting/apply and recovery
-have disposable Git/board tests through the canonical test runner. Full-suite verification
-belongs to CI. No production cleanup, launcher changes, deployment or release performed.
+As of 2026-12-05, implementation and bounded corrections are committed on PR291.
+Independent Standards and focused Spec/adversarial reviews passed with no remaining P0/P1.
+The parent-owned seven-file canonical suite passed 201 tests with one host-specific skip;
+additional CI compatibility checks cover UTF-8 subprocess output and retained LSP clients.
+Exact-head hosted CI, merge and live release remain outstanding. No production cleanup,
+launcher change or deployment has been performed.
 
 ## Next
 
-Ang checkpoint, independent review, CI and owner-controlled release. Ops activation remains
+Ang owns exact-head CI qualification, squash merge and supported live release, followed by
+report-only live reconciliation and explicit owner-controlled checkout closeout. Ops activation remains
 dependent on that release. See the user guide's [checkout custody operations](../../website/docs/user-guide/git-worktrees.md#task-checkout-custody)
 for commands, records, preservation gates and recovery.
