@@ -15,13 +15,30 @@ explicit selection and durable receipts. Keep source-ref retirement separate fro
 
 ## State
 
-PR291 shipped on 2026-12-05. Its live report retained all targets safely but exhausted
-the board inventory budget and interrupted consumer inventory. Same-card corrective work
-selects relevant task IDs in SQLite before loading their complete history, and batches
-native session bindings using compact projections. Database/WAL/journal identities keep
-unrelated writes conservative for report/apply drift. The original entry, byte and time
-limits remain enforced. Disposable portfolio regressions reproduce the two failures
-independently; correction qualification and live acceptance remain outstanding.
+PR291 and PR292 shipped on 2026-12-05. Controller receipts 002/003 then retained all
+targets with an empty board inventory because ordinary concurrent board writes could
+trip the database/WAL/journal timestamp comparison despite a consistent SQLite snapshot.
+The same-card candidate correction separates main-file path/device/inode custody from
+logical snapshot identity. It fingerprints relevant schema and every selected row/field,
+including timestamps, across tasks and their complete comments/events/runs history.
+Unrelated writes and normal WAL checkpointing no longer invalidate that identity.
+
+Apply still rediscovers all boards and reselects relevance from current custody records
+at each existing board gate; it never reuses only the report's owner IDs. New owners,
+holds, references, runs, relevant content/schema changes and replaced/missing stores
+invalidate apply. Native discovery, consumer checks and the original entry, byte, time
+and per-value limits remain intact. Deterministic disposable WAL regressions synchronize
+a second connection's commit after the read snapshot begins, exercising both report and
+apply. The old unrelated-write test now proves semantic drift by introducing a new
+checkout reference into previously unrelated history.
+
+These are bounded per-store snapshots, not a global write freeze. Path/device/inode
+checks detect a replacement present at either boundary, not a rename-away-and-back
+between observations or raw in-place tampering outside SQLite's locking protocol.
+Existing cooperative lifecycle locking and phase rechecks remain the concurrency
+contract; no new serialization guarantee is claimed. Focused qualification passed:
+35 reconciliation and 36 preservation cases. Independent review, hosted exact-head CI
+and live acceptance of this correction remain outstanding.
 
 ## Next
 

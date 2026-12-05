@@ -1,5 +1,6 @@
 """Bounded reconciliation of a realistic portfolio, through the executable CLI handler."""
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -47,6 +48,171 @@ def report(inventory, receipt, capsys, expected_exit=0):
     return value
 
 
+def after_board_snapshot(monkeypatch, db, write):
+    """Commit on a second connection after the reader has begun selecting task rows."""
+    real_connect = sqlite3.connect
+    fired = []
+
+    class SnapshotConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            cursor = super().execute(sql, *args, **kwargs)
+            if sql.startswith("SELECT * FROM tasks WHERE") and not fired:
+                fired.append(True)
+                write()
+            return cursor
+
+    def connect(path, *args, **kwargs):
+        if str(path) == Path(db).as_uri() + "?mode=ro":
+            kwargs["factory"] = SnapshotConnection
+        return real_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return fired
+
+
+def test_wal_commit_during_report_preserves_consistent_snapshot(inventory, tmp_path, monkeypatch, capsys):
+    _, _, checkout, conn, _ = inventory
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter(()))
+    record = request_retirement(inventory)
+    assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    unrelated = kb.create_task(conn, title="Unrelated history")
+    before = report(inventory, tmp_path / "before.json", capsys)
+    with contextlib.closing(sqlite3.connect(record.owner.db)) as writer:
+        def commit():
+            writer.execute("INSERT INTO task_comments(task_id,author,body,created_at) "
+                           "VALUES (?,'fixture','Unrelated concurrent comment',1)", (unrelated,))
+            writer.commit()
+
+        fired = after_board_snapshot(monkeypatch, record.owner.db, commit)
+        during = report(inventory, tmp_path / "during.json", capsys)
+    assert fired == [True]
+    assert during["errors"] == []
+    assert during["boards"] == before["boards"]
+    assert during["fingerprint"] == before["fingerprint"]
+    assert next(t for t in during["targets"] if t["path"] == str(checkout))["action"] == "trash-checkout"
+    assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    assert apply_saved(inventory, tmp_path / "during.json", during) == 0
+    saved = json.loads((tmp_path / "during.json").read_text())
+    done = next(a for a in saved["actions"] if a["phase"] == "complete")
+    assert (Path(done["checkout_custody"]) / "source.txt").read_text() == "source\n"
+    assert not checkout.exists()
+
+
+@pytest.mark.parametrize("when", ["report", "apply"])
+@pytest.mark.parametrize("change,reason", [
+    ("task", "other-owner:"), ("hold", "legacy-prose-hold:"),
+    ("comment", "other-owner:"), ("event", "other-owner:"),
+    ("run", "active-or-unknown-run:"), ("unknown-run", "active-or-unknown-run:"),
+    ("timestamp", None), ("schema", None),
+])
+def test_concurrent_relevant_write_requires_fresh_apply(
+    inventory, tmp_path, monkeypatch, capsys, when, change, reason,
+):
+    repo, _, checkout, conn, owner = inventory
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter(()))
+    record = request_retirement(inventory)
+    assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    unrelated = kb.create_task(conn, title="Initially unrelated task")
+    conn.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at) VALUES (?,'done',1,2)", (owner,))
+    conn.commit()
+    receipt = tmp_path / "before.json"
+    before = report(inventory, receipt, capsys)
+    writes = {
+        "task": ("INSERT INTO tasks(id,title,status,created_at,workspace_path) "
+                 "VALUES ('new-owner','New owner','done',1,?)", (str(checkout / "pkg"),)),
+        "hold": ("INSERT INTO task_comments(task_id,author,body,created_at) "
+                 "VALUES (?,'fixture','Preserve original evidence',1)", (owner,)),
+        "comment": ("INSERT INTO task_comments(task_id,author,body,created_at) "
+                    "VALUES (?,'fixture',?,1)", (unrelated, f"Keep {checkout}")),
+        "event": ("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,'note',?,1)",
+                  (unrelated, json.dumps({"preserve": str(checkout)}))),
+        "run": ("INSERT INTO task_runs(task_id,status,started_at,summary) VALUES (?,'running',1,?)",
+                (unrelated, str(checkout))),
+        "unknown-run": ("INSERT INTO task_runs(task_id,status,started_at,ended_at,metadata) "
+                        "VALUES (?,'unknown-status',1,2,?)", (unrelated, json.dumps({"path": str(checkout)}))),
+        "timestamp": ("UPDATE task_runs SET ended_at=3 WHERE task_id=?", (owner,)),
+        "schema": ("CREATE INDEX snapshot_comments ON task_comments(body)", ()),
+    }
+    with contextlib.closing(sqlite3.connect(record.owner.db)) as writer:
+        def commit():
+            writer.execute(*writes[change])
+            writer.commit()
+
+        fired = after_board_snapshot(monkeypatch, record.owner.db, commit)
+        if when == "report":
+            receipt = tmp_path / "during.json"
+            during = report(inventory, receipt, capsys)
+            # Task selection, task rows and later history/schema reads must all be old.
+            assert during == before
+        assert apply_saved(inventory, receipt, before) == 1
+    assert fired == [True]
+    actions = json.loads(receipt.read_text())["actions"]
+    expected = "report-drift" if when == "report" else "Board discovery or ownership changed since report"
+    assert [a["error"] for a in actions] == [expected]
+    assert checkout.is_dir()
+    assert git(repo, "rev-parse", record.branch) == record.tip
+    capsys.readouterr()
+    fresh = report(inventory, tmp_path / "fresh.json", capsys)
+    assert fresh["fingerprint"] != before["fingerprint"]
+    target = next(t for t in fresh["targets"] if t["path"] == str(checkout))
+    if reason:
+        assert target["action"] == "retain"
+        assert any(r.startswith(reason) for r in target["reasons"])
+
+
+@pytest.mark.parametrize("when", ["before-apply", "during-report"])
+@pytest.mark.parametrize("change", ["replacement", "missing"])
+def test_database_custody_change_retains_checkout(inventory, tmp_path, monkeypatch, capsys, when, change):
+    _, _, checkout, conn, _ = inventory
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter(()))
+    record = request_retirement(inventory)
+    # Rename a real open DB without sidecars, preserving the old inode for the reader.
+    assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    db = Path(record.owner.db)
+    replacement = tmp_path / "replacement.db"
+    with contextlib.closing(sqlite3.connect(replacement)) as copy:
+        conn.backup(copy)
+    receipt = tmp_path / "before.json"
+    before = report(inventory, receipt, capsys)
+
+    def replace_store():
+        db.rename(tmp_path / "original.db")
+        if change == "replacement":
+            replacement.rename(db)
+
+    if when == "during-report":
+        fired = after_board_snapshot(monkeypatch, db, replace_store)
+        during = report(inventory, tmp_path / "during.json", capsys, expected_exit=1)
+        assert fired == [True]
+        assert any("board-inventory" in error for error in during["errors"])
+        assert during["boards"] == []
+        assert all(t["action"] == "retain" for t in during["targets"])
+    else:
+        replace_store()
+    assert apply_saved(inventory, receipt, before) == 1
+    assert [a["error"] for a in json.loads(receipt.read_text())["actions"]] == ["report-drift"]
+    assert checkout.is_dir()
+
+
+@pytest.mark.parametrize("change", ["missing-schema", "new-board"])
+def test_schema_or_discovery_change_rejects_saved_apply(inventory, tmp_path, monkeypatch, capsys, change):
+    _, _, checkout, conn, _ = inventory
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter(()))
+    record = request_retirement(inventory)
+    receipt = tmp_path / "before.json"
+    before = report(inventory, receipt, capsys)
+    if change == "missing-schema":
+        conn.execute("ALTER TABLE task_runs RENAME COLUMN status TO unknown_status")
+    else:
+        discovered = Path(record.owner.db).parent / "kanban" / "boards" / "new" / "kanban.db"
+        discovered.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(discovered)) as copy:
+            conn.backup(copy)
+    assert apply_saved(inventory, receipt, before) == 1
+    assert [a["error"] for a in json.loads(receipt.read_text())["actions"]] == ["report-drift"]
+    assert checkout.is_dir()
+
+
 def test_large_board_accounts_for_late_prose_and_complete_history(inventory, tmp_path, monkeypatch, capsys):
     repo, trees, checkout, conn, owner = inventory
     escaped = trees / 'feature_%_"é\\\ncheckout'
@@ -85,6 +251,10 @@ def test_large_board_accounts_for_late_prose_and_complete_history(inventory, tmp
     assert report(inventory, tmp_path / "stable.json", capsys)["fingerprint"] == value["fingerprint"]
     conn.execute("UPDATE task_events SET payload='changed unrelated history' WHERE task_id='old-0'")
     conn.commit()
+    # Unrelated traffic is not semantic drift; a new reference in that same history is.
+    assert report(inventory, tmp_path / "unrelated.json", capsys)["fingerprint"] == value["fingerprint"]
+    conn.execute("UPDATE task_events SET payload=? WHERE task_id='old-0'", (f"Preserve {checkout}",))
+    conn.commit()
     assert report(inventory, tmp_path / "drift.json", capsys)["fingerprint"] != value["fingerprint"]
 
 
@@ -120,15 +290,16 @@ def test_late_owners_and_structural_links_survive_large_task_portfolio(inventory
     assert f"active-or-unknown-run:{record.owner.db}#{owner}" in reasons
 
 
-def test_unrelated_history_drift_prevents_applying_large_board_report(inventory, tmp_path, monkeypatch, capsys):
+def test_newly_relevant_history_prevents_applying_large_board_report(inventory, tmp_path, monkeypatch, capsys):
     _, _, checkout, conn, _ = inventory
     monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter(()))
     request_retirement(inventory)
     historical_board(conn)
-    receipt = tmp_path / "before-unrelated-write.json"
+    receipt = tmp_path / "before-relevant-write.json"
     before = report(inventory, receipt, capsys)
     assert next(t for t in before["targets"] if t["path"] == str(checkout))["action"] == "trash-checkout"
-    conn.execute("UPDATE task_runs SET summary='unrelated revised result' WHERE task_id='old-0'")
+    conn.execute("UPDATE task_runs SET summary=? WHERE task_id='old-0'", (f"Preserve {checkout}",))
+    conn.commit()
     assert apply_saved(inventory, receipt, before) == 1
     assert json.loads(receipt.read_text())["actions"][-1]["error"] == "report-drift"
     assert checkout.is_dir()
