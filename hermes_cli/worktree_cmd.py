@@ -6,8 +6,12 @@ thing written to stdout in that mode so scripts can consume it."""
 from __future__ import annotations
 
 import json
+import contextlib
 from dataclasses import asdict
+from pathlib import Path
 from typing import Optional
+
+from agent.delegation_context import explicit_board_intent_is_pinned
 
 
 def _fmt_size(size_mb: Optional[int]) -> str:
@@ -181,8 +185,75 @@ def _restore(_worktree_gc, repo_root: str, args) -> int:
 _ACTIONS = {"list": _list, "prune": _prune, "restore": _restore}
 
 
+def _existing_board(path: str):
+    from hermes_cli.kanban_db_connect import connect
+    if explicit_board_intent_is_pinned():
+        raise PermissionError("Custody CLI requires a controller context; workers use their run-bound native API")
+    target = Path(path)
+    if not target.is_absolute() or not target.is_file() or target.is_symlink():
+        raise ValueError("Custody operations require an existing absolute board DB path")
+    return contextlib.closing(connect(target))
+
+
+def _adopt_checkout(args):
+    from hermes_cli.kanban_db_workspace import adopt_checkout
+    with _existing_board(args.db) as conn:
+        return adopt_checkout(conn, args.task, args.path)
+
+
+def _disposition_checkout(args):
+    from hermes_cli.kanban_db_workspace import set_checkout_disposition
+    with _existing_board(args.db) as conn:
+        return set_checkout_disposition(conn, args.task, expected_revision=args.revision,
+                                        physical=args.physical, source=args.source, reason=args.reason,
+                                        source_hold=args.source_hold, physical_hold=args.physical_hold,
+                                        resolve_legacy_hold=args.resolve_legacy_hold)
+
+
+def _transfer_checkout(args):
+    from hermes_cli.kanban_db_workspace import transfer_checkout
+    with _existing_board(args.db) as conn, _existing_board(args.to_db) as successor:
+        return transfer_checkout(conn, args.task, successor, args.successor,
+                                 expected_revision=args.revision, reason=args.reason, share=args.share)
+
+
+def _recover_checkout(args):
+    from hermes_cli.kanban_db_workspace import recover_checkout
+    with _existing_board(args.db) as conn:
+        return recover_checkout(conn, args.task, expected_revision=args.revision, reason=args.reason)
+
+
+_CUSTODY_ACTIONS = {"adopt": _adopt_checkout, "disposition": _disposition_checkout,
+                    "transfer": _transfer_checkout, "recover": _recover_checkout}
+
+
 def cmd_worktree(args) -> int:
     from hermes_cli import worktree_gc
+    custody = _CUSTODY_ACTIONS.get(getattr(args, "worktree_action", None))
+    if custody is not None:
+        try:
+            print(json.dumps(asdict(custody(args)), sort_keys=True, ensure_ascii=True))
+            return 0
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"version": 1, "error": str(exc)}))
+            return 1
+    if getattr(args, "worktree_action", None) == "reconcile":
+        try:
+            if args.apply:
+                journal = worktree_gc.apply_reconcile(
+                    worktree_gc.ReconcileScope.from_args(args), Path(args.receipt),
+                    selected=args.select, fingerprint=args.fingerprint, actor=args.actor or "")
+                print(json.dumps(journal, sort_keys=True, ensure_ascii=True))
+                return 1 if any(a["phase"] in {"skip", "failure"} for a in journal["actions"]) else 0
+            if args.select or args.fingerprint or args.actor:
+                raise ValueError("Selection, fingerprint and actor require --apply")
+            report = worktree_gc.write_reconcile_report(
+                worktree_gc.ReconcileScope.from_args(args), Path(args.receipt))
+            print(json.dumps(report, sort_keys=True, ensure_ascii=True))
+            return 0 if not report["errors"] else 1
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"version": 1, "error": str(exc)}))
+            return 1
     repo_root = getattr(args, "repo", None)
     if not repo_root:
         import cli as _cli

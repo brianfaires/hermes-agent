@@ -198,6 +198,9 @@ def removal_blocker(wt_path, *, skipped: Optional[list] = None, gitlinks: bool =
     or retained module repository blocks. Any failure to verify blocks. Read-only.
     """
     from hermes_cli.worktree_archive import ArchiveError, submodule_work
+    from hermes_cli.worktree_registry import lifecycle_blocker
+    if why := lifecycle_blocker(wt_path, path=wt_path):
+        return "keep-lifecycle", why
     try:
         why = submodule_work(wt_path, gitlinks=gitlinks)
         if why:

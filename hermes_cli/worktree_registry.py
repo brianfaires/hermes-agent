@@ -13,9 +13,19 @@ repo no longer exists are dropped on every read-modify-write and filtered on rea
 from __future__ import annotations
 
 import logging
+import json
+import hashlib
 import os
+import re
+import subprocess
 import threading
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from hermes_platform.resolver import locate_command
+from hermes_cli._subprocess_compat import noninteractive_repo_git_env
+from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
@@ -68,3 +78,210 @@ def record_worktree_repo(repo_root) -> None:
             atomic_json_write(path, {"version": 1, "repos": kept})
     except Exception:
         logger.debug("worktree registry update failed for %s", repo_root, exc_info=True)
+
+
+@dataclass(frozen=True)
+class CheckoutOwner:
+    db: str
+    task_id: str
+
+
+@dataclass(frozen=True)
+class Checkout:
+    """Version-one checkout custody, independent of a task's execution workspace."""
+
+    common: str
+    path: str
+    admin: str
+    branch: str
+    tip: str
+    owner: CheckoutOwner
+    feature: str
+    path_identity: tuple[int, int]
+    admin_identity: tuple[int, int]
+    common_identity: tuple[int, int] = ()
+    managed_lock: str = ""
+    holders: tuple[CheckoutOwner, ...] = ()
+    former_owners: tuple[CheckoutOwner, ...] = ()
+    legacy_releases: tuple[tuple[str, str], ...] = ()
+    source_hold: str = ""
+    physical_hold: str = ""
+    physical: str = "retain"
+    source: str = "retain"
+    reason: str = "Retained until cleanup owner explicitly records post-work disposition"
+    revision: int = 1
+    version: int = 1
+    state: str = "pending"
+
+    @classmethod
+    def from_dict(cls, value: dict) -> Checkout:
+        data = dict(value)
+        data["owner"] = CheckoutOwner(**data["owner"])
+        data["holders"] = tuple(CheckoutOwner(**o) for o in data["holders"])
+        data["former_owners"] = tuple(CheckoutOwner(**o) for o in data.get("former_owners", ()))
+        data["legacy_releases"] = tuple(tuple(pair) for pair in data.get("legacy_releases", ()))
+        for key in ("path_identity", "admin_identity", "common_identity"):
+            data[key] = tuple(data.get(key, ()))
+        record = cls(**data)
+        if (record.version != 1 or record.revision < 1
+                or record.physical not in {"retain", "trash"}
+                or record.source not in {"retain", "retire"}
+                or record.state not in {"pending", "ready", "trashed", "retired", "failed"}
+                or not record.reason.strip()):
+            raise ValueError("Invalid checkout lifecycle record")
+        return record
+
+
+def lifecycle_git(repo: str | Path, *args: str) -> str:
+    """Strict, offline Git probe: failures never become empty successful inventory."""
+    executable = next((c.value for c in locate_command("git").candidates if c.present), None)
+    if executable is None:
+        raise OSError("git executable unavailable")
+    env = noninteractive_repo_git_env(repo)
+    if env is None:
+        raise OSError("Cannot establish noninteractive Git environment")
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+    result = subprocess.run(
+        [executable, "--no-replace-objects", "-C", str(repo), *args],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        text=True, encoding="utf-8", errors="surrogateescape", timeout=30, check=False,
+    )
+    if result.returncode:
+        raise OSError(f"git {args[0]} failed ({result.returncode}): {result.stderr.strip()}")
+    return result.stdout
+
+
+def lifecycle_common(repo: str | Path) -> Path:
+    return Path(lifecycle_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).resolve()
+
+
+def lifecycle_path(common: Path) -> Path:
+    return common / "hermes-worktree-lifecycle.json"
+
+
+def checkout_records(common: Path) -> dict[str, Checkout]:
+    """Read without creating, migrating or suppressing malformed custody state."""
+    path = lifecycle_path(common)
+    if path.is_symlink():
+        raise ValueError(f"Symlink lifecycle store: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if raw["version"] != 1:
+        raise ValueError("Unsupported checkout store version")
+    records = {key: Checkout.from_dict(value) for key, value in raw["checkouts"].items()}
+    if any(key != record.path or record.common != str(common) for key, record in records.items()):
+        raise ValueError("Checkout store identity mismatch")
+    return records
+
+
+@contextmanager
+def lifecycle_lock(common: Path):
+    """The existing registry's cooperative file-lock protocol, scoped to one repository."""
+    from hermes_cli.auth import _file_lock
+    with _file_lock(common / "hermes-worktree-lifecycle.lock", threading.local(), 5.0,
+                    "Checkout lifecycle is busy"):
+        yield
+
+
+def save_checkout_records(common: Path, records: dict[str, Checkout]) -> None:
+    atomic_json_write(lifecycle_path(common), {
+        "version": 1, "checkouts": {key: asdict(records[key]) for key in sorted(records)},
+    }, fsync_dir=True)
+
+
+def filesystem_identity(path: Path) -> tuple[int, int]:
+    stat = path.lstat()
+    if path.is_symlink():
+        raise ValueError(f"Symlink checkout identity: {path}")
+    return stat.st_dev, stat.st_ino
+
+
+def observe_checkout(path: Path, owner: CheckoutOwner) -> Checkout:
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError("Checkout must be an absolute non-symlink path")
+    path = path.resolve(strict=True)
+    common = lifecycle_common(path)
+    admin = Path(lifecycle_git(path, "rev-parse", "--absolute-git-dir").strip()).resolve()
+    if admin.parent != common / "worktrees":
+        raise ValueError("Only registered linked checkouts can be adopted")
+    branch = lifecycle_git(path, "symbolic-ref", "HEAD").strip()
+    tip = lifecycle_git(path, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    return Checkout(str(common), str(path), str(admin), branch, tip, owner,
+                    f"{owner.db}#{owner.task_id}", filesystem_identity(path), filesystem_identity(admin),
+                    filesystem_identity(common))
+
+
+def protect_checkout_registration(record: Checkout) -> str:
+    """A native Git lock also fences older external clients that do not read our ledger."""
+    reason = "hermes lifecycle " + hashlib.sha256(record.feature.encode()).hexdigest()
+    lock = Path(record.admin) / "locked"
+    try:
+        existing = lock.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        lifecycle_git(record.path, "worktree", "lock", "--reason", reason, record.path)
+        return reason
+    return reason if existing == reason else ""
+
+
+def legacy_hold_fingerprint(task: dict, related: list[dict]) -> str:
+    """Fingerprint exact preservation prose; acknowledgment never edits the original evidence."""
+    texts = [str(task.get(key) or "") for key in ("body", "result")]
+    for row in related:
+        texts.extend(str(row.get(key) or "") for key in ("body", "summary", "metadata"))
+        if not str(row.get("kind", "")).startswith("checkout_"):
+            texts.append(str(row.get("payload") or ""))
+    pattern = r"\b(hold|retain\w*|preserv\w*|do not (delete|remove)|successor|keep|ownership|parked)\b"
+    held = sorted({text for text in texts if re.search(pattern, text, re.IGNORECASE)})
+    return hashlib.sha256(json.dumps(held, ensure_ascii=True).encode()).hexdigest() if held else ""
+
+
+def lifecycle_blocker(repo: str | Path, *, path: str | Path | None = None,
+                      branch: str | None = None) -> str | None:
+    """Old cleaners must never mutate lifecycle-owned checkout or source objects."""
+    try:
+        records = checkout_records(lifecycle_common(repo))
+        key = str(Path(path).resolve()) if path is not None else None
+        ref = branch if not branch or branch.startswith("refs/") else f"refs/heads/{branch}"
+        for record in records.values():
+            if (key == record.path or ref == record.branch
+                    or (path is None and branch is None)):
+                return f"lifecycle owner {record.owner.db}#{record.owner.task_id}: {record.reason}"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return f"unknown lifecycle ownership: {exc}"
+    return None
+
+
+def legacy_mutation_blocker(repo: str | Path, args: list | tuple) -> str | None:
+    """Guard legacy Git deletion/unlock routes, including broad registration pruning."""
+    if len(args) >= 2 and args[0] == "worktree":
+        if args[1] == "prune":
+            return lifecycle_blocker(repo)
+        if args[1] in {"remove", "unlock"}:
+            paths = [arg for arg in args[2:] if not arg.startswith("-")]
+            for path in paths:
+                if why := lifecycle_blocker(repo, path=path):
+                    return why
+    if args and args[0] == "branch" and any(a in {"-D", "-d", "--delete"} for a in args):
+        for branch in (a for a in args[1:] if not a.startswith("-")):
+            if why := lifecycle_blocker(repo, branch=branch):
+                return why
+    return None
+
+
+@contextmanager
+def legacy_mutation_guard(repo: str | Path, args: list | tuple):
+    destructive = (len(args) >= 2 and args[0] == "worktree" and args[1] in {"remove", "unlock", "prune"})
+    destructive = destructive or (args and args[0] == "branch" and any(
+        arg in {"-D", "-d", "--delete"} for arg in args))
+    if not destructive:
+        yield None
+        return
+    try:
+        common = lifecycle_common(repo)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        yield f"unknown lifecycle repository: {exc}"
+        return
+    with lifecycle_lock(common):
+        yield legacy_mutation_blocker(repo, args)

@@ -39,8 +39,12 @@ def _cprint(text: str) -> None:
 
 def _git(args, cwd, timeout: float = 10, **kwargs):
     """Run ``git *args`` in *cwd* capturing UTF-8 text; raises like ``subprocess.run``."""
-    return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8",  # noqa: PLW1510 -- forwarding wrapper: callers pass subprocess kwargs via **kwargs (check may arrive through it); an explicit check=False would raise TypeError
-                          errors="replace", timeout=timeout, cwd=cwd, **kwargs)
+    from hermes_cli.worktree_registry import legacy_mutation_guard
+    with legacy_mutation_guard(cwd, args) as why:
+        if why:
+            return subprocess.CompletedProcess(args, 1, "", why)
+        return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8",  # noqa: PLW1510 -- forwarding wrapper: callers pass subprocess kwargs via **kwargs (check may arrive through it); an explicit check=False would raise TypeError
+                              errors="replace", timeout=timeout, cwd=cwd, **kwargs)
 
 
 def _git_out(args, cwd, timeout: float = 10, **kwargs) -> Optional[str]:

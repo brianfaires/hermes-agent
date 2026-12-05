@@ -8,15 +8,37 @@ untracked scratch (archived first) and branches whose content is on upstream.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import configparser
 import logging
+import hashlib
+import json
 import os
 import re
 import shutil
+import sqlite3
+import stat
 import subprocess
+import sys
 import time
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import unquote
+
+import psutil
+
+from agent.delegation_context import explicit_board_intent_is_pinned, kanban_path_is_fenced
+from hermes_cli.sqlite_safe_read import connect_tracked
+
+from hermes_cli.worktree_registry import (
+    Checkout, CheckoutOwner, checkout_records, filesystem_identity, lifecycle_common,
+    lifecycle_git, lifecycle_lock, observe_checkout, save_checkout_records, legacy_hold_fingerprint, lifecycle_blocker,
+)
+from hermes_platform.resolver import locate_command
+from hermes_cli.worktree_archive import ArchiveError
+from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +95,17 @@ def _git(args: list, cwd: str, timeout: int = 15) -> subprocess.CompletedProcess
     on nonzero, so a slow ``git cherry`` on a huge repo degrades to keep instead of aborting the
     audit mid-list. :func:`noninteractive_repo_git_env` because ``status`` executes the repo's
     ``core.fsmonitor`` and clean filters (GHSA-7x36-8jrh-v4pw)."""
+    from hermes_cli.worktree_registry import legacy_mutation_guard
     from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, noninteractive_repo_git_env
     env = noninteractive_repo_git_env(cwd)
     if env is None:
         return subprocess.CompletedProcess(args=["git", *args], returncode=1, stdout="",
                                            stderr=FILTER_DISCOVERY_FAILED)
     try:
-        return _run(["git", *args], timeout, cwd, env=env)
+        with legacy_mutation_guard(cwd, args) as why:
+            if why:
+                return subprocess.CompletedProcess(args, 1, "", why)
+            return _run(["git", *args], timeout, cwd, env=env)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args=["git", *args], returncode=124, stdout="",
                                            stderr=f"timeout after {timeout}s")
@@ -139,6 +165,9 @@ def _archive_untracked(tree: Path, untracked: list[str]) -> Optional[Path]:
 def _classify_tree(_ops, repo_root: str, entry: Path, merge_cache, remote_heads) -> tuple[str, str, list[str]]:
     """Return (verdict, reason, untracked) for one tree under ``.worktrees/``."""
     path = str(entry)
+    blocked = lifecycle_blocker(repo_root, path=path)
+    if blocked:
+        return "keep", blocked, []
     if _KANBAN_RE.match(entry.name):
         return "keep", "kanban task tree (owned by kanban gc)", []
     if _ops._worktree_lock_is_live(repo_root, path, timeout=5) == "live":
@@ -305,6 +334,10 @@ def reclaim_worktrees(
     for record in records:
         if record.verdict not in _REAP_VERDICTS:
             continue
+        blocked = lifecycle_blocker(repo_root, path=record.path)
+        if blocked:
+            actions.append(f"kept {record.name} ({blocked})")
+            continue
         if dry_run:
             actions.append(f"would remove {record.name} ({record.reason})")
             continue
@@ -416,6 +449,10 @@ def reclaim_branches(
     for record in records:
         if record.verdict != "delete":
             continue
+        blocked = lifecycle_blocker(repo_root, branch=record.name)
+        if blocked:
+            actions.append(f"kept branch {record.name} ({blocked})")
+            continue
         if dry_run:
             actions.append(f"would delete branch {record.name} ({record.reason})")
             continue
@@ -440,3 +477,801 @@ def worktrees_summary(repo_root: str, *, size_below_count: Optional[int] = None)
     if size_below_count is not None and count >= size_below_count:
         return count, None
     return count, _tree_size_mb(worktrees_dir, timeout=20)
+
+
+@dataclass(frozen=True)
+class ReconcileScope:
+    repo: Path
+    roots: tuple[Path, ...]
+    board_roots: tuple[Path, ...] = ()
+    board_dbs: tuple[Path, ...] = ()
+
+    @classmethod
+    def from_args(cls, args) -> ReconcileScope:
+        def absolute(value):
+            path = Path(value)
+            if not path.is_absolute() or path.is_symlink():
+                raise ValueError(f"Explicit absolute non-symlink path required: {path}")
+            return path.resolve()
+        return cls(absolute(args.repo), tuple(sorted({absolute(p) for p in args.root})),
+                   tuple(sorted({absolute(p) for p in args.board_root})),
+                   tuple(sorted({absolute(p) for p in args.board_db})))
+
+
+def _fingerprint(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _board_identity(board: dict) -> str:
+    def timeless(value):
+        if isinstance(value, dict):
+            return {key: timeless(item) for key, item in value.items()
+                    if not key.endswith("_at") and key not in {"timestamp", "claim_expires"}}
+        if isinstance(value, list):
+            return [timeless(item) for item in value]
+        return value
+    return _fingerprint(timeless(board))
+
+
+def registered_checkouts(repo: Path) -> dict[str, dict]:
+    """Porcelain NUL records preserve spaces, newlines and undecodable path bytes."""
+    result = {}
+    for block in lifecycle_git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0"):
+        fields = {}
+        for entry in block.split("\0"):
+            if entry:
+                name, _, value = entry.partition(" ")
+                fields[name] = value
+        if fields:
+            path = fields.pop("worktree")
+            if path in result:
+                raise ValueError(f"Duplicate worktree registration: {path}")
+            result[path] = fields
+    return result
+
+
+def _path_present(path: Path) -> bool:
+    """Only absence is empty inventory; permission and I/O failures must propagate."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _inventory_error(error: OSError) -> None:
+    raise error
+
+
+
+@dataclass
+class _InventoryBudget:
+    deadline: float = field(default_factory=lambda: time.monotonic() + 5)
+    entries: int = 0
+    bytes: int = 0
+
+    def charge(self, size: int = 0) -> None:
+        self.entries += 1
+        self.bytes += size
+        if self.entries > 10000 or self.bytes > 16 * 1024 * 1024 or time.monotonic() > self.deadline:
+            raise ValueError("Inventory budget exhausted (10000 entries, 16 MiB, 5 seconds); "
+                             "retain and narrow/reconcile the store before retrying")
+
+
+def _bounded_rows(conn, query: str, budget: _InventoryBudget, params=()) -> list[dict]:
+    rows = []
+    for row in conn.execute(query, params):
+        value = dict(row)
+        budget.charge(len(json.dumps(value, ensure_ascii=True).encode()))
+        rows.append(value)
+    return rows
+
+
+def _bound_connection(conn, budget: _InventoryBudget) -> None:
+    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
+    conn.set_progress_handler(lambda: int(time.monotonic() > budget.deadline), 1000)
+
+
+def _bounded_entries(root: Path, budget: _InventoryBudget):
+    with os.scandir(root) as entries:
+        for entry in entries:
+            budget.charge()
+            yield Path(entry.path)
+
+
+def _bounded_text(path: Path, budget: _InventoryBudget) -> str:
+    with path.open("rb") as source:
+        raw = source.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError(f"Metadata byte budget exhausted (1 MiB): {path}; retain and inspect")
+    budget.charge(len(raw))
+    return raw.decode("utf-8")
+
+def _board_files(scope: ReconcileScope, records: dict[str, Checkout]) -> list[Path]:
+    from hermes_cli.kanban_db import kanban_home
+    budget = _InventoryBudget()
+    roots = {kanban_home().resolve(), *scope.board_roots}
+    paths = set(scope.board_dbs)
+    pinned = os.environ.get("HERMES_KANBAN_DB")
+    if pinned:
+        paths.add(Path(pinned).resolve())
+    for record in records.values():
+        paths.update(Path(o.db) for o in (record.owner, *record.holders, *record.former_owners))
+    for root in sorted(roots):
+        if root in scope.board_roots and not _path_present(root):
+            raise OSError(f"Board root missing: {root}")
+        default = root / "kanban.db"
+        if _path_present(default):
+            paths.add(default)
+        boards = root / "kanban" / "boards"
+        if _path_present(boards):
+            for board in sorted(_bounded_entries(boards, budget)):
+                if not stat.S_ISDIR(board.stat().st_mode):
+                    continue
+                db = board / "kanban.db"
+                if _path_present(db):
+                    paths.add(db)
+    return sorted(path.resolve(strict=True) for path in paths)
+
+
+def _read_board(path: Path) -> dict:
+    """Read existing native tables only; never connect through the migration/repair path."""
+    budget = _InventoryBudget()
+    with contextlib.closing(connect_tracked(path.as_uri() + "?mode=ro", tracking_path=path,
+                                            connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
+        conn.row_factory = sqlite3.Row
+        _bound_connection(conn, budget)
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        tasks = _bounded_rows(conn, "SELECT * FROM tasks ORDER BY id LIMIT 10001", budget)
+        comments = _bounded_rows(conn, "SELECT * FROM task_comments ORDER BY id LIMIT 10001", budget)
+        events = _bounded_rows(conn, "SELECT * FROM task_events ORDER BY id LIMIT 10001", budget)
+        runs = _bounded_rows(conn, "SELECT * FROM task_runs ORDER BY id LIMIT 10001", budget)
+        required = {
+            "tasks": {"id", "status", "workspace_path", "branch_name", "body", "result",
+                      "worker_pid", "claim_lock", "current_run_id"},
+            "task_comments": {"id", "task_id", "body"},
+            "task_events": {"id", "task_id", "kind", "payload"},
+            "task_runs": {"id", "task_id", "status", "ended_at", "worker_pid", "summary", "metadata"},
+        }
+        for table, fields in required.items():
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if not fields <= columns:
+                raise ValueError(f"Unknown board schema: {path}/{table}")
+    board = {"db": str(path), "tasks": tasks, "comments": comments, "events": events, "runs": runs}
+    _board_identity(board)
+    return board
+
+
+def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
+    reasons = []
+    owner_seen = False
+    known = {record.owner, *record.holders, *record.former_owners}
+    for board in boards:
+        for task in board["tasks"]:
+            owner = CheckoutOwner(board["db"], task["id"])
+            text = "\n".join(str(task.get(key) or "") for key in ("body", "result"))
+            related = [r for table in ("comments", "events", "runs") for r in board[table]
+                       if r["task_id"] == task["id"]]
+            prose = text + "\n" + "\n".join(str(row.get(key) or "") for row in related
+                                             for key in ("body", "summary", "metadata"))
+            prose += "\n" + "\n".join(str(row.get("payload") or "") for row in related
+                                       if not str(row.get("kind", "")).startswith("checkout_"))
+            matched = (owner in known or task["workspace_path"] == record.path
+                       or task["branch_name"] in {record.branch, record.branch.removeprefix("refs/heads/")}
+                       or task["id"] in Path(record.path).parts or task["id"] in record.branch.split("/")
+                       or (task["workspace_path"] and Path(task["workspace_path"]).is_relative_to(record.path))
+                       or record.path in prose
+                       or record.branch.removeprefix("refs/heads/") in prose)
+            if not matched:
+                continue
+            label = f"{owner.db}#{owner.task_id}"
+            if owner == record.owner:
+                owner_seen = True
+                parked = task["status"] in {"blocked", "scheduled"} and record.physical == "trash"
+                if task["status"] not in {"done", "archived", "failed", "cancelled"} and not parked:
+                    reasons.append(f"active-owner:{label}")
+            elif owner in record.holders or owner not in record.former_owners:
+                reasons.append(f"other-owner:{label}")
+            elif task["status"] not in {"done", "archived", "failed", "cancelled"}:
+                reasons.append(f"active-former-owner:{label}")
+            if any(task.get(key) for key in ("worker_pid", "claim_lock", "current_run_id")):
+                reasons.append(f"worker-or-run:{label}")
+            for run in board["runs"]:
+                if run["task_id"] != task["id"]:
+                    continue
+                if run["ended_at"] is None or run["status"] not in {
+                    "done", "completed", "blocked", "crashed", "timed_out", "failed", "released",
+                    "reclaimed", "review", "review_requested", "scheduled", "gave_up", "cancelled",
+                    "spawn_failed", "todo",
+                }:
+                    reasons.append(f"active-or-unknown-run:{label}")
+                if run.get("worker_pid") and psutil.pid_exists(int(run["worker_pid"])):
+                    reasons.append(f"recorded-worker-live-or-reused:{label}")
+            digest = legacy_hold_fingerprint(task, related)
+            if digest and dict(record.legacy_releases).get(label) != digest:
+                reasons.append(f"legacy-prose-hold:{label}:{digest}")
+    if not owner_seen:
+        reasons.append("owner-task-missing")
+    return reasons
+
+
+def _strict_checkout_reasons(record: Checkout, registration: dict) -> list[str]:
+    from hermes_cli.worktree_retention import scan_tree
+    from hermes_cli.worktree_archive import submodule_work
+    reasons = []
+    observed = observe_checkout(Path(record.path), record.owner)
+    for name in ("common", "admin", "branch", "tip", "path_identity", "admin_identity", "common_identity"):
+        if getattr(observed, name) != getattr(record, name):
+            reasons.append(f"{name}-drift")
+    if registration.get("HEAD") != record.tip or registration.get("branch") != record.branch:
+        reasons.append("registration-drift")
+    if "locked" in registration and (not record.managed_lock or registration["locked"] != record.managed_lock):
+        reasons.append("worktree-locked")
+    if record.managed_lock and registration.get("locked") != record.managed_lock:
+        reasons.append("lifecycle-lock-drift")
+    short_branch = record.branch.removeprefix("refs/heads/")
+    if short_branch in _PROTECTED_BRANCHES or re.search(r"(^|/)(history|archive|backup)(/|$)", short_branch):
+        reasons.append("protected-source-ref")
+    if lifecycle_git(record.path, "status", "--porcelain", "-z", "--ignored", "--untracked-files=all"):
+        reasons.append("dirty-staged-untracked-or-ignored")
+    # A hidden index entry is not full byte-level proof, even if clean filters
+    # would normalize it to the index. Require the owner to expose it first.
+    flags = lifecycle_git(record.path, "ls-files", "-v", "-z").split("\0")
+    if any(entry and (entry[0] == "S" or entry[0].islower()) for entry in flags):
+        reasons.append("hidden-index-edits")
+    if lifecycle_git(record.path, "for-each-ref", "--format=%(refname)",
+                     "refs/worktree/", "refs/bisect/", "refs/rewritten/").strip():
+        reasons.append("private-worktree-refs")
+    if submodule_work(record.path, gitlinks=True):
+        reasons.append("submodule-work")
+    scan = scan_tree(record.path)
+    if scan.embedded or scan.truncated:
+        reasons.append("nested-or-unverifiable-repository")
+    tip = lifecycle_git(record.path, "rev-parse", "--verify", record.branch + "^{commit}").strip()
+    if tip != record.tip:
+        reasons.append("source-tip-drift")
+    return reasons
+
+
+def _source_retirement_reasons(repo: Path, record: Checkout) -> list[str]:
+    if record.source != "retire":
+        return []
+    reasons = []
+    short = record.branch.removeprefix("refs/heads/")
+    if not short.startswith(("wt/", "ang/", "hermes/", "pr-", "feature/")):
+        reasons.append("not-eligible-feature-ref")
+    if record.source_hold:
+        reasons.append("source-hold:" + record.source_hold)
+    if lifecycle_git(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
+        reasons.append("shallow-source-history")
+    if (Path(record.common) / "info" / "grafts").exists():
+        reasons.append("grafted-source-history")
+    for main in ("refs/heads/main", "refs/remotes/origin/main"):
+        if lifecycle_git(repo, "rev-list", record.tip, "--not", main).strip():
+            reasons.append("source-not-contained:" + main)
+    return reasons
+
+
+def _source_proof(repo: Path, record: Checkout) -> dict[str, str]:
+    if record.source != "retire":
+        return {}
+    return {ref: lifecycle_git(repo, "rev-parse", "--verify", ref + "^{commit}").strip()
+            for ref in (record.branch, "refs/heads/main", "refs/remotes/origin/main")}
+
+
+def _process_consumers(paths: list[str]) -> dict[str, list[str]]:
+    """Fail closed on inaccessible process state; no argv-based process identity guesses."""
+    hits = {path: [] for path in paths}
+    for process in psutil.process_iter():
+        try:
+            locations = [process.cwd(), process.exe(), *[f.path for f in process.open_files()]]
+            arguments = process.cmdline() if process.pid != os.getpid() else []
+            for path in paths:
+                if (any(Path(p).is_relative_to(path) for p in locations if p)
+                        or any(path in argument for argument in arguments)):
+                    hits[path].append(f"live-process:{process.pid}")
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.Error, OSError) as exc:
+            for path in paths:
+                hits[path].append(f"unknown-process-state:{process.pid}:{type(exc).__name__}")
+    return hits
+
+
+
+def _job_consumes(jobs: list[dict], path: str, chats, budget: _InventoryBudget) -> bool:
+    from cron.jobs import is_job_runnable, is_terminal_job
+    for job in jobs:
+        budget.charge()
+        if not isinstance(job, dict):
+            raise ValueError("Unknown scheduled-job record")
+        if not is_job_runnable(job) or is_terminal_job(job):
+            continue
+        origin = job.get("origin") or {}
+        workdir = job.get("workdir")
+        if ((workdir and Path(workdir).is_relative_to(path))
+                or (str(origin.get("platform", "")).lower() == "local"
+                    and str(origin.get("chat_id", "")) in chats)):
+            return True
+    return False
+
+def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, jobs: list[dict]) -> dict[str, list[str]]:
+    # Share the native maintenance predicates, but bypass empty-on-error compatibility helpers.
+    # The explicitly named profile DB is read-only: no ambient profile, migration or secret hydration.
+    from persistence.sqlite.housekeeping.maintenance import read_retained_tree, read_served_tree
+    hits = {path: [] for path in paths}
+    with contextlib.closing(connect_tracked(db.resolve().as_uri() + "?mode=ro", tracking_path=db,
+                                            connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
+        conn.row_factory = sqlite3.Row
+        _bound_connection(conn, budget)
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        # Bound rows/bytes that the shared predicates can inspect, never transcript content.
+        _bounded_rows(conn, "SELECT id, cwd, chat_id FROM sessions LIMIT 10001", budget)
+        delegates = _bounded_rows(conn,
+            "SELECT state, record_json FROM resumable_subagents WHERE pinned=1 "
+            "AND state IN ('resumable','superseded','running','claimed') "
+            "AND (expires_at IS NULL OR expires_at > ?) LIMIT 10001", budget, (time.time(),))
+        for path in paths:
+            budget.charge()
+            facts = read_served_tree(conn, path)
+            if read_retained_tree(conn, path) or facts.served:
+                hits[path].append(f"session-binding:{db}")
+            if _job_consumes(jobs, path, facts.chat_ids, budget):
+                hits[path].append(f"session-job-binding:{db}")
+            for row in delegates:
+                document = json.loads(row["record_json"])
+                if not isinstance(document, dict):
+                    raise ValueError(f"Unknown delegate record: {db}")
+                locations = list(document.get("pin_paths") or ())
+                if row["state"] in {"running", "claimed"}:
+                    locations.extend([document.get("cwd"), document.get("start_cwd"),
+                                      (document.get("worktree") or {}).get("path")])
+                    # A running child can create a checkout after its baseline was taken.
+                    # Unknown repository discovery retains rather than using empty-on-error helpers.
+                    baselines = dict(document.get("repo_baselines") or {})
+                    start = document.get("start_cwd") or document.get("cwd")
+                    if start and document.get("worktrees_at_start"):
+                        baselines[start] = document["worktrees_at_start"]
+                    for root, baseline in baselines.items():
+                        budget.charge()
+                        locations.extend(p for p in registered_checkouts(Path(root)) if p not in baseline)
+                if any(p and Path(p).is_relative_to(path) for p in locations):
+                    hits[path].append(f"delegate-binding:{db}")
+    return hits
+
+
+def _install_metadata(home: Path, budget: _InventoryBudget):
+    """Only PM metadata levels, never dependency payloads or generation/venv contents."""
+    root = home / "installs"
+    if root.is_symlink():
+        yield root
+    elif _path_present(root):
+        for install in _bounded_entries(root, budget):
+            if install.is_symlink():
+                yield install
+                continue
+            if not install.is_dir():
+                continue
+            for entry in _bounded_entries(install, budget):
+                if entry.is_symlink() or entry.name in {"facts.json", ".project-root", "active.json"}:
+                    yield entry
+                elif entry.name in {"inputs", "test-environment", "environments"} and entry.is_dir():
+                    for metadata in _bounded_entries(entry, budget):
+                        if metadata.is_symlink() or metadata.name in {".project-root", "active.json", "facts.json"}:
+                            yield metadata
+
+
+def _stored_consumers(paths: list[str]) -> dict[str, list[str]]:
+    """Bounded authoritative session/delegate bindings and install/launcher metadata."""
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    budget = _InventoryBudget()
+    homes = {get_default_hermes_root(), get_hermes_home()}
+    profiles = get_default_hermes_root() / "profiles"
+    if _path_present(profiles):
+        homes.update(p for p in _bounded_entries(profiles, budget) if stat.S_ISDIR(p.stat().st_mode))
+    hits = {path: [] for path in paths}
+
+    def reference(value, label):
+        text = json.dumps(value, ensure_ascii=False, default=str)
+        for path in paths:
+            if path in text or json.dumps(path, ensure_ascii=False)[1:-1] in text:
+                hits[path].append(label)
+
+    for home in sorted(homes):
+        jobs_file = home / "cron" / "jobs.json"
+        jobs = []
+        if _path_present(jobs_file):
+            value = json.loads(_bounded_text(jobs_file, budget))
+            jobs = value.get("jobs") if isinstance(value, dict) else value
+            if not isinstance(jobs, list):
+                raise ValueError(f"Unknown scheduled-job store: {jobs_file}")
+        for path in paths:
+            if _job_consumes(jobs, path, (), budget):
+                hits[path].append(f"job-binding:{jobs_file}")
+        db = home / "state.db"
+        if _path_present(db):
+            for path, reasons in _session_consumers(db, paths, budget, jobs).items():
+                hits[path].extend(reasons)
+        for entry in _install_metadata(home, budget):
+            value = str(entry.resolve(strict=True)) if entry.is_symlink() else _bounded_text(entry, budget)
+            reference(value, f"install-or-job-reference:{entry}")
+    locations = [sys.executable, str(Path(__file__).resolve()), *[p for p in sys.path if os.path.isabs(p)]]
+    reference(locations, "running-install-reference")
+    for candidate in locate_command("hermes").present:
+        launcher = Path(candidate.value)
+        reference(str(launcher.resolve()), "launcher-reference")
+        reference(_bounded_text(launcher, budget), "launcher-source-reference")
+    return hits
+
+
+def reconcile_report(scope: ReconcileScope) -> dict:
+    if explicit_board_intent_is_pinned():
+        raise PermissionError("Cross-board reconciliation requires a controller context")
+    errors = []
+    common = lifecycle_common(scope.repo)
+    registrations = registered_checkouts(scope.repo)
+    try:
+        records = checkout_records(common)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        records = {}
+        errors.append(f"custody-inventory:{exc}")
+    paths = set(registrations) | set(records)
+    for root in scope.roots:
+        try:
+            with os.scandir(root) as entries:
+                paths.update(entry.path for entry in entries if entry.is_symlink() or entry.is_dir())
+        except OSError as exc:
+            errors.append(f"checkout-root-inventory:{root}:{exc}")
+            paths.add(str(root))
+    boards = []
+    try:
+        boards = [_read_board(path) for path in _board_files(scope, records)]
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        errors.append(f"board-inventory (bounded read; inspect schema/size or narrow scope):{exc}")
+    consumers = {path: [] for path in paths}
+    try:
+        for inventory in (_process_consumers(sorted(paths)), _stored_consumers(sorted(paths))):
+            for path, why in inventory.items():
+                consumers[path].extend(why)
+    except (OSError, ValueError, ImportError, sqlite3.Error) as exc:
+        errors.append(f"consumer-inventory (bounded read; inspect schema/size or narrow scope):{exc}")
+    targets = []
+    for path in sorted(paths):
+        source_proof = {}
+        registration = registrations.get(path)
+        record = records.get(path)
+        reasons = list(consumers[path])
+        if not Path(path).exists():
+            reasons.append("missing-path")
+        if registration is None:
+            reasons.append("unregistered-path")
+        if not any(Path(path).is_relative_to(root) and Path(path) != root for root in scope.roots):
+            reasons.append("outside-selected-roots")
+        if record is None:
+            reasons.append("legacy-ownership-requires-adoption")
+        else:
+            reasons.extend(_board_reasons(record, boards))
+            if record.state != "ready":
+                reasons.append(f"custody-{record.state}")
+            if record.physical != "trash":
+                reasons.append("retained-disposition")
+            if record.physical_hold:
+                reasons.append("physical-hold:" + record.physical_hold)
+            if registration is not None and Path(path).is_dir():
+                try:
+                    reasons.extend(_strict_checkout_reasons(record, registration))
+                    reasons.extend(_source_retirement_reasons(scope.repo, record))
+                    source_proof = _source_proof(scope.repo, record)
+                except (OSError, ValueError, ArchiveError, subprocess.SubprocessError) as exc:
+                    reasons.append(f"unverifiable-checkout:{exc}")
+        targets.append({"path": path, "registration": registration, "checkout": asdict(record) if record else None,
+                        "source_proof": source_proof,
+                        "reasons": sorted(set(reasons)),
+                        "action": "retain" if reasons or errors else "trash-checkout", "errors": []})
+    report = {"version": 1, "scope": {"repo": str(scope.repo), "roots": list(map(str, scope.roots)),
+              "board_roots": list(map(str, scope.board_roots)), "board_dbs": list(map(str, scope.board_dbs))},
+              "common": str(common), "boards": [{"db": b["db"], "identity": _board_identity(b)} for b in boards],
+              "targets": targets, "errors": sorted(errors)}
+    report["fingerprint"] = _fingerprint(report)
+    return report
+
+
+def write_reconcile_report(scope: ReconcileScope, receipt: Path) -> dict:
+    report = reconcile_report(scope)
+    destination = receipt.resolve()
+    if any(destination.is_relative_to(Path(row["path"])) for row in report["targets"]):
+        raise ValueError("Receipt must be outside every candidate checkout")
+    if receipt.exists():
+        raise ValueError("Receipt already exists; choose a new report path to preserve evidence")
+    atomic_json_write(receipt, {"version": 1, "report": report, "actions": []}, fsync_dir=True)
+    return report
+
+
+def _rename_noreplace(source_fd: int, source: str, target_fd: int, target: str) -> None:
+    """Require the kernel's atomic no-clobber rename; never emulate it with stat/rename."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise OSError("Safe acquisition unavailable: renameat2(RENAME_NOREPLACE) required")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(source_fd, os.fsencode(source), target_fd, os.fsencode(target), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, f"Safe acquisition/restore refused: {os.strerror(error)}")
+
+
+@contextlib.contextmanager
+def _pinned_directory(path: Path):
+    """Pin every ancestor without following symlinks, retaining fds through mutation."""
+    if not path.is_absolute() or ".." in path.parts or not hasattr(os, "O_NOFOLLOW"):
+        raise ValueError(f"Safe directory pin unavailable: {path}")
+    parts = path.parts[1:]
+    if not parts:
+        raise ValueError("A filesystem root cannot be a retirement custody directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as stack:
+        # Start at a trusted real ancestor: hardened hosts may refuse opening '/'.
+        fd = os.open(str(Path(path.anchor) / parts[0]), flags)
+        stack.callback(os.close, fd)
+        chain = []
+        for part in parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, child)
+            chain.append((fd, part, child))
+            fd = child
+
+        def validate():
+            for parent, name, child in chain:
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                pinned = os.fstat(child)
+                if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
+                    raise ValueError(f"Pinned ancestor changed: {path}")
+        validate()
+        yield fd, validate
+
+
+def _trash_exact(path: Path, identity: tuple[int, int], *, common: Path,
+                 common_identity: tuple[int, int], record_action, revalidate=None) -> str:
+    """Acquire reversible private custody before gio can see the target.
+
+    The common Git directory is trusted controller custody, not a boundary against malicious
+    same-UID code. Source-path replacement cannot redirect gio to the new original-path entry.
+    Every unresolved move remains named in the receipt; never overwrite a recovery destination.
+    """
+    data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    if not data.is_absolute() or data.resolve().is_relative_to(path):
+        raise ValueError("Trash data root must be absolute and outside the retiring directory")
+    with _pinned_directory(path.parent) as (parent_fd, validate_parent), \
+            _pinned_directory(common) as (common_fd, validate_common):
+        source_fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        with contextlib.ExitStack() as stack:
+            stack.callback(os.close, source_fd)
+            source = os.fstat(source_fd)
+            if (source.st_dev, source.st_ino) != identity:
+                raise ValueError(f"Path identity changed before acquisition: {path}")
+            pinned_common = os.fstat(common_fd)
+            if (pinned_common.st_dev, pinned_common.st_ino) != common_identity:
+                raise ValueError("Common repository identity changed before acquisition")
+            name = "hermes-retirement-" + uuid.uuid4().hex
+            os.mkdir(name, mode=0o700, dir_fd=common_fd)
+            os.fsync(common_fd)
+            stage_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=common_fd)
+            stack.callback(os.close, stage_fd)
+            stage_identity = os.fstat(stage_fd)
+            staging = common / name / "payload"
+            details = {"original": str(path), "staging": str(staging), "expected_identity": identity,
+                       "parent_identity": (os.fstat(parent_fd).st_dev, os.fstat(parent_fd).st_ino),
+                       "staging_identity": (stage_identity.st_dev, stage_identity.st_ino)}
+
+            def validate_stage():
+                validate_common()
+                current = os.stat(name, dir_fd=common_fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != (stage_identity.st_dev, stage_identity.st_ino):
+                    raise ValueError("Private staging identity changed")
+
+            record_action("acquisition-intent", **details)
+            validate_parent()
+            validate_stage()
+            _rename_noreplace(parent_fd, path.name, stage_fd, "payload")
+            os.fsync(parent_fd)
+            os.fsync(stage_fd)
+            acquired = os.stat("payload", dir_fd=stage_fd, follow_symlinks=False)
+            acquired_identity = (acquired.st_dev, acquired.st_ino)
+            record_action("acquired", **details, acquired_identity=acquired_identity)
+            try:
+                if acquired_identity != identity:
+                    raise ValueError("Acquired entry differs from pinned source; refusing Trash")
+                record_action("trash-intent", **details)
+                validate_stage()
+                if revalidate is not None:
+                    revalidate(staging)
+                validate_stage()
+                if filesystem_identity(staging) != identity:
+                    raise ValueError("Acquired identity changed before Trash")
+            except (OSError, ValueError, ArchiveError, subprocess.SubprocessError) as exc:
+                try:
+                    validate_parent()
+                    _rename_noreplace(stage_fd, "payload", parent_fd, path.name)
+                    os.fsync(stage_fd)
+                    os.fsync(parent_fd)
+                except (OSError, ValueError) as restore_error:
+                    record_action("acquisition-retained", **details, acquired_identity=acquired_identity,
+                                  error=str(exc), recovery_error=str(restore_error))
+                else:
+                    record_action("acquisition-restored", **details, acquired_identity=acquired_identity, error=str(exc))
+                raise
+            validate_stage()
+            custody = _trash_acquired(staging, identity)
+            validate_stage()
+            os.fsync(stage_fd)
+            record_action("acquired-trashed", **details, trash_custody=custody)
+            return custody
+
+
+def _trash_acquired(path: Path, identity: tuple[int, int]) -> str:
+    """gio sees only the exclusively acquired name inside trusted private custody."""
+    data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    if not data.is_absolute() or data.resolve().is_relative_to(path):
+        raise ValueError("Trash data root must be absolute and outside the retiring directory")
+    command = locate_command("gio").command
+    if not command:
+        raise OSError("gio is required for lifecycle retirement")
+    result = subprocess.run([*command, "trash", str(path)], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace",
+                            stdin=subprocess.DEVNULL, timeout=60, check=False)
+    if result.returncode:
+        raise OSError(f"gio trash failed ({result.returncode}): {result.stderr.strip()}")
+    if path.exists() or path.is_symlink():
+        raise OSError(f"Trash did not retire exact path: {path}")
+    trash = data / "Trash"
+    for info in sorted((trash / "info").glob("*.trashinfo")):
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(info.read_text(encoding="utf-8"))
+        if unquote(parser.get("Trash Info", "Path")) != str(path):
+            continue
+        payload = trash / "files" / info.name.removesuffix(".trashinfo")
+        if payload.exists() and filesystem_identity(payload) == identity:
+            return str(payload)
+    raise OSError(f"Trash custody could not be verified for {path}; inspect intent before recovery")
+
+
+def _write_action(receipt: Path, journal: dict, path: str, phase: str, **details) -> None:
+    journal["actions"].append({"path": path, "phase": phase, **details})
+    atomic_json_write(receipt, journal, fsync_dir=True)
+
+
+def _verify_board_and_consumers(scope: ReconcileScope, report: dict, record: Checkout,
+                                custody: str | None = None) -> None:
+    records = checkout_records(Path(record.common))
+    boards = [_read_board(path) for path in _board_files(scope, records)]
+    identities = [{"db": b["db"], "identity": _board_identity(b)} for b in boards]
+    if identities != report["boards"]:
+        raise ValueError("Board discovery or ownership changed since report")
+    reasons = _board_reasons(record, boards)
+    paths = [record.path, *([custody] if custody else [])]
+    for inventory in (_process_consumers(paths), _stored_consumers(paths)):
+        reasons.extend(reason for values in inventory.values() for reason in values)
+    if reasons:
+        raise ValueError("Consumer gate: " + "; ".join(sorted(set(reasons))))
+
+
+def _verify_registration(repo: Path, target: dict, record: Checkout) -> None:
+    if filesystem_identity(Path(record.common)) != record.common_identity:
+        raise ValueError("Common repository identity changed")
+    registration = registered_checkouts(repo).get(record.path)
+    expected = target["registration"]
+    if registration is None or any(registration.get(key) != expected.get(key)
+                                   for key in ("HEAD", "branch", "bare", "detached")):
+        raise ValueError("Exact worktree registration changed")
+    if registration.get("locked") != expected.get("locked"):
+        raise ValueError("Worktree registration lock changed")
+    admin = Path(record.admin)
+    if admin.parent != Path(record.common) / "worktrees" or filesystem_identity(admin) != record.admin_identity:
+        raise ValueError("Worktree admin identity changed")
+    if (admin / "gitdir").read_text().strip() != str(Path(record.path) / ".git"):
+        raise ValueError("Registration path backpointer changed")
+    if (admin / (admin / "commondir").read_text().strip()).resolve() != Path(record.common):
+        raise ValueError("Registration common repository changed")
+    if lifecycle_git(repo, "rev-parse", "--verify", record.branch).strip() != record.tip:
+        raise ValueError("Source branch tip changed")
+
+
+def _apply_checkout(scope: ReconcileScope, target: dict, report: dict,
+                    receipt: Path, journal: dict, actor: str) -> None:
+    record = Checkout.from_dict(target["checkout"])
+    common = Path(record.common)
+    records = checkout_records(common)
+    if records.get(record.path) != record:
+        raise ValueError("Checkout custody revision changed")
+    _verify_board_and_consumers(scope, report, record)
+    _verify_registration(scope.repo, target, record)
+    reasons = _strict_checkout_reasons(record, target["registration"])
+    reasons.extend(_source_retirement_reasons(scope.repo, record))
+    if reasons:
+        raise ValueError("Fresh checkout gate: " + "; ".join(reasons))
+    _write_action(receipt, journal, record.path, "checkout-intent", actor=actor,
+                  checkout=asdict(record), registration=target["registration"])
+    records[record.path] = replace(record, state="pending")
+    save_checkout_records(common, records)
+    def action(phase, **details):
+        _write_action(receipt, journal, record.path, phase, **details)
+
+    def revalidate(staging):
+        _verify_board_and_consumers(scope, report, record, str(staging))
+        _verify_registration(scope.repo, target, record)
+        acquired = replace(record, path=str(staging))
+        reasons = _strict_checkout_reasons(acquired, target["registration"])
+        if reasons:
+            raise ValueError("Acquired checkout gate: " + "; ".join(reasons))
+
+    custody = _trash_exact(Path(record.path), record.path_identity, common=common,
+                           common_identity=record.common_identity, record_action=action, revalidate=revalidate)
+    _write_action(receipt, journal, record.path, "checkout-trashed", checkout_custody=custody)
+    _verify_board_and_consumers(scope, report, record, custody)
+    _verify_registration(scope.repo, target, record)
+    _write_action(receipt, journal, record.path, "registration-intent", admin=record.admin)
+    admin_custody = _trash_exact(Path(record.admin), record.admin_identity, common=common,
+                                 common_identity=record.common_identity, record_action=action)
+    _write_action(receipt, journal, record.path, "registration-trashed", registration_custody=admin_custody)
+    source_state = "retained"
+    if record.source == "retire":
+        _verify_board_and_consumers(scope, report, record, custody)
+        if (_source_retirement_reasons(scope.repo, record)
+                or _source_proof(scope.repo, record) != target["source_proof"]):
+            raise ValueError("Source retirement eligibility changed")
+        _write_action(receipt, journal, record.path, "source-intent", branch=record.branch, tip=record.tip)
+        lifecycle_git(scope.repo, "update-ref", "-d", record.branch, record.tip)
+        source_state = "retired"
+    records[record.path] = replace(record, state="retired" if source_state == "retired" else "trashed")
+    save_checkout_records(common, records)
+    _write_action(receipt, journal, record.path, "complete", checkout_custody=custody,
+                  registration_custody=admin_custody, source=source_state)
+
+
+def apply_reconcile(scope: ReconcileScope, receipt: Path, *, selected: list[str],
+                    fingerprint: str, actor: str) -> dict:
+    """Controller-only explicit selection. Durable unknown effects are never replayed."""
+    if not selected or not fingerprint or not actor.strip():
+        raise ValueError("Apply requires explicit --select, --fingerprint and --actor")
+    if explicit_board_intent_is_pinned() or os.environ.get("HERMES_KANBAN_RUN_ID"):
+        raise ValueError("Worker context cannot apply lifecycle retirement")
+    common = lifecycle_common(scope.repo)
+    with lifecycle_lock(common):
+        if receipt.is_symlink():
+            raise ValueError("Symlink receipt refused")
+        journal = json.loads(receipt.read_text(encoding="utf-8"))
+        report = journal["report"]
+        if journal["version"] != 1 or report["fingerprint"] != fingerprint:
+            raise ValueError("Receipt fingerprint mismatch")
+        if _fingerprint({k: v for k, v in report.items() if k != "fingerprint"}) != fingerprint:
+            raise ValueError("Receipt report identity is invalid")
+        targets = {row["path"]: row for row in report["targets"]}
+        selected = sorted(set(selected))
+        for path in selected:
+            if path not in targets or targets[path]["action"] != "trash-checkout":
+                raise ValueError(f"Not an explicitly eligible candidate: {path}")
+            if receipt.resolve().is_relative_to(Path(path)):
+                raise ValueError("Receipt is inside candidate checkout")
+            record = targets[path]["checkout"]
+            if kanban_path_is_fenced(record["owner"]["db"]):
+                raise ValueError("Delegated worker cannot apply lifecycle retirement")
+        completed = {a["path"] for a in journal["actions"] if a["phase"] == "complete"}
+        remaining = [p for p in selected if p not in completed]
+        if not remaining:
+            return journal
+        if any(a["path"] in remaining and a["phase"].endswith("intent") for a in journal["actions"]):
+            raise ValueError("Unresolved intent: do not replay; inspect custody and recover explicitly")
+        fresh = reconcile_report(scope)
+        if fresh["fingerprint"] != fingerprint:
+            _write_action(receipt, journal, remaining[0], "skip", error="report-drift")
+            return journal
+        for path in remaining:
+            try:
+                _apply_checkout(scope, targets[path], report, receipt, journal, actor)
+            except (OSError, ValueError, ArchiveError, subprocess.SubprocessError, sqlite3.Error) as exc:
+                _write_action(receipt, journal, path, "failure", error=str(exc))
+                break
+        return journal
