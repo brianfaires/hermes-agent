@@ -349,7 +349,7 @@ In gateway chats, `/voice summary on` adds a short spoken extract after a succes
 
 The extract uses the first two readable sentences, capped at 500 characters, with code and media directives omitted. It uses the existing TTS provider and voice, so enabling it sends that extract to the configured provider and may incur its normal synthesis charges. It does not make another model request to write a summary.
 
-The preference survives a gateway restart for the same conversation; `/new` starts with summaries off. It does not change other conversations, profiles, topics or users with separate sessions. A failed or uncertain text delivery, interrupted turn, intentional silence, or reply without readable text does not trigger speech. Speech is best-effort: a synthesis or audio-delivery failure does not undo the text reply. Caption-only replies and messages without an inbound message ID do not currently get a spoken extract.
+The preference survives a gateway restart for the same conversation; `/new` starts with summaries off. It does not change other conversations, profiles, topics or users with separate sessions. A failed or uncertain text delivery, interrupted turn, intentional silence, or reply without readable text does not trigger speech. Speech is best-effort: a synthesis or audio-delivery failure does not undo the text reply. Caption-only replies, messages without an inbound message ID, and a turn whose conversation ID changes during processing do not currently get a spoken extract.
 
 ### Platform Delivery
 

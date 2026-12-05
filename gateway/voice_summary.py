@@ -17,10 +17,14 @@ def extract_summary(text: str) -> str:
     if not text or text.strip() in {'[SILENT]', '(empty)'}:
         return ''
     # Inline code and media directives are not a spoken summary, even if their labels are readable.
+    text = re.sub(r'(?m)^(?: {4}| {0,3}\t)[^\n]*(?:\n|$)', ' ', text)
     text = re.sub(r'```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`]*`', ' ', text)
     text = re.sub(r'\[\[(?:audio_as_voice|as_document)\]\]|!\[[^\]]*\]\([^)]*\)', ' ', text)
     spoken = prepare_spoken_text(text, max_chars=None)
-    spoken = ' '.join(re.split(r'(?<=[.!?])\s+', spoken)[:2])
+    for index, boundary in enumerate(re.finditer(r'''[.!?]["'\u201d\u2019)\]]*(?=\s|$)''', spoken)):
+        if index == 1:
+            spoken = spoken[:boundary.end()]
+            break
     if len(spoken) > 500:
         spoken = spoken[:501].rsplit(' ', 1)[0] if ' ' in spoken[:501] else ''
     return spoken.strip() if any(c.isalnum() for c in spoken) else ''

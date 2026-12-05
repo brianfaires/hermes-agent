@@ -89,6 +89,7 @@ async def test_flood_frozen_preview_is_finished_in_place_not_sent_twice(monkeypa
 
     response = {"final_response": final}
     turn_ctx = SimpleNamespace(stream_consumer_holder=[consumer], source=SimpleNamespace(chat_id="chat-1"),
+                               mute_notification_reply=False, event_message_id=None,
                                session_key="agent:main:telegram:group:chat-1")
     await asyncio.wait_for(_Harness()._run_agent_mark_streamed_delivery(response, turn_ctx), timeout=5)
 
@@ -109,6 +110,7 @@ async def test_preview_still_flooded_past_the_retry_leaves_the_normal_send(monke
 
     response = {"final_response": final}
     turn_ctx = SimpleNamespace(stream_consumer_holder=[consumer], source=SimpleNamespace(chat_id="chat-1"),
+                               mute_notification_reply=False, event_message_id=None,
                                session_key="agent:main:telegram:group:chat-1")
     await asyncio.wait_for(_Harness()._run_agent_mark_streamed_delivery(response, turn_ctx), timeout=5)
 
@@ -147,6 +149,7 @@ async def test_consumer_cancelled_mid_final_leaves_one_complete_message():
 
     response = {"final_response": final}
     turn_ctx = SimpleNamespace(stream_consumer_holder=[consumer], source=SimpleNamespace(chat_id="chat-1"),
+                               mute_notification_reply=False, event_message_id=None,
                                session_key="agent:main:telegram:dm:chat-1")
     await asyncio.wait_for(_Harness()._run_agent_mark_streamed_delivery(response, turn_ctx), timeout=5)
 
@@ -171,6 +174,7 @@ async def test_turn_replaced_during_the_flood_wait_publishes_nothing(monkeypatch
 
     response = {"final_response": final}
     turn_ctx = SimpleNamespace(stream_consumer_holder=[consumer], source=SimpleNamespace(chat_id="chat-1"),
+                               mute_notification_reply=False, event_message_id=None,
                                session_key="agent:main:telegram:group:chat-1")
     await asyncio.wait_for(asyncio.gather(
         _Harness()._run_agent_mark_streamed_delivery(response, turn_ctx), reset_mid_wait()), timeout=5)
@@ -229,6 +233,7 @@ async def test_an_edit_that_would_truncate_leaves_the_normal_send():
 
     response = {"final_response": final}
     turn_ctx = SimpleNamespace(stream_consumer_holder=[consumer], source=SimpleNamespace(chat_id="chat-1"),
+                               mute_notification_reply=False, event_message_id=None,
                                session_key="agent:main:googlechat:dm:chat-1")
     await asyncio.wait_for(_Harness()._run_agent_mark_streamed_delivery(response, turn_ctx), timeout=5)
 

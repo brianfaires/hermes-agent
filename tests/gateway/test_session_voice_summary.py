@@ -17,6 +17,26 @@ def test_extract_is_bounded_and_omits_nonspoken_content():
     assert extract_summary('x' * 501) == ''
 
 
+@pytest.mark.parametrize('text,expected', [
+    ('He said “Go.” Then left. Third sentence.', 'He said “Go.” Then left.'),
+    ('She said "Ready!" Then left. Third sentence.', 'She said "Ready!" Then left.'),
+])
+def test_extract_counts_quoted_sentence_endings(text, expected):
+    from gateway.voice_summary import extract_summary
+
+    assert extract_summary(text) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['    print("not spoken")', '\tprint("not spoken")'])
+async def test_indented_code_only_does_not_synthesize(summary_lane, text):
+    from gateway.voice_summary import SummaryTurn, speak_summary
+
+    runner, adapter, source = summary_lane
+    await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), text, {}, None)
+    adapter._synthesize_auto_tts.assert_not_awaited()
+
+
 def test_preference_is_persistent_and_exact_session_bound(tmp_path):
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionSource, SessionStore

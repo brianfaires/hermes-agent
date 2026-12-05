@@ -657,15 +657,14 @@ def shutdown_observers():
 class LaneDiagnostics:
     """Retain only this fixture's descendants; never sweep the loop or stop a gateway."""
 
-    def __init__(self, node_id):
-        root = Path(os.environ['HERMES_TEST_SCRATCH_ROOT'])
+    def __init__(self, node_id, root):
         self.receipt = root / f'integration-2121-{uuid.uuid4().hex}.diagnostic'
         self.node_id = node_id
         self.tasks, self.work, self.workers = [], [], []
         self.runner = self.state = None
         self.finalized = threading.Event()
         self.lock = threading.Lock()
-        self.record(f'node={node_id} pid={os.getpid()} pgid={os.getpgrp()} phase=fixture-start')
+        self.record(f'node={node_id} pid={os.getpid()} phase=fixture-start')
 
     def record(self, message):
         with self.lock, self.receipt.open('a') as receipt:
@@ -940,8 +939,8 @@ def _build_integration_lane(tmp_path, monkeypatch, diagnostics):
 
 
 @pytest_asyncio.fixture
-async def integration_lane(tmp_path, monkeypatch, request, shutdown_observers):
-    diagnostics = LaneDiagnostics(request.node.nodeid)
+async def integration_lane(tmp_path, tmp_path_factory, monkeypatch, request, shutdown_observers):
+    diagnostics = LaneDiagnostics(request.node.nodeid, tmp_path_factory.mktemp('summary-diagnostics'))
     loop = asyncio.get_running_loop()
     prior_factory = diagnostics.instrument(loop, monkeypatch)
     shutdown_observers(diagnostics, loop)
