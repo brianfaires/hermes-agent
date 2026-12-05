@@ -380,7 +380,15 @@ Transcript text mentioning a checkout from an unrelated session is not a live bi
 Pinned resumable/running delegates retain their structured checkout paths. Each profile's
 explicit store is read without migration or writes.
 
-Board queries and consumer metadata scans stop at 10,000 entries, 16 MiB aggregate content,
+Board inventory selects matching task IDs in SQLite from custody, structural references and
+all historical prose locations before loading their complete related history. Unrelated
+historical bodies do not consume the materialized-entry budget. Checkout events remain
+excluded as historical prose. Session inventory selects compact cwd-bound rows once for
+all candidate paths, using the native maintenance predicates without reading transcripts.
+Database/WAL/journal file identities conservatively invalidate board snapshots even when
+unrelated history changes; a checkpoint can also require a fresh report.
+
+Relevant board rows and consumer metadata scans stop at 10,000 entries, 16 MiB aggregate content,
 or a five-second cooperative deadline per inventory budget; SQLite values and individual metadata files are limited
 to 1 MiB. SQLite execution has a progress deadline; filesystem syscalls are not preempted. Exhaustion or unreadable/schema-unknown
 state retains candidates with an error; inspect the named store and narrow inventory before
