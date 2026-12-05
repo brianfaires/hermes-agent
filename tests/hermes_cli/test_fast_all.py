@@ -108,24 +108,26 @@ def test_unrelated_edit_before_native_reread_is_preserved(fleet, monkeypatch, po
     assert injected
     assert paths[position].read_text() == FORMATTED.replace("'gpt-5.5'", "'new-model'").replace(
         'service_tier: "normal"', 'service_tier: "fast"')
-    assert "complete: on" in result, result
+    assert result == "fast-mode: on\n(for all profiles and codex)", result
     assert json.loads((root / "fast-all.json").read_text()) == {"last_fast": True}
+
+
+@pytest.mark.parametrize("action", ["on", "off"])
+def test_success_confirmation_is_exactly_two_lines(fleet, action):
+    assert dispatch_fast_all(action) == f"fast-mode: {action}\n(for all profiles and codex)"
 
 
 def test_toggle_persists_exact_scalars_and_codex_settings(fleet):
     root, paths, server = fleet
     result = dispatch_fast_all("")
-    assert "complete" in result.lower(), result
+    assert result == "fast-mode: on\n(for all profiles and codex)", result
     for path in paths:
         assert path.read_text() == FORMATTED.replace('service_tier: "normal"', 'service_tier: "fast"')
     assert server.config == {"service_tier": "fast", "features": {"fast_mode": True},
                              "model": "subscription-sentinel", "model_reasoning_effort": "high"}
     assert json.loads((root / "fast-all.json").read_text()) == {"last_fast": True}
-    assert all(f"{name}:" in result for name in ("default", "ang", "ops", "rook"))
-    assert "features.fast_mode" in result and "service_tier" in result
-    assert "explicit/frozen" in result
     result = dispatch_fast_all("")
-    assert "complete" in result.lower(), result
+    assert result == "fast-mode: off\n(for all profiles and codex)", result
     assert all(path.read_text() == FORMATTED for path in paths)
     assert server.config["service_tier"] is None
     assert server.config["features"]["fast_mode"] is False
@@ -143,7 +145,7 @@ def test_mixed_uses_last_record_but_unanimous_live_values_win(fleet, last, unani
     if not unanimous:
         paths[1].write_text(FORMATTED.replace('"normal"', '"fast"'))
     result = dispatch_fast_all("")
-    assert "complete" in result, result
+    assert result == f"fast-mode: {'on' if expected else 'off'}\n(for all profiles and codex)", result
     assert json.loads((root / "fast-all.json").read_text())["last_fast"] is expected
     assert server.config["features"]["fast_mode"] is expected
 
@@ -173,6 +175,7 @@ def test_preflight_refuses_without_changing_any_target(fleet, problem):
     record_before = record.read_bytes() if record.exists() else None
     result = dispatch_fast_all("")
     assert "preflight failed" in result, result
+    assert "(for all profiles and codex)" not in result
     if problem in {"indentation", "inline-comment"}:
         assert "unsupported formatting" in result
     assert {p: p.read_bytes() for p in paths if p.exists()} == before
@@ -194,6 +197,7 @@ def test_writer_failure_reports_partial_without_advancing_record(fleet, monkeypa
     monkeypatch.setattr("hermes_cli.fast_all.write_config_key", fail_one)
     result = dispatch_fast_all("")
     assert "FAILED at ang" in result and "partial" in result, result
+    assert "(for all profiles and codex)" not in result
     assert all(f"{name}:" in result for name in ("default", "ang", "ops", "rook", "Codex"))
     assert "not attempted" in result
     assert 'service_tier: "fast"' in paths[0].read_text()
@@ -208,22 +212,22 @@ def test_status_is_read_only_and_explicit_on_is_idempotent(fleet):
     assert "service_tier=None, features.fast_mode=False" in result
     assert not server.writes and not (root / "fast-all.json").exists()
     assert all(p.read_text() == FORMATTED for p in paths)
-    assert "complete: on" in dispatch_fast_all("on")
-    assert "complete: on" in dispatch_fast_all("on")
-    assert "complete: off" in dispatch_fast_all("off")
+    assert dispatch_fast_all("on") == "fast-mode: on\n(for all profiles and codex)"
+    assert dispatch_fast_all("on") == "fast-mode: on\n(for all profiles and codex)"
+    assert dispatch_fast_all("off") == "fast-mode: off\n(for all profiles and codex)"
 
 
-def test_codex_settings_are_reported_independently_and_mismatch_is_mixed(fleet):
+def test_codex_mismatched_settings_are_mixed(fleet):
     root, _, server = fleet
     server.config["service_tier"] = "fast"
     result = dispatch_fast_all("")
-    assert "complete: on" in result, result
-    assert "service_tier='fast', features.fast_mode=False -> service_tier='fast', features.fast_mode=True" in result
+    assert result == "fast-mode: on\n(for all profiles and codex)", result
     assert json.loads((root / "fast-all.json").read_text()) == {"last_fast": True}
 
 
-@pytest.mark.parametrize("command", ["/fast-all on", "/fast_all on"])
-def test_cli_dispatch_preserves_session_overrides(fleet, capsys, command):
+@pytest.mark.parametrize("spelling", ["/fast-all", "/fast_all"])
+@pytest.mark.parametrize("action", ["on", "off"])
+def test_cli_dispatch_preserves_session_overrides(fleet, capsys, spelling, action):
     from cli import HermesCLI
 
     _, paths, _ = fleet
@@ -232,9 +236,10 @@ def test_cli_dispatch_preserves_session_overrides(fleet, capsys, command):
     cli.config = {}
     cli.service_tier = "cold"
     cli.agent = SimpleNamespace(service_tier="cold")
-    assert cli.process_command(command) is True
-    assert "complete: on" in capsys.readouterr().out
-    assert all('service_tier: "fast"' in p.read_text() for p in paths)
+    assert cli.process_command(f"{spelling} {action}") is True
+    assert capsys.readouterr().out.replace("\r\n", "\n") == f"fast-mode: {action}\n(for all profiles and codex)\n"
+    tier = "fast" if action == "on" else "normal"
+    assert all(f'service_tier: "{tier}"' in p.read_text() for p in paths)
     assert cli.service_tier == cli.agent.service_tier == "cold"
 
 
@@ -244,7 +249,7 @@ def test_unanimous_fast_overrides_stale_off_record(fleet):
         path.write_text(FORMATTED.replace('"normal"', '"fast"'))
     server.config.update(service_tier="fast", features={"fast_mode": True})
     (root / "fast-all.json").write_text('{"last_fast": false}')
-    assert "complete: off" in dispatch_fast_all("")
+    assert dispatch_fast_all("") == "fast-mode: off\n(for all profiles and codex)"
     assert all(p.read_text() == FORMATTED for p in paths)
 
 
@@ -259,7 +264,8 @@ def test_concurrent_toggles_serialize_the_entire_read_apply_record_cycle(fleet):
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = pool.submit(toggle), pool.submit(toggle)
         results = [first.result(timeout=30), second.result(timeout=30)]
-    assert all("complete" in result for result in results), results
+    assert set(results) == {"fast-mode: on\n(for all profiles and codex)",
+                            "fast-mode: off\n(for all profiles and codex)"}, results
     assert all(p.read_text() == FORMATTED for p in paths)
     assert server.config["service_tier"] is None
     assert json.loads((root / "fast-all.json").read_text()) == {"last_fast": False}
@@ -281,9 +287,44 @@ def test_codex_failure_does_not_claim_fleet_completion(fleet, monkeypatch, failu
     monkeypatch.setattr(server, "request", request)
     result = dispatch_fast_all("on")
     assert "FAILED at Codex" in result, result
+    assert "(for all profiles and codex)" not in result
     assert "partial" in result and "unverified" in result
     assert all('service_tier: "fast"' in p.read_text() for p in paths)
     assert not (root / "fast-all.json").exists()
+
+
+@pytest.mark.parametrize("boundary", ["transport", "lock"])
+@pytest.mark.parametrize("action", ["on", "off"])
+def test_cleanup_failure_keeps_diagnostics_instead_of_compact_success(fleet, monkeypatch, boundary, action):
+    from contextlib import contextmanager
+
+    import hermes_cli.fast_all as feature
+
+    root, _, server = fleet
+
+    def failed_cleanup(*args):
+        raise RuntimeError("private-cleanup-sentinel")
+
+    if boundary == "transport":
+        monkeypatch.setattr(type(server), "__exit__", failed_cleanup)
+    else:
+        native_lock = feature._FileLock
+
+        @contextmanager
+        def failing_lock(*args, **kwargs):
+            with native_lock(*args, **kwargs):
+                yield
+            failed_cleanup()
+
+        monkeypatch.setattr(feature, "_FileLock", failing_lock)
+
+    result = dispatch_fast_all(action)
+    assert "Transport/lock cleanup failed:" in result
+    assert "private-cleanup-sentinel" not in result
+    assert "fast-mode:" not in result
+    assert "(for all profiles and codex)" not in result
+    assert all(f"{name}:" in result for name in ("default", "ang", "ops", "rook", "Codex"))
+    assert json.loads((root / "fast-all.json").read_text()) == {"last_fast": action == "on"}
 
 
 def test_named_caller_discovers_all_live_profiles_without_resurrecting_tombstones(fleet, monkeypatch):
@@ -295,7 +336,7 @@ def test_named_caller_discovers_all_live_profiles_without_resurrecting_tombstone
     marker.write_text("deleted")
     monkeypatch.setenv("HERMES_HOME", str(paths[1].parent))
     result = dispatch_fast_all("on")
-    assert "complete" in result and "rook:" not in result, result
+    assert result == "fast-mode: on\n(for all profiles and codex)", result
     assert all('service_tier: "fast"' in p.read_text() for p in paths[:-1])
     assert paths[-1].read_text() == FORMATTED
     assert (root / "fast-all.json").exists()
@@ -324,6 +365,7 @@ def test_record_failure_never_claims_unchanged_or_complete(fleet, monkeypatch):
     monkeypatch.setattr("hermes_cli.fast_all.atomic_json_write", published_then_failed)
     result = dispatch_fast_all("on")
     assert "FAILED at fast-all.json" in result
+    assert "(for all profiles and codex)" not in result
     assert "record state unverified" in result and "record not advanced" not in result
     assert "complete:" not in result
     assert json.loads((root / "fast-all.json").read_text()) == {"last_fast": True}
@@ -354,6 +396,7 @@ def test_native_preflight_boundaries_refuse_without_writes(fleet, monkeypatch, p
         monkeypatch.setattr(get_config_backend(), "locked", lambda *args: "fixture-policy")
     result = dispatch_fast_all("on")
     assert "preflight failed" in result, result
+    assert "(for all profiles and codex)" not in result
     assert all(p.read_text() == FORMATTED for p in paths)
     assert not server.writes and not (root / "fast-all.json").exists()
 
@@ -371,7 +414,7 @@ def test_codex_rereads_version_before_keyed_publication(fleet, monkeypatch):
 
     monkeypatch.setattr(feature, "write_config_key", write)
     result = dispatch_fast_all("on")
-    assert "complete: on" in result, result
+    assert result == "fast-mode: on\n(for all profiles and codex)", result
     assert server.config["model"] == "concurrent-model"
     assert json.loads((root / "fast-all.json").read_text()) == {"last_fast": True}
 
@@ -389,6 +432,7 @@ def test_final_readback_failure_does_not_advance_record(fleet, monkeypatch):
     monkeypatch.setattr(server, "request", request)
     result = dispatch_fast_all("on")
     assert "FAILED at final readback" in result, result
+    assert "(for all profiles and codex)" not in result
     assert "complete:" not in result
     assert not (root / "fast-all.json").exists()
 
