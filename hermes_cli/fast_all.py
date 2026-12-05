@@ -260,7 +260,10 @@ def dispatch_fast_all(arguments: str) -> str:
                 if action is Action.STATUS:
                     return "\n".join([*(f"{p.name}: {p.tier!r}" for p in profiles),
                                       f"Codex: {codex.describe()}", f"last_fast: {last}"])
-                result = _apply(profiles, codex, client, _desired(action, profiles, codex, last), record)
+                fast = _desired(action, profiles, codex, last)
+                result = _apply(profiles, codex, client, fast, record)
+        if result.startswith("/fast-all complete:"):
+            return f"fast-mode: {'on' if fast else 'off'}\n(for all profiles and codex)"
         return result + ("\nPersisted defaults only: following sessions use them next turn; existing explicit/frozen "
                          "session overrides (including this CLI) remain. Standalone Codex: new thread.")
     except (OSError, RuntimeError, ValueError, YAMLError, ConfigBackendUnavailable) as exc:
