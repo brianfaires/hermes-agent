@@ -21,7 +21,7 @@ class Runner(GatewayVoiceMixin):
         self.spoken = []
         self.adapters = {}
         for profile in ('first', 'second'):
-            async def speak(guild, event, *, user_turn_count=None, owner=profile):
+            async def speak(guild, event, *, user_turn_count=None, model='', owner=profile):
                 self.spoken.append((owner, self.active.get(), guild, event, user_turn_count))
                 return True
             self.adapters[profile] = SimpleNamespace(
@@ -93,7 +93,7 @@ async def test_model_ack_only_after_successful_commit(monkeypatch, error):
     monkeypatch.setattr('gateway.session_setting_commands.local_authority_live', lambda *a: (None, None))
     ctx = SimpleNamespace(one_turn=False, reasoning_effort='', persist_global=False)
     reply = await GatewayModelCommandsMixin._commit_model_switch_locked(
-        runner, object(), ctx, source=source(), picker=False)
+        runner, SimpleNamespace(new_model='openai/gpt-x'), ctx, source=source(), picker=False)
     assert reply == (error or 'changed')
     await asyncio.gather(*run_voice._event_ack_tasks)
     assert len(runner.spoken) == (0 if error else 1)
@@ -106,7 +106,7 @@ async def test_command_reply_does_not_wait_for_speech():
     runner = Runner()
     release = asyncio.Event()
 
-    async def slow(guild, event, *, user_turn_count=None):
+    async def slow(guild, event, *, user_turn_count=None, model=''):
         await release.wait()
         runner.spoken.append(event)
         return True

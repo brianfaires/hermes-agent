@@ -35,17 +35,17 @@ _event_ack_tasks: set[asyncio.Task] = set()
 
 
 def play_voice_event_ack(runner, source: SessionSource, event: str, *,
-                         user_turn_count: int | None = None) -> asyncio.Task:
+                         user_turn_count: int | None = None, model: str = "") -> asyncio.Task:
     """Schedule event speech in the background so a command reply never waits on TTS."""
     task = asyncio.get_running_loop().create_task(
-        _speak_voice_event_ack(runner, source, event, user_turn_count=user_turn_count))
+        _speak_voice_event_ack(runner, source, event, user_turn_count=user_turn_count, model=model))
     _event_ack_tasks.add(task)
     task.add_done_callback(_event_ack_tasks.discard)
     return task
 
 
 async def _speak_voice_event_ack(runner, source: SessionSource, event: str, *,
-                                 user_turn_count: int | None = None) -> bool:
+                                 user_turn_count: int | None = None, model: str = "") -> bool:
     """Best-effort speech only on the source's existing, enabled voice binding."""
     if source.platform != Platform.DISCORD or source.profile_route_rejected:
         return False
@@ -61,7 +61,7 @@ async def _speak_voice_event_ack(runner, source: SessionSource, event: str, *,
         async with runner._async_profile_scope_for_source(source):
             if adapter._voice_text_channels.get(guild_id) != int(source.chat_id):
                 return False
-            return await speak(guild_id, event, user_turn_count=user_turn_count)
+            return await speak(guild_id, event, user_turn_count=user_turn_count, model=model)
     except Exception:
         logger.debug("Voice event acknowledgement failed", exc_info=True)
         return False

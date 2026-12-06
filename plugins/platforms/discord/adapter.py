@@ -3475,7 +3475,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return b"\x00" * (_voice_mixer_module().BYTES_PER_MS * lead_ms)
 
     async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
-                                event: str = "busy", user_turn_count: int | None = None) -> bool:
+                                event: str = "busy", user_turn_count: int | None = None, model: str = "") -> bool:
         """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks."""
         if not self._voice_fx_cfg.get("ack_enabled"):
             return False
@@ -3484,7 +3484,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return False
         if phrase is None:
             phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count,
-                                   [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)])
+                                   [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)], model=model)
             if phrase is None:
                 return False
         # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
@@ -3536,9 +3536,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return await runner._acknowledge_voice_join(self, guild_id, source, restarted=restarted)
 
     async def play_voice_event_ack(self, guild_id: int, event: str, *,
-                                   user_turn_count: int | None = None) -> bool:
+                                   user_turn_count: int | None = None, model: str = "") -> bool:
         """Speak a catalog event through the current mixer; caller binds the owning profile scope."""
-        return await self.play_ack_in_voice(guild_id, event=event, user_turn_count=user_turn_count)
+        return await self.play_ack_in_voice(guild_id, event=event, user_turn_count=user_turn_count, model=model)
 
     def voice_mixer_active(self, guild_id: int) -> bool:
         """True when a continuous mixer is installed for this guild."""

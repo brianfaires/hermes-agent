@@ -1008,9 +1008,11 @@ class GatewayTurnProgressMixin:
         adapter = self._runner._delivery_adapter_for(ctx.source)
         if adapter is None or not hasattr(adapter, "play_ack_in_voice"):
             return
+        agent = ctx.agent_holder[0] if ctx.agent_holder else None
         try:
             self._schedule(
-                adapter.play_ack_in_voice(ctx._voice_ack_guild[0]), "voice ack scheduling error", loop=ctx._voice_ack_loop,
+                adapter.play_ack_in_voice(ctx._voice_ack_guild[0], model=getattr(agent, "model", "") or ""),
+                "voice ack scheduling error", loop=ctx._voice_ack_loop,
             )
         except Exception as err:
             logger.debug("voice ack schedule failed: %s", err)
