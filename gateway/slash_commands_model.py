@@ -466,7 +466,7 @@ class GatewayModelCommandsMixin:
             reply += "\n" + self._apply_reasoning_selection(
                 ctx.session_key, _platform_config_key(source.platform), ctx.reasoning_effort,
                 persist_global=ctx.persist_global and global_error is None)
-        play_voice_event_ack(self, source, "model_switch")
+        play_voice_event_ack(self, source, "model_switch", model=result.new_model)
         return reply + ("\n" + t("gateway.model.local_next_turn") if live is not None else "")
 
     async def _send_model_picker(self, event: MessageEvent, source, adapter, session_key: str, listing_kwargs: dict, on_model_selected) -> bool:
@@ -731,7 +731,7 @@ class GatewayModelCommandsMixin:
             f"{format_model_for_display(previous.get('model') or '')} back to the default "
             f"{format_model_for_display(default_model)}. Adjust your self-identification accordingly.]")
         self._evict_cached_agent(session_key)  # next turn builds from the default route
-        play_voice_event_ack(self, source, "model_switch")
+        play_voice_event_ack(self, source, "model_switch", model=default_model or "")
         return t("gateway.model.reset_done", model=format_model_for_display(shown))
 
     # -------------------------------------------------- usage-window limit: one-tap switch

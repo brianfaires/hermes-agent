@@ -311,8 +311,8 @@ class _AckAdapter:
     def voice_mixer_active(self, guild_id):
         return guild_id in self._voice_text_channels
 
-    async def play_ack_in_voice(self, guild_id):
-        self.acks.append(guild_id)
+    async def play_ack_in_voice(self, guild_id, model=""):
+        self.acks.append((guild_id, model))
 
 
 class TestVoiceAckFollowsTheAnsweringBot:
@@ -347,13 +347,14 @@ class TestVoiceAckFollowsTheAnsweringBot:
         progress = SimpleNamespace(
             _runner=runner,
             _ctx=SimpleNamespace(_voice_ack_fired=[False], _voice_ack_guild=[77], _run_still_current=lambda: True,
-                                 _voice_ack_loop=None, source=source),
+                                 _voice_ack_loop=None, source=source,
+                                 agent_holder=[SimpleNamespace(model="openai/gpt-x")]),
             _schedule=lambda coro, msg, loop=None: scheduled.append(coro),
         )
         GatewayTurnProgressMixin.voice_ack_callback(progress, "call1", "web_search", {})
         assert len(scheduled) == 1
         asyncio.run(scheduled[0])
-        assert secondary.acks == [77]
+        assert secondary.acks == [(77, "openai/gpt-x")]
         assert _primary.acks == []
 
 

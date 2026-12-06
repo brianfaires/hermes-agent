@@ -527,6 +527,14 @@ Failed commands stay silent, and `/voice off` suppresses event speech. An autojo
 request `join` (user entry) or `restart_join` (presence reconciliation at ready) after a
 successful join. Speech only plays on the source's current voice/text binding.
 
+If the profile has `<HERMES_HOME>/voice/acknowledgements.yaml` (schema_version 2), it supplies
+phrases for the events it defines, read once when the adapter starts; the first-tool-call ack
+reads its `tool_call` event. Each phrase takes its effective `enabled`, `weight` and
+`models.include`/`exclude` from `defaults`, then its group, then the phrase itself; only phrases
+matching the active provider-free model name (or `"*"`) are eligible, chosen by weight. `[name]`
+becomes that model name; other bracketed tags such as `[sarcastic]` pass to TTS unchanged.
+Events the file lacks, and a malformed file (logged), use the config lists above.
+
 ### Echo Prevention
 
 The bot automatically pauses its audio listener while playing TTS replies, preventing it from hearing and re-processing its own output.

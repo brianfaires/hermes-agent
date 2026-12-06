@@ -107,3 +107,77 @@ async def test_event_ack_skips_live_speech_but_busy_keeps_layering(monkeypatch, 
     monkeypatch.setattr(native.asyncio, 'to_thread', run_thread)
     assert await adapter.play_ack_in_voice(1, event=event) is False
     assert bool(calls) is synthesizes
+
+
+CATALOG = '''
+schema_version: 2
+defaults: {weight: 1, models: {include: ["*"]}}
+acknowledgements:
+  tool_call:
+    groups:
+      general: {phrases: ["[sarcastic] On it."]}
+  model_switch:
+    groups:
+      general: {phrases: ["You're on [name] now."]}
+      smart:
+        weight: 3
+        models: {include: ["gpt-smart"]}
+        phrases: ["[condescending] Smarter."]
+      off: {enabled: false, phrases: ["never"]}
+'''
+
+
+def catalog_config(tmp_path, text=CATALOG, **extra):
+    path = tmp_path / 'acknowledgements.yaml'
+    path.write_text(text)
+    return dict(ack_enabled=True, event_acks_enabled=True, ack_phrases=['generic'],
+                phrase_catalog=catalog.load_phrase_catalog(path), **extra)
+
+
+def test_catalog_filters_by_model_weights_groups_and_fills_name(tmp_path, monkeypatch):
+    config = catalog_config(tmp_path)
+    seen = {}
+    monkeypatch.setattr(catalog.random, 'choices', lambda texts, weights: seen.update(zip(texts, weights)) or [texts[0]])
+    assert catalog.select_phrase(config, 'model_switch', model='openai/gpt-smart') == "You're on gpt-smart now."
+    assert seen == {"You're on [name] now.": 1.0, '[condescending] Smarter.': 3.0}
+    seen.clear()
+    catalog.select_phrase(config, 'model_switch', model='other')
+    assert seen == {"You're on [name] now.": 1.0}
+
+
+def test_catalog_tool_call_backs_busy_ack_and_keeps_audio_tags(tmp_path):
+    config = catalog_config(tmp_path, busy_ack_phrases=['configured'])
+    assert catalog.select_phrase(config, 'busy') == '[sarcastic] On it.'
+
+
+def test_missing_catalog_event_or_model_name_uses_config_lists(tmp_path):
+    config = catalog_config(tmp_path, join_ack_phrases=['joined'])
+    assert catalog.select_phrase(config, 'join') == 'joined'
+    # [name] phrases need a model; with none and no other match, config lists apply.
+    assert catalog.select_phrase(config, 'model_switch') == 'generic'
+    config['event_acks_enabled'] = False
+    assert catalog.select_phrase(config, 'model_switch', model='gpt-smart') is None
+
+
+@pytest.mark.parametrize('text', ['[unclosed', 'schema_version: 1\nacknowledgements: {}', '- a list',
+                                  'schema_version: 2\nacknowledgements:\n  join:\n    groups:\n'
+                                  '      g: {weight: heavy, phrases: [hi]}'])
+def test_malformed_catalog_logs_and_falls_back(tmp_path, caplog, text):
+    config = catalog_config(tmp_path, text)
+    assert config['phrase_catalog'] == {}
+    assert 'Ignoring voice acknowledgement catalog' in caplog.text
+    assert catalog.select_phrase(config, 'busy') == 'generic'
+
+
+def test_missing_catalog_file_is_silent(tmp_path, caplog):
+    assert catalog.load_phrase_catalog(tmp_path / 'absent.yaml') == {}
+    assert not caplog.text
+
+
+def test_settings_load_profile_catalog(monkeypatch, tmp_path):
+    (tmp_path / 'voice').mkdir()
+    (tmp_path / 'voice' / 'acknowledgements.yaml').write_text(CATALOG)
+    monkeypatch.setattr(catalog, 'get_hermes_home', lambda: tmp_path)
+    monkeypatch.setattr(catalog, 'read_raw_config', dict)
+    config = catalog.load_voice_fx_config({})
+    assert catalog.select_phrase(config, 'busy') == '[sarcastic] On it.'

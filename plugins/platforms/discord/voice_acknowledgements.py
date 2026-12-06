@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import logging
 import random
+from pathlib import Path
 from typing import Any
 
 from hermes_cli.config import read_raw_config
+from hermes_constants import get_hermes_home
+from hermes_yaml import safe_load
 
 logger = logging.getLogger(__name__)
 EVENTS = frozenset({"busy", "cancellation", "join", "model_switch", "restart_join", "session_resume"})
@@ -39,14 +42,79 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
     fx = extra.get("voice_fx")
     if isinstance(fx, dict):
         defaults.update({k: v for k, v in fx.items() if k in defaults and v is not None})
+    defaults["phrase_catalog"] = load_phrase_catalog(get_hermes_home() / "voice" / "acknowledgements.yaml")
     return defaults
 
 
+def _resolve(layers: tuple[dict, ...], key: str, default: Any, section: str | None = None) -> Any:
+    """Leaf-level precedence: the last layer (defaults -> group -> phrase) that sets *key* wins."""
+    for layer in reversed(layers):
+        scope = layer.get(section) if section else layer
+        if isinstance(scope, dict) and key in scope:
+            return scope[key]
+    return default
+
+
+def _model_list(value: Any, default: list[str]) -> list[str]:
+    if isinstance(value, str):
+        value = [value]
+    return [str(v).strip() for v in value if str(v).strip()] if isinstance(value, list) else default
+
+
+def load_phrase_catalog(path: Path) -> dict[str, list[tuple[str, float, list[str], list[str]]]]:
+    """Parse ``voice/acknowledgements.yaml`` (schema 2) into ``event -> [(text, weight, include, exclude)]``.
+
+    Settings resolve defaults -> group -> phrase; disabled or non-positive-weight phrases are dropped.
+    A missing file is silent; a malformed one is logged and yields no catalog (config lists apply).
+    """
+    if not path.is_file():
+        return {}
+    try:
+        raw = safe_load(path.read_text(encoding="utf-8")) or {}
+        if raw.get("schema_version") != 2 or not isinstance(raw.get("acknowledgements"), dict):
+            raise ValueError("expected schema_version 2 with an acknowledgements mapping")
+        catalog: dict[str, list[tuple[str, float, list[str], list[str]]]] = {}
+        for event, data in raw["acknowledgements"].items():
+            groups = data.get("groups") if isinstance(data, dict) else None
+            for group in (groups or {}).values():
+                if not isinstance(group, dict):
+                    continue
+                for phrase in group.get("phrases") or []:
+                    item = {"text": phrase} if isinstance(phrase, str) else phrase
+                    if not isinstance(item, dict):
+                        continue
+                    layers = (raw.get("defaults") or {}, group, item)
+                    text = str(item.get("text") or "").strip()
+                    weight = float(_resolve(layers, "weight", 1))
+                    if text and _resolve(layers, "enabled", True) is not False and weight > 0:
+                        include = _model_list(_resolve(layers, "include", None, "models"), ["*"])
+                        exclude = _model_list(_resolve(layers, "exclude", None, "models"), [])
+                        catalog.setdefault(str(event), []).append((text, weight, include, exclude))
+        return catalog
+    except Exception as e:
+        logger.warning("Ignoring voice acknowledgement catalog %s: %s", path, e)
+        return {}
+
+
+def _catalog_phrase(config: dict, event: str, model: str) -> str | None:
+    """Weighted pick from the profile catalog for *model* (provider-free); ``[name]`` becomes the model."""
+    name = (model or "").strip().rsplit("/", 1)[-1]
+    entries = (config.get("phrase_catalog") or {}).get("tool_call" if event == "busy" else event) or []
+    eligible = [(text, weight) for text, weight, include, exclude in entries
+                if not ("*" in exclude or name in exclude) and ("*" in include or name in include)
+                and (name or "[name]" not in text)]
+    if not eligible:
+        return None
+    text = random.choices([e[0] for e in eligible], weights=[e[1] for e in eligible])[0]
+    return text.replace("[name]", name)
+
+
 def select_phrase(config: dict, event: str, user_turn_count: int | None = None,
-                  defaults: list[str] | tuple[str, ...] = ()) -> str | None:
+                  defaults: list[str] | tuple[str, ...] = (), *, model: str = "") -> str | None:
     """One selector for all events; non-busy speech is opt-in, resume uses strict >.
 
-    ``defaults`` are the caller's localized generic phrases, used when no valid list is configured.
+    The profile catalog wins for events it covers (``busy``, the first-tool-call ack, reads its
+    ``tool_call`` event); else config lists, then ``defaults`` (the caller's localized phrases).
     """
     if event not in EVENTS or not config.get("ack_enabled"):
         return None
@@ -58,6 +126,8 @@ def select_phrase(config: dict, event: str, user_turn_count: int | None = None,
             threshold = 2
         if type(user_turn_count) is not int or user_turn_count <= threshold:
             return None
+    if (phrase := _catalog_phrase(config, event, model)) is not None:
+        return phrase
     for phrases in (config.get(f"{event}_ack_phrases"), config.get("ack_phrases")):
         if isinstance(phrases, list) and phrases and all(isinstance(p, str) and p.strip() for p in phrases):
             return random.choice(phrases)
