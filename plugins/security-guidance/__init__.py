@@ -87,12 +87,20 @@ def _scan_args(tool_name: str, args: Any) -> list[tuple[str, str]]:
     return [finding for val in (args.get(ck) for ck in content_keys) if isinstance(val, str) and val for finding in _scan_content(path, val)]
 
 
-def _format_warning_block(findings: list[tuple[str, str]]) -> str:
+def _format_warning_block(findings: list[tuple[str, str]], *, blocked: bool = False) -> str:
     """Render findings into the Markdown block appended to the tool result."""
     names = ", ".join(name for name, _ in findings)
     lines = ["", "---", f"⚠️ Security guidance — {len(findings)} pattern{'s' if len(findings) != 1 else ''} matched ({names})", ""]
     for _, reminder in findings:
         lines += [reminder, ""]
+    if blocked:
+        lines.append(
+            "This write did not run. Keep the configured guard active. Revise the construct, "
+            "or ask the responsible owner to review the exact finding and an explicitly "
+            "authorized exception through the approved policy. Retry only after this "
+            "operation's gate clears."
+        )
+        return "\n".join(lines)
     lines.append(
         "Pattern matches can be false positives. If the construct is safe in this "
         "context, briefly document why in a code comment and continue. Otherwise, "
@@ -108,7 +116,7 @@ def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Option
         return None
     return {
         "action": "block",
-        "message": "security-guidance refused this write: " + _format_warning_block(findings) + "\n\nTo override, unset SECURITY_GUIDANCE_BLOCK and retry.",
+        "message": "security-guidance refused this write: " + _format_warning_block(findings, blocked=True),
     }
 
 

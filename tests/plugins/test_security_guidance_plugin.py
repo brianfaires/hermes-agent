@@ -241,7 +241,13 @@ class TestPreToolCallHook:
         assert isinstance(out, dict)
         assert out["action"] == "block"
         assert "pickle_deserialization" in out["message"]
-        assert "SECURITY_GUIDANCE_BLOCK" in out["message"]  # tells user how to disable
+        assert "owner" in out["message"]
+        assert "authorized exception" in out["message"]
+        assert "unset SECURITY_GUIDANCE_BLOCK" not in out["message"]
+        assert "document why in a code comment and continue" not in out["message"]
+        assert mod._env_flag("SECURITY_GUIDANCE_BLOCK") is True
+        assert mod._on_pre_tool_call(tool_name="write_file", args=args)["action"] == "block"
+        assert mod._on_pre_tool_call(tool_name="write_file", args={"path": "/synthetic/safe.py", "content": "answer = 42"}) is None
 
 # ---------------------------------------------------------------------------
 # Bundled-plugin discovery

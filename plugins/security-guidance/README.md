@@ -71,6 +71,8 @@ plugins:
   is read by their layer 2/3 LLM prompts, not the pattern scanner. We can
   add an analogous `.hermes/security-guidance.md` once layer 2 lands.
 
+When optional blocking mode refuses a write, keep the guard active and revise the construct or route the exact finding to its responsible owner for an explicitly authorized exception. A code comment alone does not clear a blocked operation. Warning mode remains advisory.
+
 ## Limitations
 
 This is a best-effort assistive tool. Pattern matching can miss
