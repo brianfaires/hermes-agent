@@ -17,6 +17,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 
 from agent.i18n import t
+from hermes_cli.fast_all import dispatch_fast_all
 
 
 def _cp(*lines: str) -> None:
@@ -102,7 +103,10 @@ def _probe(module: str, name: str, default, *args):
 
 class CLICommandsSessionToolsMixin:
     """``/stop``, ``/agents``, ``/journey``, ``/paste``, ``/copy``, ``/image``, ``/tools``,
-    ``/profile`` handlers (moved from ``CLICommandsMixin``)."""
+    ``/profile`` handlers (moved from ``CLICommandsMixin``), plus fleet defaults."""
+
+    def _handle_fast_all_command(self, cmd: str):
+        _cp(dispatch_fast_all(_command_arg(cmd, lower=True)))
 
     # ---- /rollback chat undo --------------------------------------------------------------
     @staticmethod

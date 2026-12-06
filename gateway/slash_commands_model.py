@@ -17,6 +17,7 @@ from typing import Any, Optional
 from agent.i18n import t
 from gateway.platforms.event import MessageEvent
 from hermes_cli.config import atomic_config_write
+from hermes_cli.fast_all import dispatch_fast_all
 from utils import base_url_host_matches
 
 logger = logging.getLogger("gateway.run")  # log-record parity with gateway/run.py
@@ -1096,6 +1097,9 @@ class GatewayModelCommandsMixin:
         self._set_session_service_tier_override(session_key, tier)
         self._evict_cached_agent(session_key)
         return t("gateway.fast.session_only", label=label)
+
+    async def _handle_fast_all_command(self, event: MessageEvent) -> str:
+        return await asyncio.to_thread(dispatch_fast_all, event.get_command_args())
 
     async def _handle_fast_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /fast — the CLI Priority Processing toggle; session-scoped unless ``--global``
