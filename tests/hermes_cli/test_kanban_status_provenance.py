@@ -95,3 +95,51 @@ def test_only_matching_check_run_proves_pinned_app(status_api, app_id):
     raced = acceptance.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
     assert raced["ok"] is False
     assert raced["classification"] == "stale"
+
+
+@pytest.fixture
+def unprotected_api(monkeypatch):
+    head = "c" * 40
+    state = {"runs": []}
+
+    def api(endpoint, *, query=None, paginate=False, profile_home=None):
+        if endpoint == "graphql":
+            return {"data": {"repository": {"pullRequest": {
+                "headRefOid": head, "baseRefName": "main", "state": "MERGED",
+                "baseRef": {"branchProtectionRule": None}}}}}
+        if "/rules/branches/" in endpoint:
+            return [[]]
+        if "/check-runs" in endpoint:
+            return [{"total_count": len(state["runs"]), "check_runs": state["runs"]}]
+        if "/statuses" in endpoint:
+            return [[]]
+        if "/pulls/" in endpoint:
+            return {"head": {"sha": head}, "base": {"ref": "main"}, "state": "closed", "merged": True}
+        raise AssertionError(f"Unexpected GitHub endpoint: {endpoint}")
+
+    monkeypatch.setattr(acceptance, "_api", api)
+    return state
+
+
+def _run(run_id, name, conclusion):
+    return {"id": run_id, "name": name, "head_sha": "c" * 40, "app": {"id": 15368},
+            "status": "completed", "conclusion": conclusion,
+            "html_url": f"https://github.com/acme/repo/actions/runs/{run_id}"}
+
+
+@pytest.mark.parametrize("conclusions,ok", [
+    (["success", "success"], True),
+    (["success", "failure"], False),
+])
+def test_without_required_checks_every_head_check_must_pass(unprotected_api, conclusions, ok):
+    unprotected_api["runs"] = [_run(i, f"job-{i}", c) for i, c in enumerate(conclusions, 1)]
+    receipt = acceptance.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
+    assert receipt["required_source"] == "all_head_checks"
+    assert receipt["ok"] is ok
+    assert len(receipt["checks"]) == len(conclusions)
+
+
+def test_without_required_checks_a_head_with_no_ci_is_refused(unprotected_api):
+    receipt = acceptance.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
+    assert receipt["ok"] is False
+    assert "No CI checks ran" in receipt["detail"]
