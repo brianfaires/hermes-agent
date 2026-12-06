@@ -314,7 +314,8 @@ def _should_exclude(rel_path: Path) -> bool:
     return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
 
 
-def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None, *, verified: bool = False):
+def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None, *,
+                       verified: bool = False, skipped_links: Optional[set] = None):
     """Yield ``(abs_path, rel_path)`` for every file a full backup should hold.
 
     The one owner of the walk policy (directory pruning so os.walk never descends a multi-GB
@@ -337,11 +338,11 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             and not _in_excluded_root_dir(rel_dir / d)]
         if skipped_dirs is not None:
             skipped_dirs.update(str(rel_dir / d) for d in set(dirnames) - set(kept))
-        if verified:
-            for name in kept + filenames:
-                candidate = Path(dirpath) / name
-                if not _should_exclude(candidate.relative_to(hermes_root)) and _is_link_path(candidate):
-                    raise ValueError(f"Unsupported linked coverage member: {candidate}")
+        if skipped_links is not None:
+            # Links are skipped as in a normal backup; record them so coverage is explicit.
+            skipped_links.update(
+                (rel_dir / name).as_posix() for name in kept + filenames
+                if not _should_exclude(rel_dir / name) and _is_link_path(Path(dirpath) / name))
         # No walk may follow a junction.
         dirnames[:] = prune_backup_staging(
             Path(dirpath), [name for name in kept if not _is_link_path(Path(dirpath) / name)], reclaim=not verified)
@@ -536,9 +537,10 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     logger.info("backup phase=scan status=started")
     print(f"Scanning {display_hermes_home(hermes_root)} ...")
     skipped_dirs: set = set()
+    skipped_links: Optional[set] = set() if verified else None
     files_to_add: list[tuple[Path, Path]] = list(
-        _iter_backup_files(hermes_root, out_path, skipped_dirs, verified=verified))
-    manifest = capture_manifest(hermes_root, files_to_add, skipped_dirs) if verified else None
+        _iter_backup_files(hermes_root, out_path, skipped_dirs, verified=verified, skipped_links=skipped_links))
+    manifest = capture_manifest(hermes_root, files_to_add, skipped_dirs, skipped_links) if verified else None
     if manifest:
         files_to_add = [(src, rel) for src, rel in files_to_add if str(rel) in manifest["members"]]
     external_to_add, skipped_external = ([], []) if verified else _collect_external_entries()

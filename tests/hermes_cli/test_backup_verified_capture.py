@@ -67,6 +67,30 @@ def test_capture_manifest_and_wal_restore_without_provider(capture, tmp_path):
     assert destination.stat().st_mode & 0o777 == 0o700
 
 
+def test_ordinary_links_are_skipped_and_listed(capture, tmp_path):
+    home, args = capture
+    (home / 'plugins').mkdir()
+    (home / 'plugins' / 'AGENTS.md').write_text('docs')
+    (home / 'plugins' / 'CLAUDE.md').symlink_to('AGENTS.md')
+    (home / 'linked-dir').symlink_to(home / 'plugins', target_is_directory=True)
+    assert backup.run_backup(args)
+    with zipfile.ZipFile(args.output) as archive:
+        manifest = json.loads(archive.read('backup-manifest.json'))
+        assert 'plugins/CLAUDE.md' not in archive.namelist()
+        assert archive.read('plugins/AGENTS.md') == b'docs'
+    assert manifest['skipped_links'] == ['linked-dir', 'plugins/CLAUDE.md']
+
+
+def test_linked_required_database_refuses(capture, tmp_path):
+    home, args = capture
+    (home / 'profiles' / 'work' / 'state.db').unlink()
+    database(tmp_path / 'elsewhere.db')
+    (home / 'profiles' / 'work' / 'state.db').symlink_to(tmp_path / 'elsewhere.db')
+    with pytest.raises(ValueError, match='symlink'):
+        backup.run_backup(args)
+    assert not Path(args.output).exists()
+
+
 def test_linked_profile_refuses_coverage(capture, tmp_path):
     home, args = capture
     external = tmp_path / 'external'
