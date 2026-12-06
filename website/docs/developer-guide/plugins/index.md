@@ -2582,6 +2582,22 @@ def register(ctx):
     ctx.register_platform_handler("discord", _wire)
 ```
 
+#### Conditional Discord voice joins
+
+A Discord handler can use `await adapter.join_voice_channel(channel,
+text_channel_id=text_channel.id, source=session_source.to_dict(), only_if_disconnected=True)`
+for an automatic join that must preserve a concurrent manual connection. Supply an authorized
+voice channel and a real text source built by the adapter; the caller still owns admission policy.
+
+The optional `only_if_disconnected` flag defaults to `False`, preserving manual join/move/rebind
+behavior. When `True`, the existing per-guild lock protects the connection check: an already
+connected guild returns `False` before moving, rebinding text/source, resetting its timeout or
+changing receivers. With no connected client, normal connection and text binding proceed.
+A caller-side `is_in_voice_channel` check alone cannot provide this guarantee: a manual join may
+win the lock between that check and the join. Automatic plugins needing this contract should
+require the explicit keyword in the join signature and refuse older adapters rather than retry
+without it. Native platform listeners remain the supported event path; no callback patches are needed.
+
 ### Mid-run plugin loading: what activates now vs next session
 
 A plugin can load while the gateway (or the TUI/Desktop server) is already running: `hermes plugins
