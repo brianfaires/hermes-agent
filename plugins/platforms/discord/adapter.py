@@ -34,6 +34,7 @@ from agent.async_utils import (consume_detached_task_result as _consume_backgrou
 from agent.display import ToolPreview
 from agent.i18n import get_language, t
 from agent.retry_utils import parse_retry_after_seconds
+from plugins.platforms.discord.voice_acknowledgements import load_voice_fx_config, select_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -174,11 +175,6 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
 # Discord rejects the whole bulk sync (error 50035) when ONE description / parameter description /
 # Choice name exceeds 100 UTF-16 units, so every localized slot is cut at the cap.
 _DISCORD_APP_COMMAND_TEXT_LIMIT = 100
-
-
-def _default_voice_ack_phrases() -> list:
-    """Spoken while the agent works (``voice_fx.ack_phrases`` in config overrides them)."""
-    return [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)]
 
 
 def _t_discord(key: str, limit: int, **kwargs: Any) -> str:
@@ -3355,30 +3351,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # --- Voice channel methods (join / leave / play) ---
 
     def _load_voice_fx_config(self) -> dict[str, Any]:
-        """Read ``discord.voice_fx`` from config.yaml (not .env; off by default) with safe defaults."""
-        defaults: dict[str, Any] = {
-            "enabled": False,        # master switch for the mixer subsystem
-            "ambient_enabled": True, # idle "thinking" bed while tools run
-            "ambient_path": "",      # optional custom loop file; "" = synthesised
-            "ambient_gain": 0.18,    # idle bed loudness (0..1)
-            "duck_gain": 0.06,       # ambient loudness while speech plays
-            "speech_gain": 1.0,      # TTS / ack loudness
-            "lead_silence_ms": 200,  # silence prepended to each clip so the
-                                     # voice socket's warm-up doesn't clip the first word
-            "ack_enabled": True,     # speak a short phrase before tool calls
-            "ack_phrases": None,     # None = the localized defaults (``_default_voice_ack_phrases``)
-        }
-        try:
-            from hermes_cli.config import read_raw_config
-            cfg = read_raw_config() or {}
-            fx = ((cfg.get("discord") or {}).get("voice_fx") or {})
-            if isinstance(fx, dict):
-                for k, v in fx.items():
-                    if k in defaults and v is not None:
-                        defaults[k] = v
-        except Exception as e:
-            logger.debug("Could not load discord.voice_fx config: %s", e)
-        return defaults
+        return load_voice_fx_config(self.config.extra)
 
     def _load_discord_int_config(self, key: str, default: int, *, minimum: int = 0) -> int:
         """Read a non-secret integer from the top-level ``discord`` config."""
@@ -3501,7 +3474,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return b""
         return b"\x00" * (_voice_mixer_module().BYTES_PER_MS * lead_ms)
 
-    async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None) -> bool:
+    async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
+                                event: str = "busy", user_turn_count: int | None = None) -> bool:
         """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks."""
         if not self._voice_fx_cfg.get("ack_enabled"):
             return False
@@ -3509,9 +3483,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if mixer is None:
             return False
         if phrase is None:
-            import random
-            phrases = self._voice_fx_cfg.get("ack_phrases") or _default_voice_ack_phrases()
-            phrase = random.choice(phrases)
+            phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count,
+                                   [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)])
+            if phrase is None:
+                return False
+        # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
+        if event != "busy" and mixer.speech_active:
+            return False
+        binding = self._voice_text_channels.get(guild_id)
         import uuid as _uuid
         audio_path = os.path.join(
             tempfile.gettempdir(), "hermes_voice", f"ack_{_uuid.uuid4().hex[:12]}.mp3",
@@ -3528,7 +3507,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return False
             decode_to_pcm = _voice_mixer_module().decode_to_pcm
             pcm = await asyncio.to_thread(decode_to_pcm, actual)
-            if not pcm:
+            if (not pcm or self._voice_mixers.get(guild_id) is not mixer
+                    or self._voice_text_channels.get(guild_id) != binding
+                    or (event != "busy" and mixer.speech_active)):
                 return False
             mixer.play_speech(
                 self._lead_silence_bytes() + pcm,
@@ -3546,6 +3527,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         os.unlink(p)
                     except OSError:
                         pass
+
+    async def acknowledge_voice_join(self, guild_id: int, *, source: dict, restarted: bool = False) -> bool:
+        """Notify a successful plugin join using its admitted binding and the gateway's profile scope."""
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            return False
+        return await runner._acknowledge_voice_join(self, guild_id, source, restarted=restarted)
+
+    async def play_voice_event_ack(self, guild_id: int, event: str, *,
+                                   user_turn_count: int | None = None) -> bool:
+        """Speak a catalog event through the current mixer; caller binds the owning profile scope."""
+        return await self.play_ack_in_voice(guild_id, event=event, user_turn_count=user_turn_count)
 
     def voice_mixer_active(self, guild_id: int) -> bool:
         """True when a continuous mixer is installed for this guild."""

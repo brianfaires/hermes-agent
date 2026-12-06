@@ -140,8 +140,14 @@ class TestHandleResumeCommand:
         monkeypatch.setattr("gateway.slash_commands_session.paused_followers", count_paused)
         event = _make_event(text="/resume Earlier Work")
         runner = _make_runner(session_db=db, current_session_id="paused_session", event=event)
+        runner.session_store.load_transcript.return_value = [
+            {"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "next"}, {"role": "user", "content": "last"}]
+        ack = MagicMock()
+        monkeypatch.setattr("gateway.slash_commands_session.play_voice_event_ack", ack)
 
         reply = await runner._handle_resume_command(event)
+        ack.assert_called_once_with(runner, event.source, "session_resume", user_turn_count=3)
 
         assert "Earlier Work" in reply
         assert "2 message" in reply and "/resume paused_session" in reply

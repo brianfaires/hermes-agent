@@ -1,0 +1,109 @@
+"""Catalogs exercise real selection and native playback with offline synthesis/PCM fakes."""
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from gateway.config import PlatformConfig
+from plugins.platforms.discord import adapter as native
+from plugins.platforms.discord import voice_acknowledgements as catalog
+
+
+@pytest.mark.parametrize('event', sorted(catalog.EVENTS))
+def test_event_catalog_and_fallback(event, monkeypatch):
+    config = dict(ack_enabled=True, event_acks_enabled=True, ack_phrases=['generic'])
+    assert catalog.select_phrase(config, event, 3) == 'generic'
+    config[f'{event}_ack_phrases'] = ['specific']
+    assert catalog.select_phrase(config, event, 3) == 'specific'
+    for invalid in ('characters', [], [7], [''], ['valid', None]):
+        config[f'{event}_ack_phrases'] = invalid
+        assert catalog.select_phrase(config, event, 3) == 'generic'
+    config['ack_phrases'] = 'invalid'
+    assert catalog.select_phrase(config, event, 3, ['localized']) == 'localized'
+    assert catalog.select_phrase(config, event, 3) is None
+
+
+@pytest.mark.parametrize('count,expected', [(None, None), (0, None), (2, None), (3, 'resume')])
+def test_resume_threshold_is_strict(count, expected):
+    config = dict(ack_enabled=True, event_acks_enabled=True, ack_phrases=['resume'])
+    assert catalog.select_phrase(config, 'session_resume', count) == expected
+    config['session_resume_user_turn_threshold'] = 3
+    assert catalog.select_phrase(config, 'session_resume', 3) is None
+    assert catalog.select_phrase(config, 'session_resume', 4) == 'resume'
+    config['session_resume_user_turn_threshold'] = 'bad'
+    assert catalog.select_phrase(config, 'session_resume', 3) == 'resume'
+
+
+def test_settings_preserve_defaults_and_platform_precedence(monkeypatch):
+    monkeypatch.setattr(catalog, 'read_raw_config', lambda: {'discord': {'voice_fx': {
+        'ack_phrases': ['legacy'], 'speech_gain': 0.5}}})
+    first = catalog.load_voice_fx_config({'voice_fx': {'ack_phrases': ['first']}})
+    second = catalog.load_voice_fx_config({'voice_fx': {'ack_phrases': ['second']}})
+    legacy = catalog.load_voice_fx_config({})
+    assert [catalog.select_phrase(c, 'busy') for c in (first, second, legacy)] == ['first', 'second', 'legacy']
+    assert first['speech_gain'] == 0.5
+    assert first['enabled'] is False
+    assert catalog.select_phrase(first, 'join') is None
+    first['ack_enabled'] = False
+    assert catalog.select_phrase(first, 'busy') is None
+    assert catalog.select_phrase(second, 'unknown') is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change,plays', [('none', True), ('binding', False), ('mixer', False), ('speech', False)])
+async def test_playback_rechecks_binding_after_synthesis(tmp_path, monkeypatch, change, plays):
+    adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
+    adapter._voice_fx_cfg.update(ack_enabled=True, event_acks_enabled=True, join_ack_phrases=['joined'])
+    mixer = MagicMock(speech_active=False)
+    adapter._voice_mixers = {1: mixer}
+    adapter._voice_text_channels = {1: 10}
+    adapter._reset_voice_timeout = MagicMock()
+    adapter._lead_silence_bytes = lambda: b''
+    path = tmp_path / 'speech.mp3'
+    entered, release = asyncio.Event(), asyncio.Event()
+    spoken = []
+
+    async def run_thread(fn, *args, **kwargs):
+        if kwargs:
+            spoken.append(kwargs['text'])
+            entered.set()
+            await release.wait()
+            path.write_bytes(b'fake')
+            return json.dumps({'success': True, 'file_path': str(path)})
+        return b'pcm'
+
+    monkeypatch.setattr(native.asyncio, 'to_thread', run_thread)
+    monkeypatch.setattr(native, '_voice_mixer_module', lambda: SimpleNamespace(decode_to_pcm=lambda p: b'pcm'))
+    task = asyncio.create_task(adapter.play_voice_event_ack(1, 'join'))
+    await asyncio.wait_for(entered.wait(), 5)
+    if change == 'binding':
+        adapter._voice_text_channels[1] = 20
+    if change == 'mixer':
+        adapter._voice_mixers[1] = MagicMock(speech_active=False)
+    if change == 'speech':
+        mixer.speech_active = True
+    release.set()
+    assert await task is plays
+    assert spoken == ['joined']
+    assert mixer.play_speech.called is plays
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event,synthesizes', [('cancellation', False), ('busy', True)])
+async def test_event_ack_skips_live_speech_but_busy_keeps_layering(monkeypatch, event, synthesizes):
+    adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
+    adapter._voice_fx_cfg.update(ack_enabled=True, event_acks_enabled=True)
+    adapter._voice_mixers = {1: MagicMock(speech_active=True)}
+    adapter._voice_text_channels = {1: 10}
+    calls = []
+
+    async def run_thread(fn, *args, **kwargs):
+        calls.append(fn)
+        return json.dumps({'success': False})
+
+    monkeypatch.setattr(native.asyncio, 'to_thread', run_thread)
+    assert await adapter.play_ack_in_voice(1, event=event) is False
+    assert bool(calls) is synthesizes
