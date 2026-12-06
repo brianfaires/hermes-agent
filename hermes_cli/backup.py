@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import time
 import zipfile
@@ -314,13 +315,57 @@ def _should_exclude(rel_path: Path) -> bool:
     return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
 
 
+def _git_out(tree: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True,
+                          timeout=10, check=True, env=env, stdin=subprocess.DEVNULL).stdout
+
+
+def _github_backed_tree(tree: Path) -> Optional[dict]:
+    """Re-clone info when *tree* is a git checkout with nothing GitHub lacks, else ``None``.
+
+    Requires no modified/staged/untracked files (ignored files are regenerable), no stash, and HEAD
+    on a remote-tracking ref of a github.com remote. Local refs only: never fetches. Any git error
+    or timeout returns ``None`` so the tree is archived as before.
+    """
+    try:
+        if _git_out(tree, "status", "--porcelain", "--untracked-files=all") or _git_out(tree, "stash", "list"):
+            return None
+        urls = {}
+        for line in _git_out(tree, "config", "--get-regexp", r"^remote\..*\.url$").splitlines():
+            key, _, url = line.partition(" ")
+            urls.setdefault(key[len("remote."):-len(".url")], url)
+        containing = _git_out(tree, "for-each-ref", "--contains", "HEAD", "--format=%(refname:short)", "refs/remotes")
+        remote = next((r for r in (ref.split("/", 1)[0] for ref in containing.split())
+                       if "github.com" in urls.get(r, "")), None)
+        if remote is None:
+            return None
+        return {"url": urls[remote], "head": _git_out(tree, "rev-parse", "HEAD").strip(),
+                "branch": _git_out(tree, "rev-parse", "--abbrev-ref", "HEAD").strip()}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _tree_bytes(tree: Path) -> int:
+    total = 0
+    for dirpath, _, filenames in os.walk(tree, followlinks=False):
+        for name in filenames:
+            with suppress(OSError):
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+    return total
+
+
 def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None, *,
-                       verified: bool = False, skipped_links: Optional[set] = None):
+                       verified: bool = False, skipped_links: Optional[set] = None,
+                       skipped_git: Optional[list] = None):
     """Yield ``(abs_path, rel_path)`` for every file a full backup should hold.
 
     The one owner of the walk policy (directory pruning so os.walk never descends a multi-GB
     excluded tree, the root-only ``hermes-agent`` carve-out, root runtime trees, per-file rules),
     shared by ``hermes backup`` and the pre-update path so they can never drift.
+
+    With *skipped_git*, git checkouts below the root whose content is already on GitHub
+    (``_github_backed_tree``) are pruned and recorded there for re-cloning; profile homes never are.
     """
     if not verified:
         reclaim_backup_staging(hermes_root / _PRE_UPDATE_BACKUPS_DIR)
@@ -338,6 +383,16 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             and not _in_excluded_root_dir(rel_dir / d)]
         if skipped_dirs is not None:
             skipped_dirs.update(str(rel_dir / d) for d in set(dirnames) - set(kept))
+        if skipped_git is not None:
+            for d in list(kept):
+                tree, rel = Path(dirpath) / d, rel_dir / d
+                if (rel.parent == Path("profiles") or _is_link_path(tree)
+                        or not os.path.lexists(tree / ".git")):
+                    continue
+                info = _github_backed_tree(tree)
+                if info:
+                    kept.remove(d)
+                    skipped_git.append({"path": rel.as_posix(), **info, "bytes": _tree_bytes(tree)})
         if skipped_links is not None:
             # Links are skipped as in a normal backup; record them so coverage is explicit.
             skipped_links.update(
@@ -538,9 +593,11 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     print(f"Scanning {display_hermes_home(hermes_root)} ...")
     skipped_dirs: set = set()
     skipped_links: Optional[set] = set() if verified else None
-    files_to_add: list[tuple[Path, Path]] = list(
-        _iter_backup_files(hermes_root, out_path, skipped_dirs, verified=verified, skipped_links=skipped_links))
-    manifest = capture_manifest(hermes_root, files_to_add, skipped_dirs, skipped_links) if verified else None
+    skipped_git: list[dict] = []
+    files_to_add: list[tuple[Path, Path]] = list(_iter_backup_files(
+        hermes_root, out_path, skipped_dirs, verified=verified, skipped_links=skipped_links, skipped_git=skipped_git))
+    manifest = (capture_manifest(hermes_root, files_to_add, skipped_dirs, skipped_links, skipped_git)
+                if verified else None)
     if manifest:
         files_to_add = [(src, rel) for src, rel in files_to_add if str(rel) in manifest["members"]]
     external_to_add, skipped_external = ([], []) if verified else _collect_external_entries()
@@ -594,6 +651,11 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     if skipped_external:
         print(f"\n  Skipped {len(skipped_external)} memory-provider path(s) outside your home directory "
               "(not portable):\n" + "\n".join(f"    {p}" for p in sorted(skipped_external)[:10]))
+    if skipped_git:
+        print(f"\n  Skipped {len(skipped_git)} git checkout(s) already on GitHub "
+              f"({_format_size(sum(t['bytes'] for t in skipped_git))}); re-clone to restore:\n"
+              + "\n".join(f"    {t['path']}/  {t['url']} {t['branch']}@{t['head'][:12]}"
+                          for t in sorted(skipped_git, key=lambda t: t["path"])))
     if skipped_dirs:
         print("\n  Excluded directories:\n" + "\n".join(f"    {d}/" for d in sorted(skipped_dirs)))
     if errors:
