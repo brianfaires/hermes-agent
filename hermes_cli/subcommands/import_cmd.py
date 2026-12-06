@@ -25,4 +25,9 @@ def build_import_cmd_parser(subparsers, *, cmd_import: Callable) -> None:
         help="With --keep-host: every messaging bot the backup runs (Telegram, Discord, ...) arrives "
         "switched off, token and settings kept, so the computer it came from keeps answering. Turn "
         "each on on the Messaging page. The Desktop transfer passes it; an undo does not")
+    import_parser.add_argument(
+        "--verify-only", action="store_true",
+        help="Validate and extract a verified capture without activating it; requires --destination")
+    import_parser.add_argument(
+        "--destination", help="New private directory for --verify-only, outside the active Hermes root")
     import_parser.set_defaults(func=cmd_import)

@@ -1987,6 +1987,8 @@ def cmd_backup(args):
     from hermes_cli import backup
 
     if getattr(args, "quick", False):
+        if getattr(args, "verified_capture", False):
+            raise SystemExit("--verified-capture cannot be combined with --quick")
         backup.run_quick_backup(args)
     elif not backup.run_backup(args):
         raise SystemExit(1)  # archive written but incomplete: never shell-success for a timer
