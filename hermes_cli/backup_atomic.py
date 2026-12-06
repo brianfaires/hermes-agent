@@ -90,7 +90,7 @@ def publish_private_tree(staging_dir: Path, final_dir: Path) -> None:
 
 
 @contextmanager
-def _atomic_output_path(final_path: Path, publish_path: Optional[Callable[[], Optional[Path]]] = None):
+def _atomic_output_path(final_path: Path, publish_path: Optional[Callable[[], Optional[Path]]] = None, *, reclaim: bool = True):
     """Yield a hidden sibling path and publish it only after a clean close.
 
     ``publish_path`` picks the destination at publish time (default ``final_path``) so a caller
@@ -102,7 +102,7 @@ def _atomic_output_path(final_path: Path, publish_path: Optional[Callable[[], Op
     leaves a published archive whose tail (the central directory and the last members) reads as
     zeros, and it may already have replaced the previous good backup of the same name.
     """
-    with staged_backup_file(final_path.parent, "archive.partial") as partial_path:
+    with staged_backup_file(final_path.parent, "archive.partial", reclaim=reclaim) as partial_path:
         # Archives carry credentials: create the partial owner-only before any byte is written so
         # neither it nor the published file ever has umask-derived group/other bits. O_EXCL refuses
         # a file or symlink planted in the staging directory; the writer reopens and truncates

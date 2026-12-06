@@ -139,7 +139,7 @@ def warn_legacy_backup_file(path: Path) -> None:
         )
 
 
-def prune_backup_staging(directory: Path, names: list[str]) -> list[str]:
+def prune_backup_staging(directory: Path, names: list[str], *, reclaim: bool = True) -> list[str]:
     """Prune owned stages from a backup walk, reclaiming inactive ones as found.
 
     Discovering them during the existing walk also handles a retry that selects
@@ -149,18 +149,20 @@ def prune_backup_staging(directory: Path, names: list[str]) -> list[str]:
     for name in names:
         stage = directory / name
         if is_backup_staging(stage):
-            _reclaim_one(stage)
+            if reclaim:
+                _reclaim_one(stage)
         else:
             kept.append(name)
     return kept
 
 
 @contextmanager
-def staged_backup_file(directory: Path, name: str) -> Generator[Path]:
+def staged_backup_file(directory: Path, name: str, *, reclaim: bool = True) -> Generator[Path]:
     """Stage on the destination filesystem, retaining ownership through publication."""
     if name not in {"archive.partial", "snapshot.db"}:
         raise ValueError(f"unsupported backup staging payload: {name}")
-    reclaim_backup_staging(directory)
+    if reclaim:
+        reclaim_backup_staging(directory)
     with unwind_on_termination():
         stage = directory / f"{_PREFIX}{uuid.uuid4().hex}"
         remove_shell = True

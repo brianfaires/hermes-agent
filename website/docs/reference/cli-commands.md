@@ -1152,6 +1152,7 @@ Create a zip archive of your Hermes configuration, skills, sessions, and data. T
 | `-q`, `--quick` | Quick snapshot: only critical state files (config.yaml, state.db, .env, auth, cron jobs). Much faster than a full backup. |
 | `-l`, `--label <name>` | Label for the snapshot (only used with `--quick`). |
 | `-k`, `--keep <N>` | After a full backup, delete older `hermes-backup-*.zip` files in the output directory beyond the newest N (default 3; `0` keeps everything). Custom-named zips are never touched. |
+| `--verified-capture` | Strict full backup for automation (e.g. an encrypted off-site copy). Fails unless the root and every named profile contain `state.db` (and the root `shared-state.db`), snapshots every SQLite file whatever its name, skips symlinks as a normal backup does but lists them in the manifest (and fails if a required database or profile is a link), skips external memory providers and leaves other backups' staging alone. Adds a `backup-manifest.json` listing members and databases. Requires `--output <new file>` and `--keep 0`; not with `--quick`. Check it with `hermes import --verify-only`. |
 
 The backup uses SQLite's `backup()` API for safe copying, so it works correctly even when Hermes is running (WAL-mode safe).
 
@@ -1228,6 +1229,7 @@ Restore a previously created Hermes backup into your Hermes home directory. All 
 | `-f`, `--force` | Skip the existing-installation confirmation prompt. |
 | `--keep-host` | Replace this agent with the backup but keep what its host set up (a Hermes Cloud agent's Nous Portal sign-in and platform settings). Takes a full backup of this agent first: the undo point. See below. |
 | `--messaging-off` | With `--keep-host`: every messaging bot the backup would run arrives switched off, with its token and settings. See below. |
+| `--verify-only --destination <new dir>` | Check a `--verified-capture` archive without restoring it: validates every member against its manifest, extracts into the new private directory (which must not exist and must be outside the Hermes home) and runs a SQLite integrity check on every database. Touches nothing else: no profile aliases, memory providers or gateway restart. Exits non-zero on any mismatch and removes the destination. |
 
 :::warning
 Stop the gateway before importing to avoid conflicts with running processes. `--keep-host` inside the Docker image (Hermes Cloud) pauses and restarts the gateway itself.

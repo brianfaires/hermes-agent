@@ -25,7 +25,7 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import normalize_archive_parts
 from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
-from hermes_cli.backup_integrity import verify_sqlite_integrity
+from hermes_cli.backup_integrity import capture_manifest, verify_isolated_archive, verify_sqlite_integrity
 from hermes_cli.backup_sqlite import _safe_copy_db
 from hermes_cli.backup_staging import prune_backup_staging, reclaim_backup_staging, staged_backup_file, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
@@ -314,15 +314,22 @@ def _should_exclude(rel_path: Path) -> bool:
     return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
 
 
-def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None):
+def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None, *,
+                       verified: bool = False, skipped_links: Optional[set] = None):
     """Yield ``(abs_path, rel_path)`` for every file a full backup should hold.
 
     The one owner of the walk policy (directory pruning so os.walk never descends a multi-GB
     excluded tree, the root-only ``hermes-agent`` carve-out, root runtime trees, per-file rules),
     shared by ``hermes backup`` and the pre-update path so they can never drift.
     """
-    reclaim_backup_staging(hermes_root / _PRE_UPDATE_BACKUPS_DIR)
-    for dirpath, dirnames, filenames in os.walk(hermes_root, followlinks=False):
+    if not verified:
+        reclaim_backup_staging(hermes_root / _PRE_UPDATE_BACKUPS_DIR)
+
+    def walk_error(error):
+        raise error
+
+    for dirpath, dirnames, filenames in os.walk(
+            hermes_root, followlinks=False, onerror=walk_error if verified else None):
         rel_dir = Path(dirpath).relative_to(hermes_root)
         is_root = rel_dir == Path(".")
         kept = [
@@ -331,9 +338,14 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             and not _in_excluded_root_dir(rel_dir / d)]
         if skipped_dirs is not None:
             skipped_dirs.update(str(rel_dir / d) for d in set(dirnames) - set(kept))
+        if skipped_links is not None:
+            # Links are skipped as in a normal backup; record them so coverage is explicit.
+            skipped_links.update(
+                (rel_dir / name).as_posix() for name in kept + filenames
+                if not _should_exclude(rel_dir / name) and _is_link_path(Path(dirpath) / name))
         # No walk may follow a junction.
         dirnames[:] = prune_backup_staging(
-            Path(dirpath), [name for name in kept if not _is_link_path(Path(dirpath) / name)])
+            Path(dirpath), [name for name in kept if not _is_link_path(Path(dirpath) / name)], reclaim=not verified)
         for fname in filenames:
             rel = rel_dir / fname
             fpath = hermes_root / rel
@@ -407,7 +419,7 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
 
 def _write_zip_entries(
     zf: zipfile.ZipFile, files_to_add: list[tuple[Path, Path]], out_path: Path,
-    *, on_db_failure, on_error, on_progress, track_bytes: bool) -> int:
+    *, on_db_failure, on_error, on_progress, track_bytes: bool, sqlite_paths: Optional[set[str]] = None) -> int:
     """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived.
 
     ``on_db_failure(rel_path)`` runs when a SQLite snapshot fails (may raise to abort);
@@ -417,7 +429,7 @@ def _write_zip_entries(
     total_bytes = 0
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
         try:
-            if abs_path.suffix == ".db":
+            if abs_path.suffix == ".db" or str(rel_path) in (sqlite_paths or ()):
                 size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path)
                 if size is None:
                     on_db_failure(rel_path)
@@ -515,13 +527,23 @@ def run_backup(args) -> bool:
 
 def _run_backup_locked(args, hermes_root: Path) -> bool:
     """Write a full backup while the cross-process backup slot is held."""
+    verified = getattr(args, "verified_capture", False)
+    if verified and (not args.output or getattr(args, "keep", None) != 0):
+        raise ValueError("--verified-capture requires --output and --keep 0")
     out_path = _resolve_backup_output_path(args.output)
+    if verified and out_path.exists():
+        raise ValueError("Verified capture requires a new output file")
     scan_started = time.monotonic()
     logger.info("backup phase=scan status=started")
     print(f"Scanning {display_hermes_home(hermes_root)} ...")
     skipped_dirs: set = set()
-    files_to_add: list[tuple[Path, Path]] = list(_iter_backup_files(hermes_root, out_path, skipped_dirs))
-    external_to_add, skipped_external = _collect_external_entries()
+    skipped_links: Optional[set] = set() if verified else None
+    files_to_add: list[tuple[Path, Path]] = list(
+        _iter_backup_files(hermes_root, out_path, skipped_dirs, verified=verified, skipped_links=skipped_links))
+    manifest = capture_manifest(hermes_root, files_to_add, skipped_dirs, skipped_links) if verified else None
+    if manifest:
+        files_to_add = [(src, rel) for src, rel in files_to_add if str(rel) in manifest["members"]]
+    external_to_add, skipped_external = ([], []) if verified else _collect_external_entries()
     if not files_to_add and not external_to_add:
         logger.info("backup phase=scan status=empty duration_ms=%.1f", (time.monotonic() - scan_started) * 1000)
         print("No files to back up.")
@@ -539,12 +561,17 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         print(f"  {i}/{file_count} files ...")
         logger.info("backup phase=archive status=progress completed=%d total=%d", i, file_count)
 
-    with _atomic_output_path(out_path) as archive_path, zipfile.ZipFile(
+    with _atomic_output_path(out_path, reclaim=not verified) as archive_path, zipfile.ZipFile(
             archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         total_bytes = _write_zip_entries(
-            zf, files_to_add, out_path, on_progress=_progress, track_bytes=True,
+            zf, files_to_add, archive_path if verified else out_path, on_progress=_progress, track_bytes=True,
+            sqlite_paths=set(manifest["databases"]) if manifest else None,
             on_db_failure=lambda rel: errors.append(f"{rel}: SQLite safe copy failed"),
             on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"))
+        if manifest:
+            if errors:
+                raise ValueError("Verified capture incomplete: " + "; ".join(errors))
+            zf.writestr("backup-manifest.json", json.dumps(manifest, sort_keys=True))
         # External memory-provider state never includes ``.db`` files in practice, so no
         # SQLite snapshot is needed; _write_zip_file still drops a failed partial member.
         for abs_path, arcname in external_to_add:
@@ -636,6 +663,10 @@ def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
 
 def run_import(args) -> Optional[int]:
     """Restore a Hermes backup; return 1 on damaged archives or incomplete restores."""
+    if getattr(args, "verify_only", False):
+        return verify_isolated_archive(args, get_default_hermes_root())
+    if getattr(args, "destination", None):
+        raise ValueError("--destination requires --verify-only")
     require_file_tooling("`hermes import`")
     zip_path = Path(args.zipfile).expanduser().resolve()
 

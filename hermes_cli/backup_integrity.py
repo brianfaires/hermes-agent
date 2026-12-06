@@ -3,7 +3,12 @@
 A store file is verified by its store admin, any other database here.
 """
 
+import json
+import os
+import shutil
 import sqlite3
+import stat
+import zipfile
 from pathlib import Path
 from typing import Optional
 
@@ -11,9 +16,10 @@ from persistence.core.admin import AdminUnsupported
 from persistence_assembly import open_store_admin
 from sqlite_support import read_only_db_uri
 
-from hermes_cli.backup_restore import _is_store_file
+from hermes_cli.archive_safe import normalize_archive_parts
+from hermes_cli.backup_restore import _extract_member_atomically, _is_store_file, _validate_backup_zip
 from hermes_cli.backup_sqlite import _close_quietly
-from hermes_cli.sqlite_safe_read import connect_tracked, read_header_bytes_preopen
+from hermes_cli.sqlite_safe_read import connect_tracked, has_live_connection, read_header_bytes_preopen
 
 
 def _query_ro_sqlite(path: Path, fn):
@@ -93,3 +99,131 @@ def verify_sqlite_integrity(
             return _done("integrity check passed", valid=True, size=size)
         return _done(f"integrity check failed: {'; '.join(rows[:5])}", size=size)
     return _done("header check passed", valid=True, size=size)
+
+
+def _sqlite_member(path: Path) -> bool:
+    # Reading/closing a raw descriptor can drop this process's SQLite locks.
+    if path.suffix in {".db", ".sqlite"} or has_live_connection(path):
+        return True
+    header = read_header_bytes_preopen(path, length=16)
+    if header is None:
+        raise ValueError(f"Cannot classify coverage member: {path}")
+    return header == _SQLITE_HEADER
+
+
+def _required_members(homes: list[str]) -> set[str]:
+    return {str(Path(home) / "state.db") for home in homes} | {"shared-state.db"}
+
+
+def capture_manifest(root: Path, files: list[tuple[Path, Path]], excluded: set, links: set = frozenset()) -> dict:
+    """Require native root/named-home coverage before publishing a strict capture.
+
+    Native profile metadata resolves custom roots via HERMES_HOME; named homes are
+    children of profiles/. Linked homes have no portable mapping and are refused.
+    Include marker-less directories too: losing a DB must not erase its obligation.
+    """
+    if any(p.is_symlink() for p in (root, *root.parents)):
+        raise ValueError(f"Unsupported linked coverage root: {root}")
+    homes = ["."]
+    profiles = root / "profiles"
+    if profiles.exists():
+        for home in sorted(profiles.iterdir()):
+            if home.name.startswith("."):
+                continue
+            if home.is_symlink() or not home.is_dir():
+                raise ValueError(f"Unsupported profile coverage: {home}")
+            homes.append(home.relative_to(root).as_posix())
+    members = {rel.as_posix() for _, rel in files}
+    linked = _required_members(homes) & set(links)
+    if linked:
+        raise ValueError("Required database is a symlink: " + ", ".join(sorted(linked)))
+    missing = _required_members(homes) - members
+    if missing:
+        raise ValueError("Missing required database coverage: " + ", ".join(sorted(missing)))
+    if "backup-manifest.json" in members:
+        raise ValueError("Reserved capture member: backup-manifest.json")
+    databases = {rel.as_posix() for src, rel in files
+                 if not rel.name.endswith(("-wal", "-shm", "-journal")) and _sqlite_member(src)}
+    sidecars = {db + suffix for db in databases for suffix in ("-wal", "-shm", "-journal")}
+    return {"version": 1, "homes": homes, "required": sorted(_required_members(homes)),
+            "members": sorted(members - sidecars), "databases": sorted(databases),
+            "excluded_directories": sorted(excluded), "skipped_links": sorted(links), "excluded_sidecars": sorted(members & sidecars),
+            "external_memory": "not collected"}
+
+
+def _verification_members(zf: zipfile.ZipFile) -> tuple[dict, list[str]]:
+    ok, reason = _validate_backup_zip(zf)
+    if not ok:
+        raise ValueError(reason)
+    members = []
+    seen = set()
+    for info in zf.infolist():
+        parts = normalize_archive_parts(info.filename)
+        canonical = "/".join(parts)
+        mode = info.external_attr >> 16
+        if (info.is_dir() or canonical != info.filename or canonical.casefold() in seen
+                or parts[0] == "_external" or stat.S_ISLNK(mode)
+                or (stat.S_IFMT(mode) and not stat.S_ISREG(mode))):
+            raise ValueError(f"Unsupported verification member: {info.filename}")
+        seen.add(canonical.casefold())
+        members.append(canonical)
+    if zf.testzip() is not None:
+        raise ValueError("Archive CRC verification failed")
+    manifest = json.loads(zf.read("backup-manifest.json"))
+    if not isinstance(manifest, dict) or manifest.get("version") != 1:
+        raise ValueError("Unsupported capture manifest")
+    homes = manifest.get("homes")
+    if (not isinstance(homes, list) or "." not in homes
+            or any(not isinstance(h, str) or (h != "." and
+                   (len(normalize_archive_parts(h)) != 2 or not h.startswith("profiles/"))) for h in homes)):
+        raise ValueError("Invalid required home coverage")
+    declared = manifest.get("members", [])
+    required = _required_members(homes)
+    if (set(declared) != set(members) - {"backup-manifest.json"}
+            or set(manifest.get("required", [])) != required or not required <= set(declared)
+            or not required <= set(manifest.get("databases", []))
+            or not set(manifest.get("databases", [])) <= set(declared)):
+        raise ValueError("Incomplete capture coverage manifest")
+    # A manifest cannot hide a named home that the archive itself contains.
+    archived_homes = {"/".join(n.split("/")[:2]) for n in declared if n.startswith("profiles/")}
+    if not archived_homes <= set(homes):
+        raise ValueError("Undeclared profile coverage")
+    return manifest, members
+
+
+def verify_isolated_archive(args, active_root: Path) -> int:
+    """Extract into a newly owned directory; never invoke normal restore lifecycle hooks."""
+    if not getattr(args, "destination", None) or any(
+            getattr(args, name, False) for name in ("force", "keep_host", "messaging_off")):
+        raise ValueError("--verify-only requires --destination and cannot use normal import options")
+    destination = Path(args.destination).expanduser().absolute()
+    if any(p.is_symlink() for p in (destination, *destination.parents)):
+        raise ValueError("Verification destination cannot use symlinks")
+    root = active_root.resolve()
+    if destination.exists() or destination.is_relative_to(root) or root.is_relative_to(destination):
+        raise ValueError("Verification requires a new destination outside the active Hermes root")
+    with zipfile.ZipFile(Path(args.zipfile).expanduser()) as zf:
+        manifest, members = _verification_members(zf)
+        destination.mkdir(mode=0o700)  # no parents=True: never create an unowned parent tree
+        try:
+            for member in members:
+                target = destination / member
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                _extract_member_atomically(zf, member, target, new_file_mode=0o600)
+            for path in destination.rglob("*"):
+                if path.is_dir():
+                    os.chmod(path, 0o700)
+                elif path.name != "backup-manifest.json" and _sqlite_member(path):
+                    rel = path.relative_to(destination).as_posix()
+                    if rel not in manifest["databases"]:
+                        raise ValueError(f"Undeclared database: {rel}")
+                    result = verify_sqlite_integrity(path, max_bytes=0)
+                    if not result["valid"]:
+                        raise ValueError(f"Database verification failed: {rel}: {result['message']}")
+            if any(not (destination / db).is_file() for db in manifest["databases"]):
+                raise ValueError("Missing declared database")
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
+    print(f"Verified inert restore: {destination}")
+    return 0
