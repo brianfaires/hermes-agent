@@ -149,10 +149,29 @@ def _diagnostics(kb, conn, tid, args):
     return kt._ok(tasks=rows, truncated=len(tasks) > limit, limit=limit)
 
 
+def _adopt_checkout(kb, conn, tid, args):
+    """Bind an existing linked checkout to a worktree card: custody, path, branch."""
+    from pathlib import Path
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db_workspace as ws
+    kt._check(kb.get_task(conn, tid).workspace_kind == "worktree",
+              "only a worktree task can adopt a checkout")
+    path = Path(args["path"]).expanduser()
+    kt._check(path.is_absolute() and path.exists() and ws._is_linked_worktree_checkout(path),
+              "path must be an existing linked git checkout (absolute)")
+    branch = ws._git_current_branch(path)
+    kt._check(branch, "checkout has no current branch; switch it to a branch first")
+    record = ws.adopt_checkout(conn, tid, path)
+    ws.set_workspace_path(conn, tid, record.path)
+    ws.set_branch_name(conn, tid, branch)
+    return _landed(kb, conn, tid, checkout=asdict(record))
+
+
 _HANDLERS = {
     "kanban_edit": _edit, "kanban_assign": _assign, "kanban_promote": _promote,
     "kanban_archive": _archive, "kanban_notify_subscribe": _subscribe,
     "kanban_specify": _specify, "kanban_diagnostics": _diagnostics,
+    "kanban_adopt_checkout": _adopt_checkout,
 }
 for _name, _handler in _HANDLERS.items():
     registry.register(name=_name, toolset="kanban", schema=SCHEMAS[_name],
