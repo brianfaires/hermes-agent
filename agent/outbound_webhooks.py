@@ -72,9 +72,9 @@ class WebhookTarget(_ToolMatcherMixin):
 def register_from_config(cfg: Optional[dict[str, Any]]) -> list[WebhookTarget]:
     """Register every configured outbound webhook on the plugin manager.  Malformed ``hooks.outbound``
     means zero targets — never raises.  Returns the targets that ended up wired (deduplicated)."""
-    from agent.safe_worker_policy import safe_worker_enabled
+    from agent.safe_worker_policy import automatic_integrations_disabled
 
-    if safe_worker_enabled():
+    if automatic_integrations_disabled():
         return []
     if not isinstance(cfg, dict):
         return []
@@ -225,9 +225,9 @@ def _make_callback(event: str, target: WebhookTarget):
     """Build the notify-only closure ``invoke_hook()`` calls per firing."""
 
     def _callback(**kwargs: Any) -> None:
-        from agent.safe_worker_policy import safe_worker_enabled
+        from agent.safe_worker_policy import automatic_integrations_disabled
 
-        if safe_worker_enabled():
+        if automatic_integrations_disabled():
             return
         if event in _TOOL_SCOPED_EVENTS and not target.matches_tool(kwargs.get("tool_name")):
             return

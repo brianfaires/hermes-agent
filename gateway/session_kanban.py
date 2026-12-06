@@ -19,7 +19,7 @@ def build_kanban_policy(connection, params, config):
         raise AuthorityRefusal('permission_denied')
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
-    if (set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
+    if (set(params) - {'review_policy'} not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
             or any(not isinstance(params[k], str) or not params[k] for k in ('board', 'task_id', 'claim_lock'))
             or type(params['run_id']) is not int):
         raise AuthorityRefusal('invalid_params')
@@ -54,12 +54,20 @@ def build_kanban_policy(connection, params, config):
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
-        max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
+        max_runtime_seconds=task.max_runtime_seconds, accept_hooks='review_policy' not in params)
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
-    return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
-                   request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
+    if 'review_policy' in params:
+        request['review_policy'] = params['review_policy']
+    policy = replace(policy, review_worker='review_policy' in params, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
+                   request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context))
+    from agent.safe_worker_policy import review_worker_binding
+    try:
+        review_worker_binding(asdict(policy))
+    except (TypeError, ValueError, KeyError) as exc:
+        raise AuthorityRefusal('invalid_params', field='review_policy') from exc
+    return policy, private
 
 
 def kanban_launch_policy(task, cwd, config, private=None):
@@ -106,7 +114,8 @@ async def run_task(connection, params):
     if saved is not None:
         policy = restore_policy(saved.policy)
         context = json.loads(policy.kanban_json or '{}')
-        if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
+        if (not connection.native_owner or set(params) - {'review_policy'} not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
+                or ('review_policy' in params) != policy.review_worker
                 or any(params[k] != context.get(k) for k in params)):
             raise AuthorityRefusal('permission_denied')
         from gateway.session_local_recovery import restore_local_session
@@ -138,9 +147,12 @@ async def run_task(connection, params):
                 task = kb.get_task(conn, params['task_id'])
                 if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
                     raise AuthorityRefusal('stale_kanban_claim')
+                from agent.safe_worker_policy import review_policy_receipt
+                effective = review_policy_receipt(asdict(policy), session_id=ref.session_id, request_id=request_id)
                 kb._append_event(conn, task.id, 'owner_admitted',
                     {'db': owner_db, 'session_id': ref.session_id,
-                     'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
+                     'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process()),
+                     **({'review_policy': effective} if effective is not None else {})},
                     run_id=task.current_run_id)
     from gateway.session_runtime_workers import tracked_write
     await tracked_write(authority, admit_claim)

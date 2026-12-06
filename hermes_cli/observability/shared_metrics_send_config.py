@@ -51,6 +51,9 @@ def resolve_send_config(config: dict | None) -> SendConfig:
     have to re-check the combination.
     """
     global _warned_send_without_collection
+    from agent.safe_worker_policy import restricted_review_enabled
+    if restricted_review_enabled():
+        return SendConfig(enabled=False, send=False, endpoint=DEFAULT_ENDPOINT)
 
     raw = config if isinstance(config, dict) else {}
     telemetry = raw.get("telemetry")
