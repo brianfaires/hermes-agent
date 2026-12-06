@@ -19,6 +19,10 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      viewer_exit_diagnostic:
+        description: 't_611b0a48 only: observe viewer-test shutdown; never CI qualification.'
+        type: boolean
+        default: false
       full_qualification:
         description: 'Opt into the existing broad CI, including desktop, other operating systems and packaging.'
         type: boolean
@@ -75,7 +79,7 @@ jobs:
   # release/full_qualification still selects the original workflow below.
   headless-tests:
     name: Headless Ubuntu tests
-    if: github.repository == 'brianfaires/hermes-agent' && inputs.release != true && inputs.full_qualification != true
+    if: inputs.viewer_exit_diagnostic == true || (github.repository == 'brianfaires/hermes-agent' && inputs.release != true && inputs.full_qualification != true)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -83,11 +87,26 @@ jobs:
       matrix:
         # ``fork`` runs only the test files the fork adds or changes against its upstream base
         # (scripts/ci/fork-upstream-base): fork breakage reports in minutes, beside the full slices.
-        slice: [fork, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        slice: ${{ fromJSON(inputs.viewer_exit_diagnostic == true && '["viewer-exit-diagnostic"]' || '["fork", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]') }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          fetch-depth: ${{ inputs.viewer_exit_diagnostic == true && 2 || 1 }}
+      - name: Bind diagnostic to the approved parent and two-file delta
+        if: inputs.viewer_exit_diagnostic == true
+        env:
+          DIAGNOSTIC_ROUTE_ALLOWED: ${{ github.repository == 'brianfaires/hermes-agent' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ang/spoken-summaries/t_83950226' && inputs.release != true && inputs.full_qualification != true && !inputs.commit }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          test "$DIAGNOSTIC_ROUTE_ALLOWED" = true
+          test "$(git rev-parse HEAD)" = "$DISPATCH_SHA"
+          test "$(git show -s --format=%P HEAD)" = eebf6599347e5c0799a1123329a5a26023472651
+          expected=$'.github/workflows/ci.yaml\ntests/gateway/test_active_list_viewer_requests.py'
+          test "$(git diff --name-only --no-renames HEAD^ HEAD)" = "$expected"
+          test "$(git diff --diff-filter=M --name-only HEAD^ HEAD)" = "$expected"
+          test -z "$(git status --porcelain)"
+          mkdir .viewer-exit-diagnostic
       - uses: ./.github/actions/setup-pm
         with:
           # pnpm (and with it PM's Node) for the tests that drive scripts/build/node-deps.mjs.
@@ -99,6 +118,7 @@ jobs:
         # timeout to 3x its last healthy duration. Refresh: scripts/ci/refresh_test_durations.py <run-id>.
         run: cp scripts/ci/test_durations.json test_durations.json
       - name: Run the headless Ubuntu suite
+        if: inputs.viewer_exit_diagnostic != true
         # The runner's default single retry stays on: a file that passes only on retry is
         # reported FLAKY in the summary instead of failing the run.
         env:
@@ -116,6 +136,94 @@ jobs:
           else
             HERMES_TEST_SLICE="$SLICE/14" scripts/run_tests.sh "${exclusions[@]}" -j 4 --file-timeout 600 -q
           fi
+      - name: Observe the single viewer-test invocation
+        if: inputs.viewer_exit_diagnostic == true
+        env:
+          PYTHON_CPU_COUNT: '4'
+        run: |
+          # This observer is a sibling of the runner, outside pytest's process group.
+          # Only numeric stat fields, wait channels and matching pipe fd/modes are retained.
+          python3 - <<'PY' > .viewer-exit-diagnostic/observer-errors.log 2>&1 &
+          import json
+          import time
+          from pathlib import Path
+
+          root = Path('.viewer-exit-diagnostic')
+
+          def status(path):
+              fields = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+              return dict(state=fields[0], ppid=int(fields[1]), pgrp=int(fields[2]),
+                          starttime=int(fields[19]), wchan=(path / 'wchan').read_text().strip())
+
+          def sample(identity):
+              leader = Path('/proc') / str(identity['pid'])
+              result = {'time': time.time(), 'leader': 'absent', 'holders': [], 'unreadable': 0}
+              try:
+                  current = status(leader)
+                  result['leader'] = current
+                  result['same_leader'] = current['starttime'] == identity['starttime']
+              except OSError:
+                  result['unreadable'] += 1
+              pipes = set(identity['pipes'].values())
+              for proc in Path('/proc').glob('[0-9]*'):
+                  held = []
+                  for fd in (proc / 'fd').glob('[0-9]*'):
+                      try:
+                          if str(fd.readlink()) in pipes:
+                              flags = next(line.split()[1] for line in
+                                           (proc / 'fdinfo' / fd.name).read_text().splitlines()
+                                           if line.startswith('flags:'))
+                              held.append({'fd': int(fd.name),
+                                           'access_mode': int(flags, 8) & 3})
+                      except OSError:
+                          result['unreadable'] += 1
+                  if not held:
+                      continue
+                  try:
+                      entry = {'pid': int(proc.name), 'fds': held, **status(proc), 'threads': []}
+                      for task in (proc / 'task').glob('[0-9]*'):
+                          try:
+                              entry['threads'].append({'tid': int(task.name), **status(task)})
+                          except OSError:
+                              result['unreadable'] += 1
+                      result['holders'].append(entry)
+                  except OSError:
+                      result['unreadable'] += 1
+              return result
+
+          with (root / 'processes.jsonl').open('a', buffering=1) as output:
+              while True:
+                  identity_path = root / 'identity.json'
+                  if identity_path.exists():
+                      output.write(json.dumps(sample(json.loads(identity_path.read_text()))) + '\n')
+                  else:
+                      output.write(json.dumps({'time': time.time(), 'identity': 'not-published'}) + '\n')
+                  done = (root / 'runner-complete').exists()
+                  if done:
+                      break
+                  time.sleep(10)
+          PY
+          observer=$!
+          set +e
+          scripts/run_tests.sh tests/gateway/test_active_list_viewer_requests.py -j 1 --file-retries 0 --file-timeout 600 -q 2>&1 | tee .viewer-exit-diagnostic/canonical-output.log
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > .viewer-exit-diagnostic/runner-complete
+          observer_status=0
+          wait "$observer" || observer_status=$?
+          # Never mask a runner failure; auxiliary capture failures also fail visibly.
+          if [ "${statuses[0]}" -ne 0 ]; then exit "${statuses[0]}"; fi
+          if [ "${statuses[1]}" -ne 0 ]; then exit "${statuses[1]}"; fi
+          exit "$observer_status"
+      - name: Retain viewer exit diagnostic evidence
+        if: always() && inputs.viewer_exit_diagnostic == true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: viewer-exit-diagnostic
+          path: .viewer-exit-diagnostic/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
 
   # ─────────────────────────────────────────────────────────────────────
   # detect: run the classifier once. Every downstream job reads its outputs
@@ -129,7 +237,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   detect:
     name: Detect affected areas
-    if: github.repository != 'brianfaires/hermes-agent' || inputs.release == true || inputs.full_qualification == true
+    if: inputs.viewer_exit_diagnostic != true && (github.repository != 'brianfaires/hermes-agent' || inputs.release == true || inputs.full_qualification == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -435,6 +543,11 @@ jobs:
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}
     steps:
+      - name: Diagnostic is never required CI qualification
+        if: inputs.viewer_exit_diagnostic == true
+        run: |
+          echo '::error::Single-file observation only; required CI remains unqualified.'
+          exit 1
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit || github.sha }}
