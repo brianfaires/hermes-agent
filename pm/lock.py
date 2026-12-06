@@ -78,9 +78,9 @@ class StaleLockRow(RuntimeError):
 class Lockfile:
     """Snapshot of lock.json with conflict-checked publication of changed pins."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, strict: bool = False):
         self.path = Path(path).resolve()
-        self._packages = _read(self.path)["packages"]
+        self._packages = _read(self.path, strict=strict)["packages"]
         self._base = deepcopy(self._packages)
         self._touched: set[str] = set()
 

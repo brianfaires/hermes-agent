@@ -25,6 +25,10 @@
 # republishes launchers or shell config. Progress goes to stderr.
 hermes_sync() {
     local repo="$1" test_environment="${2:---test-environment}"
+    if [ "${__HERMES_EXISTING_ONLY:-}" = 1 ]; then
+        echo "existing-only activation forbids environment sync" >&2
+        return 1
+    fi
     (
         unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
         bash "$repo/setup-hermes.sh" --runtime-only "$test_environment"
@@ -49,15 +53,21 @@ hermes_bootstrap_python() {
     return 1
 }
 
-# hermes_compose_env REPO DIALECT: print the environment of the installed state
+# hermes_compose_env REPO DIALECT [--existing-only]: print the environment of the installed state
 # as a script for a shell of DIALECT (`sh` or `fish`).
 hermes_compose_env() {
     local repo="$1" dialect="$2" python script
+    shift 2
+    if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --existing-only ]; }; then
+        echo "usage: hermes_compose_env REPO DIALECT [--existing-only]" >&2
+        return 2
+    fi
+    if [ "${__HERMES_EXISTING_ONLY:-}" = 1 ]; then set -- --existing-only; fi
     python="$(hermes_bootstrap_python "$repo")" || {
         echo "no bootstrap Python found; run setup-hermes.sh" >&2
         return 1
     }
-    script="$(PYTHONHOME= PYTHONPATH="$repo" "$python" -m pm.environments --format "$dialect")" &&
+    script="$(PYTHONHOME= PYTHONPATH="$repo" "$python" -B -m pm.environments --format "$dialect" "$@")" &&
         [ -n "$script" ] || {
         echo "could not read pm env (run ./setup-hermes.sh first)" >&2
         return 1
@@ -118,6 +128,10 @@ hermes_activation_current() {
 hermes_ensure_env() {
     local repo="$1" script
     hermes_activation_current "$repo" && return 0
+    if [ "${__HERMES_EXISTING_ONLY:-}" = 1 ]; then
+        echo "existing-only activation is missing or stale; environment sync refused" >&2
+        return 1
+    fi
     if [ -n "${HERMES_NO_SYNC:-}" ]; then
         echo "This checkout's Hermes dev environment is missing or stale, and HERMES_NO_SYNC forbids setting one up here." >&2
         echo "Set it up with \`source ./activate\`, or run the lint yourself and commit with --no-verify." >&2
