@@ -1187,6 +1187,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
 
     # External memory provider plugin (one at a time, alongside built-in): memory.provider.
     agent._memory_manager = None
+    from agent.safe_worker_policy import restricted_review_enabled
+    skip_memory = skip_memory or restricted_review_enabled()
     if memory_manager is not None and not skip_memory:
         # A caller that rebuilds the agent per turn (gateway api_server) hands back the session's
         # already-initialized manager: providers keep their prefetch/retain state across turns instead
@@ -1736,9 +1738,9 @@ def _resolve_context_length(agent, _agent_cfg, base_url):
 def _select_context_engine(_agent_cfg):
     """Config-driven context engine: ``context.engine`` → plugins/context_engine/<name>/ →
     general plugin system → None (built-in ContextCompressor)."""
-    from agent.safe_worker_policy import safe_worker_enabled
+    from agent.safe_worker_policy import automatic_integrations_disabled
 
-    if safe_worker_enabled():
+    if automatic_integrations_disabled():
         return None
     _engine_name = "compressor"
     with suppress(Exception):

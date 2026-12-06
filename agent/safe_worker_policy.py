@@ -12,6 +12,7 @@ no reset exists; helper threads see the same immutable snapshot.
 from dataclasses import dataclass
 import json
 import os
+import re
 import sys
 from threading import Lock
 
@@ -22,6 +23,7 @@ class _SafeWorkerPolicy:
     safe_mode: bool
     ignore_user_config: bool
     config_json: str
+    restricted_review: bool = False
 
 
 _policy: _SafeWorkerPolicy | None = None
@@ -42,14 +44,14 @@ def _bind_safe_worker_policy(*, safe_mode: bool, ignore_user_config: bool,
     return _bind(safe_mode, True, config)
 
 
-def _bind_worker_config(config: dict) -> _SafeWorkerPolicy:
+def _bind_worker_config(config: dict, *, restricted_review: bool = False) -> _SafeWorkerPolicy:
     """An ordinary managed worker's frozen session config: every config reader returns it (the
     session never follows later profile edits), while plugins, MCP, hooks and providers load as
     usual — ``safe_worker_enabled()`` stays False. Same one-shot, pre-import rules as bypass."""
-    return _bind(False, False, config)
+    return _bind(False, False, config, restricted_review=restricted_review)
 
 
-def _bind(safe_mode: bool, ignore_user_config: bool, config: dict) -> _SafeWorkerPolicy:
+def _bind(safe_mode: bool, ignore_user_config: bool, config: dict, *, restricted_review: bool = False) -> _SafeWorkerPolicy:
     global _policy
     if type(config) is not dict:
         raise TypeError("worker config must be a JSON object")
@@ -59,7 +61,7 @@ def _bind(safe_mode: bool, ignore_user_config: bool, config: dict) -> _SafeWorke
             raise RuntimeError("worker policy is already bound")
         if _RUNTIME_IMPORTS.intersection(sys.modules):
             raise RuntimeError("worker policy must bind before runtime imports")
-        _policy = _SafeWorkerPolicy(os.getpid(), safe_mode, ignore_user_config, serialized)
+        _policy = _SafeWorkerPolicy(os.getpid(), safe_mode, ignore_user_config, serialized, restricted_review)
         return _policy
 
 
@@ -78,3 +80,84 @@ def worker_config_snapshot() -> dict | None:
     """Return detached explicit config; None means the ordinary loader owns it."""
     policy = _current_policy()
     return json.loads(policy.config_json) if policy is not None else None
+
+
+def restricted_review_enabled() -> bool:
+    policy = _current_policy()
+    return policy is not None and policy.restricted_review
+
+
+def automatic_integrations_disabled() -> bool:
+    """Safe workers and restricted reviewers never start automatic plugin integrations."""
+    return safe_worker_enabled() or restricted_review_enabled()
+
+
+def review_worker_binding(policy: dict) -> dict | None:
+    """Validate the owner's durable Kanban restriction before importing any runtime modules.
+
+    No inference from a skill name, task prose, environment variable or mutable profile config.
+    The duplicate request marker makes missing/changed restored bindings fail closed.
+    """
+    request = json.loads(policy.get('request_json') or '{}')
+    context = json.loads(policy.get('kanban_json') or '{}')
+    if not isinstance(request, dict) or not isinstance(context, dict):
+        raise ValueError('invalid_review_worker_binding')
+    present = 'review_policy' in request or 'review_policy' in context
+    restricted = policy.get('review_worker', False)
+    if type(restricted) is not bool or present != restricted:
+        raise ValueError('invalid_review_worker_binding')
+    if not restricted:
+        return None
+    spec = context.get('review_policy')
+    if (not isinstance(spec, dict) or set(spec) != {'version', 'source_revision', 'provider', 'model'}
+            or spec != request.get('review_policy') or type(spec['version']) is not int or spec['version'] != 1):
+        raise ValueError('invalid_review_worker_binding')
+    if (not isinstance(spec['source_revision'], str)
+            or re.fullmatch(r'[0-9a-f]{40}', spec['source_revision']) is None
+            or any(not isinstance(spec[k], str) or not spec[k].strip() for k in ('provider', 'model'))):
+        raise ValueError('invalid_review_worker_binding')
+    _check_review_identity(policy, request, context)
+    _check_review_route(policy, request, spec)
+    return spec
+
+
+def _check_review_identity(policy, request, context):
+    if (policy['source'] != 'kanban' or policy['platform'] != 'cli'
+            or any(context.get(k) != request.get(k) for k in ('board', 'task_id', 'run_id'))
+            or any(not isinstance(context.get(k), str) or not context[k] for k in ('board', 'task_id'))
+            or type(context.get('run_id')) is not int or context['run_id'] < 1
+            or context.get('accept_hooks') is not False):
+        raise ValueError('invalid_review_worker_identity')
+
+
+def _check_review_route(policy, request, spec):
+    config = json.loads(policy['config_json'])
+    if not isinstance(config, dict) or not isinstance(config.get('model'), dict):
+        raise ValueError('invalid_review_worker_config')
+    routing = config.get('smart_model_routing') or {}
+    construct = request.get('construct_v1') or {}
+    if not isinstance(routing, dict) or not isinstance(construct, dict):
+        raise ValueError('invalid_review_worker_config')
+    if (policy.get('safe_mode') or policy.get('ignore_user_config')
+            or request.get('follow_profile_config') or config.get('follow_adopted')
+            or request.get('accept_hooks') or policy.get('editor_mcp_json')
+            or construct.get('fallback_model')
+            or config.get('fallback_providers') or config.get('fallback_model')
+            or routing.get('enabled')
+            or policy['model'] != spec['model']
+            or (config.get('model') or {}).get('provider') != spec['provider']):
+        raise ValueError('conflicting_review_worker_policy')
+
+
+def review_policy_receipt(policy, *, session_id, request_id):
+    """Allowlisted owner-derived effective policy, never a bootstrap/config projection."""
+    spec = review_worker_binding(policy)
+    if spec is None:
+        return None
+    context = json.loads(policy['kanban_json'])
+    return {'task_id': context['task_id'], 'run_id': context['run_id'],
+            'session_id': session_id, 'request_id': request_id,
+            'source_revision': spec['source_revision'],
+            'external_memory_disabled': True, 'mcp_disabled': True,
+            'hooks_disabled': True, 'telemetry_disabled': True,
+            'provenance': 'native-owner/frozen-review-policy-v1'}

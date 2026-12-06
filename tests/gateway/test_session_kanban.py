@@ -8,7 +8,8 @@ import pytest
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
-def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("restricted", [False, True])
+def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch, restricted):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
@@ -33,6 +34,9 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
     connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(tmp_path)), actor=actor, native_owner=True)
     params = dict(board='owned', task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+    if restricted:
+        params['review_policy'] = {'version': 1, 'source_revision': 'a' * 40,
+                                   'provider': 'custom', 'model': 'loop-model'}
     from gateway.session_kanban import build_kanban_policy
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal', 'file']},
               'agent': {'coding_context': 'focus'}}  # the worktree must not collapse a worker into the coding posture
@@ -44,7 +48,8 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     assert context['task_id'] == task.id and context['run_id'] == task.current_run_id
     assert context['board'] == 'owned' and context['claim_lock'] == task.claim_lock
     assert context['skills'] == ['owned-skill'] and context['goal_mode'] and context['goal_max_turns'] == 3
-    assert context['accept_hooks'] is True and 'Goal criteria' in context['goal_text']
+    assert context['accept_hooks'] is (not restricted) and 'Goal criteria' in context['goal_text']
+    assert policy.review_worker is restricted
     for changed in ({'run_id': task.current_run_id + 1}, {'board': 'foreign'}, {'claim_lock': 'forged'}, {'cwd': '/tmp'}):
         with pytest.raises(AuthorityRefusal):
             build_kanban_policy(connection, params | changed, config)

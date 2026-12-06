@@ -276,9 +276,9 @@ def _hook_specs(cfg: Optional[dict[str, Any]]) -> tuple[Optional[list[ShellHookS
     """``(specs, complete)``: the configured hooks, or ``None`` when this process must run none
     (safe worker, safe mode, no config) — the one guard every registrar and the consent path share;
     ``complete`` is False when a configured entry was dropped as malformed."""
-    from agent.safe_worker_policy import safe_worker_enabled
+    from agent.safe_worker_policy import automatic_integrations_disabled
     from utils import env_var_enabled
-    if safe_worker_enabled() or not isinstance(cfg, dict):
+    if automatic_integrations_disabled() or not isinstance(cfg, dict):
         return None, True
     if env_var_enabled("HERMES_SAFE_MODE"):  # hooks are user customizations too — fire zero user-configured code
         logger.info("HERMES_SAFE_MODE=1 — shell-hook registration skipped")
@@ -544,11 +544,11 @@ def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]
     """Build the closure that ``invoke_hook()`` will call per firing."""
 
     def _callback(**kwargs: Any) -> Optional[dict[str, Any]]:
-        from agent.safe_worker_policy import safe_worker_enabled
+        from agent.safe_worker_policy import automatic_integrations_disabled
         from tools.hosted_tool_policy import host_feature_enabled
 
         # A hosted scope's events carry the tenant's payload; a shell hook is a process on this host.
-        if safe_worker_enabled() or not host_feature_enabled("shell_hooks"):
+        if automatic_integrations_disabled() or not host_feature_enabled("shell_hooks"):
             return None
         if spec.event in _TOOL_EVENTS and not spec.matches_tool(kwargs.get("tool_name")):
             return None

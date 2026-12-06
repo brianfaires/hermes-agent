@@ -25,7 +25,7 @@ def _fallback_chain(authority, policy):
     """The chain ``_build_fresh_agent`` gives an in-process turn. Ordinary sessions keep the
     profile refresh semantics (re-read per turn, last-known-good per home); a config-only session
     takes its frozen explicit snapshot (never the profile); safe mode carries none."""
-    if policy.safe_mode:
+    if policy.safe_mode or policy.review_worker:
         return None
     if policy.ignore_user_config:
         from hermes_cli.fallback_config import get_fallback_chain

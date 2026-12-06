@@ -550,8 +550,8 @@ def _log_summary(prefix: str, names, **lazy) -> None:
 def register_mcp_servers(servers: dict[str, dict]) -> list[str]:
     """Connect ``{name: config}`` servers and register their tools; idempotent for connected
     names, ``enabled: false`` skipped without disconnecting. Returns every MCP tool name."""
-    from agent.safe_worker_policy import safe_worker_enabled
-    if safe_worker_enabled():
+    from agent.safe_worker_policy import automatic_integrations_disabled
+    if automatic_integrations_disabled():
         # A troubleshooting worker never spawns MCP processes; nor may it borrow tools
         # another caller already connected in this process.
         return []
@@ -620,8 +620,8 @@ def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[st
     list simply don't match); ``None`` spawns every configured server. Used by
     ``hermes -z -t <toolsets>`` to skip cold-starting servers the caller doesn't need (10-60s
     each); it only affects which servers start, not which names ``-t`` validation can see."""
-    from agent.safe_worker_policy import safe_worker_enabled
-    if safe_worker_enabled():
+    from agent.safe_worker_policy import automatic_integrations_disabled
+    if automatic_integrations_disabled():
         return []
     with _owner_secret_scope():
         servers = _config._load_mcp_config()

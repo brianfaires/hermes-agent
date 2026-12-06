@@ -1364,6 +1364,9 @@ def _reconcile_store_consent(store: SharedMetricsStore, send_enabled: bool) -> N
 
 def enabled() -> bool:
     """Return the shared-metrics policy for the active Hermes profile."""
+    from agent.safe_worker_policy import restricted_review_enabled
+    if restricted_review_enabled():
+        return False
     profile_key = relay_runtime.current_profile_key()
     try:
         config: Any = _raw_config()
@@ -1399,7 +1402,8 @@ def _reconcile_send_consent_once() -> None:
     fully-disabled user would be the wrong behaviour change.
     """
     global _consent_reconcile_done
-    if _consent_reconcile_done:
+    from agent.safe_worker_policy import restricted_review_enabled
+    if restricted_review_enabled() or _consent_reconcile_done:
         return
     _consent_reconcile_done = True
     try:

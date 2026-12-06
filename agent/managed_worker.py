@@ -136,10 +136,14 @@ def bind_worker_policy(frame):
     server definitions included). Ordinary sessions keep plugins, MCP and hooks; bypass sessions
     also bind the safe / ignore-user-config policy.
     """
+    from agent.safe_worker_policy import review_worker_binding
+    restricted = review_worker_binding(frame['policy']) is not None
+    if restricted and (frame['safe_mode'] or frame['ignore_user_config']):
+        raise ValueError('conflicting_review_worker_policy')
     config = json.loads(frame['policy']['config_json'])
     if not frame['ignore_user_config']:
         from agent.safe_worker_policy import _bind_worker_config
-        _bind_worker_config(config)
+        _bind_worker_config(config, restricted_review=restricted)
         return
     from agent.safe_worker_policy import _bind_safe_worker_policy
     _bind_safe_worker_policy(safe_mode=frame['safe_mode'], ignore_user_config=True, config=config)
@@ -363,6 +367,9 @@ def discover_profile_mcp(policy):
     """The owner's MCP registry never crosses into this fresh interpreter; connect the profile's
     configured servers here, filtered to the frozen toolset selection, before tool discovery snapshots
     agent.tools. Safe mode keeps its deliberate no-MCP policy (discover_mcp_tools returns [])."""
+    from agent.safe_worker_policy import automatic_integrations_disabled
+    if automatic_integrations_disabled():
+        return
     from tools.mcp_oauth import suppress_interactive_oauth
     from tools.mcp_tool_discovery import discover_mcp_tools
     with suppress_interactive_oauth():

@@ -144,6 +144,7 @@ class LocalSessionPolicy:
     config_secret_ref: str | None = None
     editor_mcp_json: str | None = None
     kanban_json: str | None = None
+    review_worker: bool = False
     # Troubleshooting isolation is derived by the owner at creation and frozen with the
     # route; safe_mode always implies ignore_user_config (normalized once in build_policy).
     safe_mode: bool = False
@@ -846,7 +847,7 @@ def register_worker_hooks(policy):
     config with the launch's consent (a Kanban attempt always consents), as the classic one-shot
     CLI registered both at startup. Bypass sessions register nothing (the safe policy also
     refuses inside both registrars)."""
-    if policy.ignore_user_config:
+    if policy.ignore_user_config or policy.review_worker:
         return
     kanban = json.loads(policy.kanban_json or 'null') or {}
     accept = json.loads(policy.request_json).get('accept_hooks') is True or kanban.get('accept_hooks') is True
@@ -1119,6 +1120,9 @@ def restore_policy(data):
     """
     try:
         policy = _stored_policy(data)
+        from dataclasses import asdict
+        from agent.safe_worker_policy import review_worker_binding
+        review_worker_binding(asdict(policy))
         _check_stored_surface(policy)
         if not isinstance(policy.cwd, str) or not _stored_cwd_is_absolute(policy.cwd):
             raise _policy_refused('cwd', 'the stored working directory is missing or not absolute')

@@ -142,3 +142,23 @@ So lane authors don't have to reimplement these:
 - [Kanban overview](./kanban) — the user-facing intro.
 - [Kanban tutorial](./kanban-tutorial) — walkthrough with the dashboard open.
 - [`KANBAN_GUIDANCE`](https://github.com/NousResearch/hermes-agent/blob/main/agent/prompt_builder.py) — the worker + orchestrator lifecycle injected into every kanban worker's system prompt.
+
+
+## Restricted review workers
+
+A trusted native owner can add `review_policy` to `kanban.run` (alongside board, task, run and
+claim lock) to start a review worker with automatic non-inference traffic off:
+
+```json
+{"version": 1, "source_revision": "<40-hex commit>", "provider": "custom", "model": "review-model"}
+```
+
+The card must already resolve to that provider and model; fallback chains, smart routing, hook
+consent, editor MCP and safe/config-only mode are refused. The child binds the restriction before
+runtime imports and skips external memory, plugin/context-engine discovery, MCP, shell/outbound
+hooks and shared metrics. Native tools, skills and profile identity stay. Restores and retries keep
+the restriction. The `owner_admitted` event carries a small `review_policy` receipt (ids, revision,
+restriction flags) — a policy record, not proof of what the reviewer read.
+
+Limits: this covers the fresh child only. It is not an egress sandbox: deliberate tool calls and the
+owner's own background traffic are unaffected. The dispatcher never adds `review_policy` on its own.
