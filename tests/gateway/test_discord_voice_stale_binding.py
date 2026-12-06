@@ -25,6 +25,7 @@ import pytest
 from gateway.config import PlatformConfig
 from gateway.platforms.base import SessionSource
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_voice import GatewayVoiceMixin
 from plugins.platforms.discord.adapter import DiscordAdapter, VoiceReceiver
 
 _GUILD, _USER = 1, 42
@@ -88,8 +89,9 @@ def _fall_silent(receiver: VoiceReceiver) -> None:
 
 async def _voice_join_from(adapter: DiscordAdapter, chat_id: str, tmp_path: Path) -> None:
     """``/voice join`` through the gateway handler while the bot is already in the voice channel."""
-    from gateway.run import GatewayRunner
-    runner = object.__new__(GatewayRunner)
+    runner = GatewayVoiceMixin()
+    runner._delivery_adapter_for = MagicMock(return_value=adapter)
+    runner._adapter_profile_for_source = MagicMock(return_value=None)
     runner.adapters, runner._voice_mode = {}, {}
     runner._VOICE_MODE_PATH = tmp_path / "gateway_voice_mode.json"
     runner._session_db, runner.session_store = None, MagicMock()
@@ -213,3 +215,70 @@ async def test_a_programmatic_join_while_connected_applies_the_requested_binding
     assert adapter._voice_sources.get(_GUILD) == bound_source
     _fall_silent(receiver)
     assert await _transcribed_pcm(adapter, lambda: _one_poll(adapter, receiver)) == (len(reaching), reaching)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conditional", [True, False], ids=["conditional", "default"])
+@pytest.mark.parametrize("target_id", [900, 901], ids=["same-channel", "other-channel"])
+async def test_join_waiting_for_manual_connection_preserves_its_binding(conditional, target_id):
+    """Manual connect wins the guild lock after the automatic caller saw no connection."""
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fake"))
+    adapter._client = MagicMock()
+    adapter._voice_fx_cfg = {"enabled": False}
+    adapter._reset_voice_timeout = MagicMock()
+    adapter._voice_listen_loop = AsyncMock()
+    adapter.discard_pending_voice_input = MagicMock()
+    started, release = asyncio.Event(), asyncio.Event()
+    vc = _ConnectedVoiceClient(900)
+
+    async def connect(_channel):
+        started.set()
+        await release.wait()
+        return vc
+
+    adapter._connect_voice_channel = AsyncMock(side_effect=connect)
+    manual_channel = SimpleNamespace(id=900, guild=SimpleNamespace(id=_GUILD))
+    target = SimpleNamespace(id=target_id, guild=manual_channel.guild)
+    with patch("plugins.platforms.discord.adapter.DISCORD_AVAILABLE", True), \
+         patch("plugins.platforms.discord.adapter.VoiceReceiver"):
+        manual = asyncio.create_task(adapter.join_voice_channel(
+            manual_channel, text_channel_id=700, source={"chat_id": "700"}))
+        await started.wait()
+        assert not adapter.is_in_voice_channel(_GUILD)
+        options = {"only_if_disconnected": True} if conditional else {}
+        automatic = asyncio.create_task(adapter.join_voice_channel(
+            target, text_channel_id=800, source={"chat_id": "800"}, **options))
+        try:
+            await asyncio.sleep(0)  # allow the second caller to reach the held guild lock
+            release.set()
+            assert await manual is True
+            assert await automatic is (not conditional)
+        finally:
+            release.set()
+            await asyncio.gather(manual, automatic, return_exceptions=True)
+            await asyncio.gather(*adapter._voice_listen_tasks.values())
+    assert adapter._connect_voice_channel.await_count == 1
+    assert vc.move_to.await_count == (not conditional and target_id != 900)
+    assert adapter._voice_text_channels[_GUILD] == (700 if conditional else 800)
+    assert adapter._voice_sources[_GUILD] == {"chat_id": "700" if conditional else "800"}
+    assert adapter._reset_voice_timeout.call_count == (1 if conditional else 2)
+    assert adapter.discard_pending_voice_input.call_count == (0 if conditional else 1)
+
+
+@pytest.mark.asyncio
+async def test_conditional_join_when_disconnected_binds_native_receiver():
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fake"))
+    adapter._client = MagicMock()
+    adapter._voice_fx_cfg = {"enabled": False}
+    adapter._reset_voice_timeout = MagicMock()
+    adapter._voice_listen_loop = AsyncMock()
+    adapter._connect_voice_channel = AsyncMock(return_value=_ConnectedVoiceClient(900))
+    channel = SimpleNamespace(id=900, guild=SimpleNamespace(id=_GUILD))
+    with patch("plugins.platforms.discord.adapter.DISCORD_AVAILABLE", True), \
+         patch("plugins.platforms.discord.adapter.VoiceReceiver") as receiver:
+        assert await adapter.join_voice_channel(
+            channel, text_channel_id=700, source={"chat_id": "700"}, only_if_disconnected=True)
+        receiver.return_value.start.assert_called_once()
+        await asyncio.gather(*adapter._voice_listen_tasks.values())
+    assert adapter._voice_text_channels[_GUILD] == 700
+    assert adapter._voice_sources[_GUILD] == {"chat_id": "700"}

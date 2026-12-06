@@ -3552,15 +3552,17 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         mixers = getattr(self, "_voice_mixers", None)
         return bool(mixers) and mixers.get(guild_id) is not None
 
-    async def join_voice_channel(self, channel, *, text_channel_id: int | None = None, source: dict | None = None) -> bool:
-        """Join a voice channel; returns True on success. ``text_channel_id`` stores the
-        transcription-routing binding so programmatic joins work without ``/voice join``."""
+    async def join_voice_channel(self, channel, *, text_channel_id: int | None = None, source: dict | None = None,
+                                 only_if_disconnected: bool = False) -> bool:
+        """Join and bind transcription routing; optionally refuse an existing connection atomically."""
         if not self._client or not DISCORD_AVAILABLE:
             return False
         guild_id = channel.guild.id
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
             existing = self._voice_clients.get(guild_id)
             if existing and existing.is_connected():
+                if only_if_disconnected:
+                    return False
                 if existing.channel.id != channel.id:
                     await existing.move_to(channel)
                 self._reset_voice_timeout(guild_id)
