@@ -785,3 +785,39 @@ download stays HTTPS-only.
 - **Interrupted dependency install:** startup requests the same PM repair before dependency activation. Automatic attempts are bounded; `pm repair` retries explicitly. A failed repair preserves the previous selection and its retry marker.
 - **Damaged Python executable or application source:** repair or reinstall through the package owner. PM cannot run without those files. Signed payload files are never modified by dependency repair.
 - **Unknown package or extra:** use the declared name. `pm install` takes package names, not Python extra names or pip specifications.
+
+### Compose an existing environment without repair
+
+For a source checkout that already has a current application and test environment,
+use the native shell helpers without running `activate` (which provisions):
+
+```bash
+source scripts/_activation.sh
+if exports="$(hermes_compose_env "$PWD" sh --existing-only)"; then
+    hermes_apply_env "$exports"
+fi
+```
+
+`python -B -m pm.environments --format sh --existing-only` is the equivalent
+composer entry point; `--format fish` and `--format json` also work. Use an
+already-installed bootstrap interpreter. The composer verifies this checkout's
+activation stamps, committed application generation and selected test interpreter.
+It reads package records strictly, disables executable-bit repair, and refuses an
+unusable recorded tool instead of silently dropping its environment. Optional tools
+with no recorded installation remain absent. Failure emits no partial exports and
+creates no corrupt-state sidecar. Ordinary composition keeps its existing behavior.
+
+Successful strict composition carries the internal `__HERMES_EXISTING_ONLY`
+sentinel and disables Python bytecode writes. Normal shell helpers refuse sync
+under that policy. The normal Ruff resolver honors it too: it tries installed
+executables, including the checkout-selected test environment, and requires the
+exact `pyproject.toml` pin. Missing or wrong-version tools fail before invoking
+`uvx`; no cached environment is constructed. Ruff can also be requested directly:
+
+```bash
+python -B -m scripts.code_health.ruff_runner --existing-only check example.py
+```
+
+This restricts these composition and tool-resolution paths. It is not a filesystem
+or network sandbox and does not suppress side effects of arbitrary programs run
+from the resulting shell. It neither installs missing tools nor bypasses hooks.

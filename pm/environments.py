@@ -588,13 +588,34 @@ def inherited_path() -> str:
     return os.environ.get("PATH", "") if _inherited_path is None else _inherited_path
 
 
-def activation_environment(project_root: Path) -> dict[str, str]:
+def _require_current_activation(project_root: Path) -> None:
+    """The same checkout/input stamps the shell guard checks, without publishing a sentinel."""
+    stamps = activation_inputs_dir(project_root)
+    try:
+        current = (
+            (stamps / ".project-root").read_text(encoding="utf-8") == str(project_root.resolve())
+            and (stamps / ".test-environment").is_file()
+            and all((project_root / name).stat().st_mtime_ns == (stamps / name).stat().st_mtime_ns
+                    for name in ACTIVATION_INPUTS)
+        )
+    except OSError:
+        current = False
+    if not current:
+        raise RuntimeError("existing-only activation requires current checkout input stamps")
+
+
+def activation_environment(project_root: Path, *, existing_only: bool = False) -> dict[str, str]:
     """Read the installed PM environment; do not provision or switch imports."""
     from pm.install import env_for
     from pm.registry import all_packages
 
-    env = env_for(*all_packages())
+    if existing_only:
+        _require_current_activation(project_root)
+    env = env_for(*all_packages(), existing_only=True) if existing_only else env_for(*all_packages())
     environment = committed_venv(project_root)
+    if existing_only and (environment is None or not site_packages(environment).is_dir()
+                          or not os.access(venv_python(environment), os.X_OK)):
+        raise RuntimeError("existing-only activation requires a usable committed environment")
     env.pop("PYTHONHOME", None)
     env.pop("VIRTUAL_ENV", None)
     # Nothing committed: the child's own hermes_bootstrap decides (a bare store Python refuses),
@@ -612,8 +633,14 @@ def activation_environment(project_root: Path) -> dict[str, str]:
     from pm.testenv import testenv_python
 
     test_python = testenv_python(project_root)
+    if existing_only and (test_python is None or not os.access(test_python, os.X_OK)):
+        raise RuntimeError("existing-only activation requires a usable selected test environment")
     if test_python is not None:
         env["__HERMES_TEST_PYTHON"] = str(test_python)
+    # Internal shell policy, inherited by normal hooks and their tool resolver.
+    env["__HERMES_EXISTING_ONLY"] = "1" if existing_only else ""
+    if existing_only:
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -653,8 +680,10 @@ def shell_exports(env: dict[str, str], dialect: str) -> str:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Print the composed activation environment.")
     parser.add_argument("--format", choices=["json", *_SHELL_DIALECTS], default="json")
+    parser.add_argument("--existing-only", action="store_true",
+                        help="refuse repair or missing/stale activation state before emitting exports")
     options = parser.parse_args(argv)
-    env = activation_environment(Path(__file__).resolve().parents[1])
+    env = activation_environment(Path(__file__).resolve().parents[1], existing_only=options.existing_only)
     print(json.dumps(env) if options.format == "json" else shell_exports(env, options.format))
 
 

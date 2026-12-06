@@ -670,10 +670,14 @@ def ensure(
     return Runner(name, env_for(name, base_env=base_env))
 
 
-def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
+def env_for(*names: str, base_env: Optional[dict] = None, existing_only: bool = False) -> dict[str, str]:
     """Composed env of already-installed packages only. Never installs,
-    never raises on missing packages — they contribute nothing."""
-    lockfile = _lockfile()
+    never raises on missing packages by default. ``existing_only`` refuses unusable
+    recorded tools without repairing executable modes or corrupt state files;
+    uninstalled optional tools still contribute nothing."""
+    lockfile = Lockfile(paths.lockfile_path(), strict=True) if existing_only else _lockfile()
+    roots = tuple(dict.fromkeys((paths.store_root(), paths.writable_store_root())))
+    recorded = {root: Facts(root / "facts.json", strict=True) for root in roots} if existing_only else None
     target = current_target()
     known = []
     for name in names:
@@ -689,10 +693,15 @@ def env_for(*names: str, base_env: Optional[dict] = None) -> dict[str, str]:
     for package in walk(known):
         if package.internal:
             continue
-        location = _installed_location(package, lockfile, target)
+        location = _installed_location(package, lockfile, target, heal=not existing_only,
+                                       roots=roots, root_facts=recorded)
         if location:
             facts, store = location
             diffs.append(facts.env_for(package.name, store.root))
+        elif (recorded is not None and not isinstance(package, StatePackage)
+              and (any(facts.get(package.name) is not None for facts in recorded.values())
+                   or (not package.is_optional(target) and package.missing_reason(target) is None))):
+            raise InstallError(package.name, "existing-only composition requires a usable recorded tool")
     return compose_env(diffs, base=base_env)
 
 
