@@ -88,6 +88,10 @@ def _rmtree_force(path: str) -> None:
             pass
     shutil.rmtree(path, onerror=_chmod_retry)
 
+def _scratch_dir_name() -> str:
+    return "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
+
+
 def _runner_scratch_root() -> str:
     """Per-run temp roots live on DISK, never the system temp dir: a full-suite run writes
     gigabytes of tmp_path fixtures and /tmp is RAM-backed tmpfs on many Linux hosts. /var/tmp is
@@ -101,7 +105,7 @@ def _runner_scratch_root() -> str:
     later makedirs/mkdtemp here fail with EPERM for every other user on the host, with no way
     back that does not need root. Keying by uid means no run is blocked by another's leftovers.
     """
-    name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
+    name = _scratch_dir_name()
     if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
         root = os.path.join(tempfile.gettempdir(), name)
     else:
@@ -109,6 +113,38 @@ def _runner_scratch_root() -> str:
     os.makedirs(root, exist_ok=True)
     return root
 
+
+
+def _preflight_scratch_root(base: Path, checkout: Path) -> str:
+    """Probe the selected per-user child; never sweep the supplied base itself."""
+    selected = base / _scratch_dir_name()
+    resolved = selected
+    try:
+        if not base.is_absolute():
+            raise ValueError("scratch base must be absolute")
+        resolved_base = base.resolve()
+        resolved = selected.resolve()
+        if resolved_base == checkout or not resolved_base.is_relative_to(checkout):
+            raise ValueError(f"scratch base must resolve below checkout {checkout}")
+        if resolved != resolved_base / selected.name:
+            raise ValueError("per-user scratch directory must not be a symlink")
+        resolved.mkdir(parents=True, exist_ok=True)
+        if hasattr(os, "getuid") and resolved.stat().st_uid != os.getuid():
+            raise ValueError("per-user scratch directory is not owned by the runner user")
+        payload = b"hermes-test-scratch\x00\n"
+        with tempfile.NamedTemporaryFile(prefix="preflight-", dir=resolved) as probe:
+            probe.write(payload)
+            probe.seek(0)
+            if probe.read() != payload:
+                raise OSError("scratch probe readback did not match")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(
+            f"error: test scratch preflight rejected {str(selected)!r} "
+            f"(resolved: {str(resolved)!r}): {exc}"
+        ) from None
+    # Keep stdout machine-readable for --generate-slices.
+    print(f"  test scratch preflight passed: {str(resolved)!r}", file=sys.stderr, flush=True)
+    return str(resolved)
 
 
 # Default test discovery roots.
@@ -555,6 +591,8 @@ def _run_one_file(
     repo_root: Path,
     file_timeout: float,
     retries: int = 0,
+    *,
+    scratch_root: str | None = None,
 ) -> tuple[Path, int, str, dict[str, int], float]:
     """Run ``python -m pytest <file> <pytest_args>`` in a fresh subprocess.
 
@@ -589,7 +627,7 @@ def _run_one_file(
     bound a pathologically slow or hung file as a whole.
     """
     file, rc, output, summary, subproc_wall = _run_one_file_once(
-        file, pytest_args, repo_root, file_timeout
+        file, pytest_args, repo_root, file_timeout, scratch_root=scratch_root
     )
     attempt = 0
     # A worker killed by signal (OOM, SIGKILL) or the file timeout is a runaway, not a flake:
@@ -600,7 +638,7 @@ def _run_one_file(
         attempt += 1
         first_output = output
         file, rc, output, summary, subproc_wall2 = _run_one_file_once(
-            file, pytest_args, repo_root, file_timeout
+            file, pytest_args, repo_root, file_timeout, scratch_root=scratch_root
         )
         subproc_wall += subproc_wall2
         if rc == 0:
@@ -628,6 +666,8 @@ def _run_one_file_once(
     pytest_args: list[str],
     repo_root: Path,
     file_timeout: float,
+    *,
+    scratch_root: str | None = None,
 ) -> tuple[Path, int, str, dict[str, int], float]:
     """Single attempt of a per-file pytest subprocess (see _run_one_file)."""
 
@@ -648,14 +688,16 @@ def _run_one_file_once(
     # One root for each subprocess removes the shared directory that the race
     # needs. The parent deletes the root after the attempt.
     env = os.environ.copy()
-    temproot = tempfile.mkdtemp(prefix="r-", dir=_runner_scratch_root())
+    if scratch_root is None:
+        scratch_root = _runner_scratch_root()
+    temproot = tempfile.mkdtemp(prefix="r-", dir=scratch_root)
     env["PYTEST_DEBUG_TEMPROOT"] = temproot
     # Every tempfile.* call inside the test process lands in the same per-run root, so the
     # parent's cleanup of ``temproot`` removes them too instead of leaving them in /tmp.
     env["TMPDIR"] = temproot
 
     subproc_start = time.monotonic()
-    proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())
+    proc, pgid = start_pytest(file, pytest_args, repo_root, env, scratch_root)
 
     try:
         output, _ = proc.communicate(timeout=file_timeout)
@@ -1242,6 +1284,10 @@ def _summary_notes(
 
 def main() -> int:
     _make_stdio_glyph_safe()
+    repo_root = Path(__file__).resolve().parent.parent
+    scratch_base = os.environ.get("HERMES_TEST_SCRATCH_ROOT")
+    # Probe before argument validation can load pytest and its entry-point plugins.
+    scratch_root = _preflight_scratch_root(Path(scratch_base), repo_root) if scratch_base else None
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1494,8 +1540,6 @@ def main() -> int:
             print(f"error: --slice must be I/N (e.g. 1/4), got: {slice_raw!r}", file=sys.stderr)
             sys.exit(2)
 
-    repo_root = Path(__file__).resolve().parent.parent
-
     files, roots = _select_files(args, pytest_passthrough, repo_root)
 
     if not files:
@@ -1626,7 +1670,7 @@ def main() -> int:
 
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
-    _sweep_killed_run_roots(_runner_scratch_root())
+    _sweep_killed_run_roots(scratch_root or _runner_scratch_root())
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         # Duration cache for the timeout scaler: known-slow files get
@@ -1642,6 +1686,7 @@ def main() -> int:
                     file, repo_root, args.file_timeout, timeout_durations
                 ),
                 args.file_retries,
+                scratch_root=scratch_root,
             )
             fut.add_done_callback(lambda f, file=file, t0=t0: _on_done(file, t0, f))
             futures.append(fut)

@@ -24,15 +24,34 @@ def occurrence(execution="execution-1", job="ded454c362a1", source="builtin", in
         exit_cron_execution(token)
 
 
+def subscription_event(content='[{"offset":0,"cue":"curious"}]', *, status="completed"):
+    return {"type": "response.completed", "response": {
+        "status": status, "model": "gpt-6.1-sol", "output": [{
+            "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": content}]}]}}
+
+
+def subscription_response(content='[{"offset":0,"cue":"curious"}]', *, status="completed", http_status=200):
+    data = json.dumps(subscription_event(content, status=status))
+    return httpx.Response(http_status, headers={"Content-Type": "text/event-stream"},
+                          content=f"event: response.completed\ndata: {data}\n\n".encode())
+
+
+def synthetic_credentials():
+    return {"provider": "openai-codex", "auth_mode": "chatgpt",
+            "base_url": "https://chatgpt.com/backend-api/codex", "api_key": "synthetic-access"}
+
+
 @pytest.fixture
 def pilot(monkeypatch, tmp_path):
     from agent import secret_scope
+    from hermes_cli import auth_codex
 
     config = {"provider": "elevenlabs", "elevenlabs": {
         "voice_id": "configured-voice", "model_id": "eleven_v3", "audio_tags": {
             "mode": "normal", "recipient": {
-                "provider": "offline-fixture", "endpoint": "https://annotator.invalid/v1/chat/completions",
-                "model": "fixture-model", "credential_ref": "FIXTURE_API_KEY",
+                "provider": "openai-codex", "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+                "model": "gpt-6.1-sol", "credential_ref": "HERMES_CODEX_OAUTH",
                 "approval_ref": "offline-test-only"}}}}
     calls, spoken, secrets, transport_options = [], [], [], []
     response = {"status": 200, "content": '[{"offset":0,"cue":"curious"}]'}
@@ -41,8 +60,7 @@ def pilot(monkeypatch, tmp_path):
         calls.append(request)
         if "handler" in response:
             return response["handler"](request)
-        return httpx.Response(response["status"], json={"choices": [
-            {"message": {"content": response["content"]}, "finish_reason": "stop"}]})
+        return subscription_response(response["content"], http_status=response["status"])
 
     def transport(**kwargs):
         transport_options.append(kwargs)
@@ -52,11 +70,9 @@ def pilot(monkeypatch, tmp_path):
         spoken.append((text, provider, cfg["elevenlabs"]["voice_id"], instructions))
         Path(path).write_bytes(b"offline-audio-placeholder")
 
-    def secret(name):
-        if name != "FIXTURE_API_KEY":
-            return None
-        secrets.append(name)
-        return "offline-placeholder"
+    def credentials(**kwargs):
+        secrets.append(kwargs)
+        return synthetic_credentials()
 
     monkeypatch.setenv("HERMES_PROFILE", "default")
     monkeypatch.delenv("HERMES_PROFILE_NAME", raising=False)
@@ -65,7 +81,8 @@ def pilot(monkeypatch, tmp_path):
     monkeypatch.setattr(tts_tool, "_select_builtin_engine", lambda provider: (provider, None))
     monkeypatch.setattr(tts_tool, "_repair_ogg_container", lambda path: path)
     monkeypatch.setattr(tts_tool, "_session_platform", lambda: ("", False))
-    monkeypatch.setattr(secret_scope, "get_secret", secret)
+    monkeypatch.setattr(secret_scope, "get_secret", lambda name: None)
+    monkeypatch.setattr(auth_codex, "resolve_codex_runtime_credentials", credentials)
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", transport)
 
     def speak(text="Hello [literal] world.", **args):
@@ -86,16 +103,17 @@ def test_registry_preserves_context_and_only_inserts_in_private_script(pilot):
     assert result["provider"] == "elevenlabs"
     assert result["chunk_count"] == result["delivery_file_count"] == 1
     assert spoken == [("[curious] Hello [literal] world.", "elevenlabs", "configured-voice", None)]
-    assert secrets == ["FIXTURE_API_KEY"]
+    assert secrets == [{"read_only": True, "refresh_if_expiring": False}]
     assert len(calls) == 1
-    assert str(calls[0].url) == "https://annotator.invalid/v1/chat/completions"
+    assert str(calls[0].url) == "https://chatgpt.com/backend-api/codex/responses"
     assert calls[0].method == "POST"
     payload = json.loads(calls[0].content)
-    assert payload["model"] == "fixture-model"
-    assert payload["messages"][1] == {"role": "user", "content": "Hello [literal] world."}
-    assert len(payload["messages"]) == 2
-    assert payload["stream"] is False
-    assert payload["max_tokens"] <= 512
+    assert payload["model"] == "gpt-6.1-sol"
+    assert payload["input"] == [{"role": "user", "content": [
+        {"type": "input_text", "text": "Hello [literal] world."}]}]
+    assert payload["stream"] is True
+    assert payload["store"] is False
+    assert set(payload) == {"model", "instructions", "input", "store", "stream"}
     assert "tools" not in payload
     assert options == [{"retries": 0, "trust_env": False}]
     assert config["elevenlabs"]["voice_id"] == "configured-voice"
@@ -234,8 +252,7 @@ def test_raw_response_failures_are_bounded(pilot, kind):
         if kind == "transport_error":
             raise httpx.ConnectError("fixture-private-body")
         if kind == "truncated":
-            return httpx.Response(200, json={"choices": [{
-                "message": {"content": "[]"}, "finish_reason": "length"}]})
+            return subscription_response("[]", status="incomplete")
         if kind == "encoded":
             return httpx.Response(200, headers={"Content-Encoding": "unknown"}, content=b"[]")
         return httpx.Response(200, content=b"x" * (20000 if kind == "oversized" else 1))
@@ -344,17 +361,17 @@ def test_custom_command_renderer_is_inert(pilot, monkeypatch):
     assert spoken == ["Hello [literal] world."]
 
 
-@pytest.mark.parametrize("kind", ["missing", "unscoped"])
-def test_unavailable_secret_never_dispatches(pilot, monkeypatch, kind):
-    from agent import secret_scope
+@pytest.mark.parametrize("kind", ["missing", "unavailable"])
+def test_unavailable_credentials_never_dispatches(pilot, monkeypatch, kind):
+    from hermes_cli import auth_codex
 
     _, calls, spoken, _, _, _, speak = pilot
 
-    def unavailable(name):
-        if name == "FIXTURE_API_KEY" and kind == "unscoped":
-            raise secret_scope.UnscopedSecretError(name)
+    def unavailable(**kwargs):
+        if kind == "unavailable":
+            raise RuntimeError("synthetic unavailable credentials")
 
-    monkeypatch.setattr(secret_scope, "get_secret", unavailable)
+    monkeypatch.setattr(auth_codex, "resolve_codex_runtime_credentials", unavailable)
     with occurrence():
         assert speak()["success"]
     assert calls == []
@@ -363,7 +380,7 @@ def test_unavailable_secret_never_dispatches(pilot, monkeypatch, kind):
 
 @pytest.mark.parametrize("stage", ["before_admission", "after_admission", "after_credentials", "after_receipt"])
 def test_expired_deadline_never_dispatches(pilot, monkeypatch, stage):
-    from agent import secret_scope
+    from hermes_cli import auth_codex
     from tools import tts_audio_tags as tags
 
     _, calls, spoken, secrets, _, _, speak = pilot
@@ -374,15 +391,14 @@ def test_expired_deadline_never_dispatches(pilot, monkeypatch, stage):
     else:
         monkeypatch.setattr(tags, "monotonic", lambda: now[0])
     if stage == "after_credentials":
-        original = secret_scope.get_secret
+        original = auth_codex.resolve_codex_runtime_credentials
 
-        def secret(name):
-            result = original(name)
-            if name == "FIXTURE_API_KEY":
-                now[0] = 103.0
+        def credentials(**kwargs):
+            result = original(**kwargs)
+            now[0] = 103.0
             return result
 
-        monkeypatch.setattr(secret_scope, "get_secret", secret)
+        monkeypatch.setattr(auth_codex, "resolve_codex_runtime_credentials", credentials)
     if stage == "after_receipt":
         original_open = tags.os.open
 
@@ -414,8 +430,7 @@ def test_async_timeout_cancels_transport_and_discards_late_output(pilot, monkeyp
             cancelled.append(True)
             if not suppress_cancellation:
                 raise
-        return httpx.Response(200, json={"choices": [{"message": {
-            "content": '[{"offset":0,"cue":"curious"}]'}, "finish_reason": "stop"}]})
+        return subscription_response()
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(waiting))
     with occurrence():
@@ -436,8 +451,7 @@ def test_late_success_without_cancellation_is_discarded(pilot, monkeypatch):
 
     def late(request):
         now[0] = 103.0
-        return httpx.Response(200, json={"choices": [{"message": {
-            "content": '[{"offset":0,"cue":"curious"}]'}, "finish_reason": "stop"}]})
+        return subscription_response()
 
     response["handler"] = late
     with occurrence():
@@ -460,8 +474,7 @@ def test_saturated_admission_does_not_queue_or_consume_execution(pilot, monkeypa
         controls.append((asyncio.get_running_loop(), release))
         entered.set()
         await release.wait()
-        return httpx.Response(200, json={"choices": [{"message": {
-            "content": '[{"offset":0,"cue":"curious"}]'}, "finish_reason": "stop"}]})
+        return subscription_response()
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(held))
     with DaemonThreadPoolExecutor(max_workers=1) as pool:
@@ -472,7 +485,7 @@ def test_saturated_admission_does_not_queue_or_consume_execution(pilot, monkeypa
             with occurrence(execution="saturated"):
                 assert speak(output_path=str(tmp_path / "second.mp3"))["success"]
             assert len(calls) == 1
-            assert secrets == ["FIXTURE_API_KEY"]
+            assert secrets == [{"read_only": True, "refresh_if_expiring": False}]
         finally:
             if controls:
                 loop, event = controls[0]
@@ -481,8 +494,7 @@ def test_saturated_admission_does_not_queue_or_consume_execution(pilot, monkeypa
     # No deferred dispatch occurs on slot release; this is a new explicit call.
     assert len(calls) == 1
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(
-        lambda request: calls.append(request) or httpx.Response(200, json={"choices": [
-            {"message": {"content": "[]"}, "finish_reason": "stop"}]})))
+        lambda request: calls.append(request) or subscription_response("[]")))
     with occurrence(execution="saturated"):
         assert speak()["success"]
     assert len(calls) == 2
@@ -550,6 +562,6 @@ def test_visible_arguments_unchanged_and_only_normalized_script_sent(pilot, tmp_
         result = json.loads(registry.dispatch("text_to_speech", args))
     assert args == before
     assert result["success"]
-    assert json.loads(calls[0].content)["messages"][1]["content"] == "Hello [literal] world."
+    assert json.loads(calls[0].content)["input"][0]["content"][0]["text"] == "Hello [literal] world."
     assert spoken[0][0] == "[curious] Hello [literal] world."
     assert "[curious]" not in json.dumps(result)

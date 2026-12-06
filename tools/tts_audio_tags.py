@@ -13,7 +13,6 @@ import re
 import threading
 from time import monotonic
 import unicodedata
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -22,6 +21,8 @@ _ADMISSION = threading.BoundedSemaphore(1)
 _TIMEOUT = 2.0
 _MAX_SCRIPT = 4096
 _MAX_BODY = 16384
+_CODEX_BASE = "https://chatgpt.com/backend-api/codex"
+_MODEL = "gpt-6.1-sol"
 _CUES = frozenset({"curious", "whispers", "sighs", "laughs", "short pause"})
 _CUE_BUDGET = 8 * len("[short pause] ")
 _INSTRUCTION = (
@@ -77,18 +78,15 @@ class Recipient:
         if not isinstance(value, Mapping):
             raise ValueError("recipient missing")
         fields = ("provider", "endpoint", "model", "credential_ref", "approval_ref")
+        if set(value) != set(fields):
+            raise ValueError("recipient fields invalid")
         values = [value.get(key) for key in fields]
         if not all(isinstance(item, str) and item and item.strip() == item for item in values):
             raise ValueError("recipient incomplete")
         recipient = cls(*values)
-        url = urlsplit(recipient.endpoint)
-        if (url.scheme != "https" or not url.hostname or url.username is not None
-                or url.password is not None or "?" in recipient.endpoint or "#" in recipient.endpoint
-                or not url.path.endswith("/chat/completions")
-                or any(char.isspace() or ord(char) < 32 for char in recipient.endpoint)):
-            raise ValueError("recipient endpoint invalid")
-        # Accessing port rejects malformed/out-of-range values before credentials are read.
-        if url.port == 0 or not re.fullmatch(r"[A-Z][A-Z0-9_]*", recipient.credential_ref):
+        if (recipient.provider != "openai-codex" or recipient.model != _MODEL
+                or recipient.endpoint != _CODEX_BASE + "/responses"
+                or recipient.credential_ref != "HERMES_CODEX_OAUTH"):
             raise ValueError("recipient invalid")
         return recipient
 
@@ -135,8 +133,12 @@ def _unique_object(pairs):
     return result
 
 
+def _invalid_json_constant(value):
+    raise ValueError("invalid JSON constant")
+
+
 def _insert(script, content, limit):
-    cues = json.loads(content, object_pairs_hook=_unique_object)
+    cues = json.loads(content, object_pairs_hook=_unique_object, parse_constant=_invalid_json_constant)
     if not isinstance(cues, list) or len(cues) > 8:
         raise ValueError("invalid cues")
     pieces, previous = [], 0
@@ -162,47 +164,132 @@ def _insert(script, content, limit):
     return tagged
 
 
+def _completed_content(response):
+    if (response.get("status") != "completed" or response.get("model") != _MODEL
+            or response.get("error") is not None or response.get("incomplete_details") is not None):
+        raise ValueError("incomplete annotation")
+    output = response["output"]
+    if not isinstance(output, list):
+        raise ValueError("invalid annotation output")
+    messages = []
+    for item in output:
+        if item.get("type") == "reasoning":
+            continue
+        if (item.get("type") != "message" or item.get("role") != "assistant"
+                or item.get("status") != "completed"):
+            raise ValueError("invalid annotation message")
+        messages.append(item)
+    if len(messages) != 1:
+        raise ValueError("ambiguous annotation output")
+    content = messages[0]["content"]
+    if (not isinstance(content, list) or len(content) != 1
+            or content[0].get("type") != "output_text"
+            or not isinstance(content[0].get("text"), str)):
+        raise ValueError("invalid annotation content")
+    return content[0]["text"]
+
+
+def _event_content(frame, terminal_seen):
+    data, event = [], None
+    for line in frame.split(b"\n"):
+        field, _, value = line.removesuffix(b"\r").partition(b":")
+        value = value.removeprefix(b" ")
+        if field == b"data":
+            data.append(value)
+        elif field == b"event":
+            if event is not None:
+                raise ValueError("duplicate annotation event")
+            event = value.decode("utf-8")
+    if not data:
+        return None
+    raw = b"\n".join(data)
+    if raw == b"[DONE]" and terminal_seen:
+        return None
+    message = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_invalid_json_constant)
+    kind = message["type"]
+    if event is not None and event != kind:
+        raise ValueError("mismatched annotation event")
+    if kind == "response.completed":
+        return _completed_content(message["response"])
+    if kind not in {
+        "response.created", "response.in_progress", "response.output_item.added",
+        "response.output_item.done", "response.content_part.added", "response.content_part.done",
+        "response.output_text.delta", "response.output_text.done",
+        "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+        "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+        "response.reasoning_text.delta", "response.reasoning_text.done",
+    }:
+        raise ValueError("unsuccessful annotation event")
+    return None
+
+
+async def _read_sse(response, deadline):
+    pending, total = b"", 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        # The aggregate cap also bounds every event, including unterminated events.
+        if total > _MAX_BODY or monotonic() >= deadline:
+            raise ValueError("annotation response outside budget")
+        pending += chunk
+        completed = None
+        while separator := re.search(br"\r?\n\r?\n", pending):
+            frame, pending = pending[:separator.start()], pending[separator.end():]
+            content = _event_content(frame, completed is not None)
+            if content is not None:
+                if completed is not None:
+                    raise ValueError("multiple annotation completions")
+                completed = content
+        if completed is not None:
+            # Do not wait for EOF: a complete terminal event is the acceptance boundary.
+            return completed
+    raise ValueError("missing annotation completion")
+
+
 async def _request(script, recipient, secret, deadline):
-    payload = {"model": recipient.model, "messages": [
-        {"role": "system", "content": _INSTRUCTION}, {"role": "user", "content": script}],
-        "max_tokens": 256, "stream": False}
+    from agent.codex_headers import codex_cloudflare_headers
+
+    payload = {"model": recipient.model, "instructions": _INSTRUCTION,
+               "input": [{"role": "user", "content": [{"type": "input_text", "text": script}]}],
+               "store": False, "stream": True}
+    headers = {**codex_cloudflare_headers(secret, base_url=_CODEX_BASE),
+               "Authorization": f"Bearer {secret}", "Accept-Encoding": "identity",
+               "Accept": "text/event-stream"}
     transport = httpx.AsyncHTTPTransport(retries=0, trust_env=False)
     async with httpx.AsyncClient(
             transport=transport, follow_redirects=False, trust_env=False,
             timeout=max(0.001, deadline - monotonic())) as client:
+        request = client.build_request("POST", recipient.endpoint, json=payload, headers=headers)
         if monotonic() >= deadline:
             raise TimeoutError
-        async with client.stream("POST", recipient.endpoint, json=payload, headers={
-                "Authorization": f"Bearer {secret}", "Accept-Encoding": "identity"}) as response:
+        response = await client.send(request, stream=True)
+        try:
             if not 200 <= response.status_code < 300:
                 raise ValueError("annotation HTTP failure")
             if response.headers.get("content-encoding", "identity") != "identity":
                 raise ValueError("encoded annotation response")
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(body) + len(chunk) > _MAX_BODY or monotonic() >= deadline:
-                    raise ValueError("annotation response outside budget")
-                body.extend(chunk)
-    if monotonic() >= deadline:
-        raise TimeoutError
-    choices = json.loads(body, object_pairs_hook=_unique_object)["choices"]
-    if len(choices) != 1 or choices[0].get("finish_reason") != "stop":
-        raise ValueError("incomplete annotation")
-    content = choices[0]["message"]["content"]
-    if not isinstance(content, str):
-        raise ValueError("invalid annotation content")
-    return content
+            if response.headers.get("content-type", "").split(";", 1)[0].strip() != "text/event-stream":
+                raise ValueError("invalid annotation stream")
+            return await _read_sse(response, deadline)
+        finally:
+            await response.aclose()
 
 
 async def _annotate(script, recipient, identity, limit, deadline):
-    from agent.secret_scope import get_secret
+    from hermes_cli.auth_codex import _codex_access_token_is_expiring, resolve_codex_runtime_credentials
 
     remaining = deadline - monotonic()
     if remaining <= 0:
         return script
     async with asyncio.timeout(remaining):
-        secret = get_secret(recipient.credential_ref)
-        if not secret or monotonic() >= deadline:
+        credentials = resolve_codex_runtime_credentials(read_only=True, refresh_if_expiring=False)
+        if monotonic() >= deadline:
+            return script
+        if (credentials.get("provider") != recipient.provider or credentials.get("auth_mode") != "chatgpt"
+                or credentials.get("base_url") != _CODEX_BASE):
+            return script
+        secret = credentials.get("api_key")
+        if (not isinstance(secret, str) or not secret.strip()
+                or _codex_access_token_is_expiring(secret, 0)):
             return script
         _claim(identity)
         if monotonic() >= deadline:
@@ -210,6 +297,29 @@ async def _annotate(script, recipient, identity, limit, deadline):
         content = await _request(script, recipient, secret, deadline)
         tagged = _insert(script, content, limit)
         return tagged if monotonic() < deadline else script
+
+
+def _close_loop(loop, deadline):
+    # Generator finalizers can surface provider exceptions outside the request task.
+    loop.set_exception_handler(lambda _loop, _context: None)
+    try:
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        # Early terminal acceptance leaves HTTPX's nested stream iterators suspended.
+        pending.add(loop.create_task(loop.shutdown_asyncgens()))
+        loop.run_until_complete(asyncio.wait(pending, timeout=max(0, deadline - monotonic())))
+        pending |= asyncio.all_tasks(loop)
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        loop.run_until_complete(asyncio.wait(pending, timeout=max(0, deadline - monotonic())))
+        for task in pending:
+            if task.done() and not task.cancelled():
+                task.exception()
+    finally:
+        # Drops all callbacks; late DNS cannot resume connect/POST. Never joins DNS.
+        loop.close()
 
 
 def annotate_single(script, config, *, provider, max_length, voice_override=None, command_renderer=None):
@@ -245,29 +355,15 @@ def annotate_single(script, config, *, provider, max_length, voice_override=None
                 # wait(), unlike wait_for()/Runner.close(), never joins cancelled work.
                 done, _ = loop.run_until_complete(asyncio.wait(
                     {task}, timeout=max(0, deadline - monotonic())))
-                if task in done and not task.cancelled():
-                    result = task.result()
-                    return result if monotonic() < deadline else script
-                return script
+                result = task.result() if task in done and not task.cancelled() else script
             finally:
-                try:
-                    pending = asyncio.all_tasks(loop)
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        loop.run_until_complete(asyncio.wait(
-                            pending, timeout=max(0, deadline - monotonic())))
-                    for task in pending:
-                        if task.done() and not task.cancelled():
-                            task.exception()  # Discard cleanup errors without logging private data.
-                finally:
-                    # Drops all callbacks; late DNS cannot resume connect/POST.
-                    loop.close()
+                _close_loop(loop, deadline)
         finally:
             if executor is None:
                 _ADMISSION.release()
             else:
                 executor.release_admission()
+        return result if monotonic() < deadline else script
     except Exception:
         # Optional annotation must not suppress synthesis or expose credentials/script/provider bodies.
         return script
