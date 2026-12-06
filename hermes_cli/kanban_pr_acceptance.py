@@ -182,7 +182,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["required_source"] = "repository" if required else "all_head_checks"
         if not required:
             # No branch rule to read (or no permission to configure one): every latest
-            # check run on the exact head must pass instead.
+            # check run on the exact head must pass instead. Skipped/neutral jobs (path
+            # filters, matrix exclusions) ran nothing and prove nothing either way.
+            runs = [r for r in runs if r.get("conclusion") not in ("skipped", "neutral")]
             required = {(r["name"], r["app"]["id"]) for r in runs}
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:

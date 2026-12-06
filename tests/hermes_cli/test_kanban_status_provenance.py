@@ -130,13 +130,14 @@ def _run(run_id, name, conclusion):
 @pytest.mark.parametrize("conclusions,ok", [
     (["success", "success"], True),
     (["success", "failure"], False),
+    (["success", "skipped", "neutral"], True),
 ])
 def test_without_required_checks_every_head_check_must_pass(unprotected_api, conclusions, ok):
     unprotected_api["runs"] = [_run(i, f"job-{i}", c) for i, c in enumerate(conclusions, 1)]
     receipt = acceptance.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
     assert receipt["required_source"] == "all_head_checks"
     assert receipt["ok"] is ok
-    assert len(receipt["checks"]) == len(conclusions)
+    assert len(receipt["checks"]) == len([c for c in conclusions if c not in ("skipped", "neutral")])
 
 
 def test_without_required_checks_a_head_with_no_ci_is_refused(unprotected_api):
