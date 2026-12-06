@@ -445,8 +445,13 @@ KANBAN_CREATE_SCHEMA = _schema(
             ),
         },
         "workspace_path": _prop("string", (
-                "Absolute path for 'dir' or 'worktree' workspace. "
-                "Relative paths are rejected at dispatch."
+                "Absolute path for 'dir' or 'worktree' workspace. A worktree path "
+                "must be a repo root, a new path inside a repo, or an existing "
+                "checkout; anything else is refused at creation."
+        )),
+        "branch_name": _prop("string", (
+                "Worktree branch. Pass an existing checkout's current branch "
+                "to reuse that checkout; omitted means a fresh wt/<task-id> branch."
         )),
         "project": _prop("string", (
                 "Optional project id or slug to link the task to. When "

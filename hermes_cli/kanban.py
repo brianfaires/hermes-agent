@@ -352,6 +352,12 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return _err(f"kanban: {exc}", 2)
     if branch_name and ws_kind != "worktree":
         return _err("kanban: --branch is only valid with --workspace worktree", 2)
+    if ws_kind == "worktree" and ws_path:
+        from hermes_cli.kanban_db_workspace import preflight_worktree_path
+        try:
+            preflight_worktree_path(ws_path, branch_name)
+        except ValueError as exc:
+            return _err(f"kanban: {exc}", 2)
     try:
         max_runtime = _parse_duration(getattr(args, "max_runtime", None))
     except ValueError as exc:

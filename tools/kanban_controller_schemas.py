@@ -54,6 +54,13 @@ SCHEMAS = {
                               "description": "Minimum severity."},
          "limit": {"type": "integer", "minimum": 1, "maximum": 200,
                    "description": "Board task cap, default 50, maximum 200."}}, []),
+    "kanban_adopt_checkout": _schema("kanban_adopt_checkout",
+        "Controller-only: bind an existing linked git checkout to a worktree task, so a "
+        "worker that failed to start on it (path not a repo, branch ownership conflict) "
+        "can run there. Records custody, then sets the task's workspace path and branch "
+        "to the checkout's. Refuses a claimed running task or a checkout another task owns.",
+        {**_TASK, "path": _prop("string", "Absolute path of the existing checkout.")},
+        ["task_id", "path"]),
 }
 
 for _schema_value in SCHEMAS.values():

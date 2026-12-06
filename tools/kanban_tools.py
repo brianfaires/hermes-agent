@@ -1125,6 +1125,13 @@ def _handle_create(args: dict, **kw) -> str:
     # mutate review evidence or race its checkout). Project identity is the one safe thing
     # to inherit implicitly (the DB turns it into a fresh per-task worktree).
     workspace_kind, workspace_path = args.get("workspace_kind"), args.get("workspace_path")
+    branch_name = args.get("branch_name")
+    if workspace_kind == "worktree" and workspace_path:
+        from hermes_cli.kanban_db_workspace import preflight_worktree_path
+        try:
+            preflight_worktree_path(workspace_path, branch_name)
+        except ValueError as exc:
+            _check(False, str(exc))
     # See #67567. ``project=""`` is an explicit "no project" (no ``or`` collapse, #106342).
     project_id = args["project"] if "project" in args else args.get("project_id")
     project_source_task_id = None
@@ -1156,7 +1163,8 @@ def _handle_create(args: dict, **kw) -> str:
             assignee=assignee,
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
             priority=_opt_int(args.get("priority"), 0),
-            workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
+            workspace_kind=workspace_kind, workspace_path=workspace_path, branch_name=branch_name,
+            project_id=project_id,
             # Board-project inheritance must read the board this call opened, not the
             # session's current board.
             board=args.get("board"),

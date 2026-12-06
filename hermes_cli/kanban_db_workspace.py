@@ -642,6 +642,33 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+def preflight_worktree_path(workspace_path: str, branch_name: Optional[str]) -> None:
+    """Refuse at creation a worktree path the dispatcher could never resolve.
+
+    The creating controller still holds the context to fix the path; a dispatch-time
+    failure lands on a worker that cannot (spawn_failed, then gave_up)."""
+    requested = Path(workspace_path).expanduser()
+    if not requested.is_absolute():
+        raise ValueError(f"worktree path {workspace_path!r} must be absolute")
+    if requested.exists() and _is_linked_worktree_checkout(requested):
+        actual = _git_current_branch(requested)
+        if branch_name == actual or _repo_root_for_worktree_target(requested.parent) is not None:
+            return
+        raise ValueError(
+            f"worktree path {requested} is an existing checkout of branch {actual!r}; "
+            f"pass branch_name={actual!r} to reuse it, or point workspace_path at its "
+            "repo root for a fresh worktree"
+        )
+    repo_root = _git_toplevel(requested) if requested.exists() else None
+    if repo_root is not None and _path_key(requested.resolve(strict=False)) == _path_key(repo_root):
+        return
+    if _repo_root_for_worktree_target(requested.parent) is None:
+        raise ValueError(
+            f"worktree path {workspace_path!r} is not inside a git repo and is not a repo "
+            "root or existing checkout; point it at the repo root, or prepare the checkout first"
+        )
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()

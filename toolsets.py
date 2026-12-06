@@ -30,7 +30,7 @@ _HERMES_CORE_TOOLS = [
     "kanban_comment", "kanban_create", "kanban_link",
     "kanban_unblock",
     "kanban_edit", "kanban_assign", "kanban_promote", "kanban_archive",
-    "kanban_notify_subscribe", "kanban_specify", "kanban_diagnostics",
+    "kanban_notify_subscribe", "kanban_specify", "kanban_diagnostics", "kanban_adopt_checkout",
     "kanban_attach", "kanban_attach_url", "kanban_attachments",
     "computer_use",
     # Service-gated connector account status and authorization links.
