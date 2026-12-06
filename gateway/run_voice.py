@@ -31,6 +31,31 @@ _OFF_SET, _ON_SET = "_auto_tts_disabled_chats", "_auto_tts_enabled_chats"
 _VOICE_MODES = {"off", "voice_only", "all"}
 
 
+async def play_voice_event_ack(runner, source: SessionSource, event: str, *,
+                               user_turn_count: int | None = None) -> bool:
+    """Best-effort speech only on the source's existing, enabled voice binding."""
+    if source.platform != Platform.DISCORD or source.profile_route_rejected:
+        return False
+    resolve = getattr(runner, "_voice_ack_guild_for", None)
+    if not callable(resolve):
+        return False
+    guild_id = resolve(source)
+    if type(guild_id) is not int:
+        return False
+    adapter = runner._delivery_adapter_for(source)
+    speak = getattr(adapter, "play_voice_event_ack", None)
+    if not callable(speak) or str(source.chat_id) in getattr(adapter, "_auto_tts_disabled_chats", set()):
+        return False
+    try:
+        async with runner._async_profile_scope_for_source(source):
+            if adapter._voice_text_channels.get(guild_id) != int(source.chat_id):
+                return False
+            return await speak(guild_id, event, user_turn_count=user_turn_count)
+    except Exception:
+        logger.debug("Voice event acknowledgement failed", exc_info=True)
+        return False
+
+
 def _is_platform_name(segment: str) -> bool:
     try:
         Platform(segment)
@@ -79,6 +104,14 @@ class GatewayVoiceMixin:
         receiving adapter, not the routed profile."""
         profile = self._adapter_profile_for_source(source)
         return self._voice_key(source.platform, source.chat_id, profile=profile)
+
+    async def _acknowledge_voice_join(self, adapter, guild_id: int, source: dict, *, restarted: bool) -> bool:
+        """A successful native plugin join, with the binding it actually admitted."""
+        origin = SessionSource.from_dict(source)
+        if (self._delivery_adapter_for(origin) is not adapter
+                or self._voice_ack_guild_for(origin) != guild_id):
+            return False
+        return await play_voice_event_ack(self, origin, "restart_join" if restarted else "join")
 
     def _bind_voice_input_callback(self, adapter) -> None:
         """Route voice transcripts back through the adapter that captured them."""
@@ -247,6 +280,7 @@ class GatewayVoiceMixin:
             adapter._voice_sources[guild_id] = event.source.to_dict()
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "all")
+        await play_voice_event_ack(self, event.source, "join")
         return t("gateway.voice.channel_joined", name=voice_channel.name)
 
     async def _handle_voice_channel_leave(self, event: MessageEvent) -> str:

@@ -8,6 +8,8 @@ another chat, workspace, profile or thread is never touched.
 Regression for #113738 (found via Slack's native stop button, gateway-gateway#286).
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from agent.i18n import t
@@ -144,7 +146,9 @@ async def test_stop_does_not_reach_another_reply_thread_of_a_channel_keyed_run()
 
 
 @pytest.mark.asyncio
-async def test_stop_interrupts_every_run_of_the_callers_thread():
+async def test_stop_interrupts_every_run_of_the_callers_thread(monkeypatch):
+    ack = AsyncMock()
+    monkeypatch.setattr("gateway.slash_commands.play_voice_event_ack", ack)
     # A per-user thread sibling AND the same-thread channel-keyed run (the #286 shape this fix
     # exists for) are both live: the reply must not claim "Stopped" while one of them keeps going.
     sibling = build_session_key(
@@ -157,6 +161,8 @@ async def test_stop_interrupts_every_run_of_the_callers_thread():
     interrupted, result = await _stop(stop_source, [sibling, same_thread_channel_run])
 
     assert sorted(key for key, _ in interrupted) == sorted([sibling, same_thread_channel_run])
+    ack.assert_awaited_once()
+    assert ack.await_args.args[1:] == (stop_source, "cancellation")
     assert result == t("gateway.stop.stopped")
 
 

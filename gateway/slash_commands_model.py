@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 from agent.i18n import t
 from gateway.platforms.event import MessageEvent
+from gateway.run_voice import play_voice_event_ack
 from hermes_cli.config import atomic_config_write
 from hermes_cli.fast_all import dispatch_fast_all
 from utils import base_url_host_matches
@@ -465,6 +466,7 @@ class GatewayModelCommandsMixin:
             reply += "\n" + self._apply_reasoning_selection(
                 ctx.session_key, _platform_config_key(source.platform), ctx.reasoning_effort,
                 persist_global=ctx.persist_global and global_error is None)
+        await play_voice_event_ack(self, source, "model_switch")
         return reply + ("\n" + t("gateway.model.local_next_turn") if live is not None else "")
 
     async def _send_model_picker(self, event: MessageEvent, source, adapter, session_key: str, listing_kwargs: dict, on_model_selected) -> bool:
@@ -729,6 +731,7 @@ class GatewayModelCommandsMixin:
             f"{format_model_for_display(previous.get('model') or '')} back to the default "
             f"{format_model_for_display(default_model)}. Adjust your self-identification accordingly.]")
         self._evict_cached_agent(session_key)  # next turn builds from the default route
+        await play_voice_event_ack(self, source, "model_switch")
         return t("gateway.model.reset_done", model=format_model_for_display(shown))
 
     # -------------------------------------------------- usage-window limit: one-tap switch

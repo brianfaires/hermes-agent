@@ -492,6 +492,41 @@ When the bot is in a voice channel:
 - The text channel is the one where `/voice join` was issued
 - Running `/voice join` from another text channel moves the binding there; speech captured before the move, whether still being transcribed or not yet finished, is dropped, not posted to the new channel
 
+### Optional event acknowledgements
+
+The existing Discord mixer can speak short event-specific phrases. New event speech is
+**off by default**; manual voice commands keep their existing behavior. Proposed settings
+belong to the owning profile's `config.yaml` (do not put them in `.env`):
+
+```yaml
+discord:
+  voice_fx:
+    enabled: true
+    ack_enabled: true
+    event_acks_enabled: true
+    ack_phrases: ["Okay."]
+    busy_ack_phrases: ["Working on it."]
+    cancellation_ack_phrases: ["Stopped."]
+    join_ack_phrases: ["I'm here."]
+    model_switch_ack_phrases: ["Model switched."]
+    restart_join_ack_phrases: ["Back online."]
+    session_resume_ack_phrases: ["Picking up where we left off."]
+    session_resume_user_turn_threshold: 2
+```
+
+`platforms.discord.voice_fx` (promoted into platform extras) overrides matching legacy
+`discord.voice_fx` keys within that profile. Catalogs must be nonempty lists of nonblank
+strings. Missing or invalid catalogs fall back to valid `ack_phrases`, then localized
+built-in phrases. Unknown events are silent. Resume speech requires **strictly more** user
+messages than the threshold; assistant/tool messages do not count. Invalid thresholds use 2.
+
+Busy speech keeps the existing first-tool-call trigger. Cancellation speaks after an accepted
+`/stop` (an idle `/stop` is silent); model speech follows a successful `/model` change; resume
+speech follows a successful `/resume`; `/voice join` speaks after its text binding is installed.
+Failed commands stay silent, and `/voice off` suppresses event speech. An autojoin plugin may
+request `join` (user entry) or `restart_join` (presence reconciliation at ready) after a
+successful join. Speech only plays on the source's current voice/text binding.
+
 ### Echo Prevention
 
 The bot automatically pauses its audio listener while playing TTS replies, preventing it from hearing and re-processing its own output.

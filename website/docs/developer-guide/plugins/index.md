@@ -2504,6 +2504,20 @@ def register(ctx):
 
 This is the public way for plugins to participate in Slack interactivity. Older plugins may patch `SlackAdapter.connect`; prefer this API instead. For the full slack_bolt surface (events, shortcuts, commands — not just Block Kit actions), use the generic `register_platform_handler("slack", ...)` below.
 
+### Acknowledge a successful Discord voice join
+
+After `join_voice_channel(..., only_if_disconnected=True)` returns `True`, a plugin may
+call `await adapter.acknowledge_voice_join(guild_id, source=admitted_source,
+restarted=False)`. Pass the exact source dictionary admitted for that join. Use
+`restarted=True` for ready-time presence reconciliation; use false for a new member entry.
+Do not call after a refused join, an observed manual connection, or duplicate state echoes.
+Probe the method before use on older cores; absence means silent operation.
+
+The native implementation checks the current binding and answering adapter and binds the
+source's profile scope before TTS. It uses the existing mixer and opt-in event catalogs;
+false means speech was disabled, unavailable, or the binding changed. Speech failure must
+not retry or undo a successful join. This API does not authorize a join or alter voice mode.
+
 ### Register native platform handlers (any platform)
 
 Plugins that need to receive platform events the core adapter doesn't route — extra update types, native button callbacks, reaction/member events, webhook routes — can register a handler factory that the platform's adapter invokes at connect time. This works on **every** gateway platform.
