@@ -3486,6 +3486,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count)
             if phrase is None:
                 return False
+        # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
+        if event != "busy" and mixer.speech_active:
+            return False
         binding = self._voice_text_channels.get(guild_id)
         import uuid as _uuid
         audio_path = os.path.join(
@@ -3504,7 +3507,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             decode_to_pcm = _voice_mixer_module().decode_to_pcm
             pcm = await asyncio.to_thread(decode_to_pcm, actual)
             if (not pcm or self._voice_mixers.get(guild_id) is not mixer
-                    or self._voice_text_channels.get(guild_id) != binding):
+                    or self._voice_text_channels.get(guild_id) != binding
+                    or (event != "busy" and mixer.speech_active)):
                 return False
             mixer.play_speech(
                 self._lead_silence_bytes() + pcm,

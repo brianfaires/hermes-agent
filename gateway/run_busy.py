@@ -1199,7 +1199,7 @@ class GatewayBusySessionMixin:
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command",
         )
-        await play_voice_event_ack(self, source, "cancellation")
+        play_voice_event_ack(self, source, "cancellation")
         logger.info("STOP for session %s — agent interrupted, session lock released", quick_key)
         return EphemeralReply(t("gateway.stop.stopped"))
 

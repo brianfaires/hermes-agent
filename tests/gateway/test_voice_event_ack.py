@@ -4,9 +4,12 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncio
+
 import pytest
 
 from gateway.config import Platform
+from gateway import run_voice
 from gateway.run_voice import GatewayVoiceMixin, play_voice_event_ack
 from gateway.session import SessionSource
 from gateway.slash_commands_model import GatewayModelCommandsMixin
@@ -92,6 +95,25 @@ async def test_model_ack_only_after_successful_commit(monkeypatch, error):
     reply = await GatewayModelCommandsMixin._commit_model_switch_locked(
         runner, object(), ctx, source=source(), picker=False)
     assert reply == (error or 'changed')
+    await asyncio.gather(*run_voice._event_ack_tasks)
     assert len(runner.spoken) == (0 if error else 1)
     if not error:
         assert runner.spoken[0][3] == 'model_switch'
+
+
+@pytest.mark.asyncio
+async def test_command_reply_does_not_wait_for_speech():
+    runner = Runner()
+    release = asyncio.Event()
+
+    async def slow(guild, event, *, user_turn_count=None):
+        await release.wait()
+        runner.spoken.append(event)
+        return True
+
+    runner.adapters['second'].play_voice_event_ack = slow
+    task = play_voice_event_ack(runner, source(), 'cancellation')
+    await asyncio.sleep(0)
+    assert not task.done() and runner.spoken == []
+    release.set()
+    assert await task and runner.spoken == ['cancellation']

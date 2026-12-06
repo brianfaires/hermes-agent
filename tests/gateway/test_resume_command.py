@@ -143,11 +143,11 @@ class TestHandleResumeCommand:
         runner.session_store.load_transcript.return_value = [
             {"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"},
             {"role": "user", "content": "next"}, {"role": "user", "content": "last"}]
-        ack = AsyncMock()
+        ack = MagicMock()
         monkeypatch.setattr("gateway.slash_commands_session.play_voice_event_ack", ack)
 
         reply = await runner._handle_resume_command(event)
-        ack.assert_awaited_once_with(runner, event.source, "session_resume", user_turn_count=3)
+        ack.assert_called_once_with(runner, event.source, "session_resume", user_turn_count=3)
 
         assert "Earlier Work" in reply
         assert "2 message" in reply and "/resume paused_session" in reply

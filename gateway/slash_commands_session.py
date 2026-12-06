@@ -1298,7 +1298,7 @@ class GatewaySessionCommandsMixin:
             # The resume itself succeeded; only the count is missing — say so rather than "empty".
             return t("gateway.resume.resumed_no_count", title=title) + "\n" + history_unreadable() + left_notice
         msg_count = len([m for m in history if m.get("role") == "user"]) if history else 0
-        await play_voice_event_ack(self, source, "session_resume", user_turn_count=msg_count)
+        play_voice_event_ack(self, source, "session_resume", user_turn_count=msg_count)
         if source.platform == Platform.MATRIX and allow_cross_room:
             msg_part = t("gateway.resume.msg_count_one" if msg_count == 1 else "gateway.resume.msg_count_other",
                          count=msg_count) if msg_count else ""

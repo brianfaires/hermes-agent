@@ -52,11 +52,11 @@ def test_settings_preserve_defaults_and_platform_precedence(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change,plays', [('none', True), ('binding', False), ('mixer', False)])
+@pytest.mark.parametrize('change,plays', [('none', True), ('binding', False), ('mixer', False), ('speech', False)])
 async def test_playback_rechecks_binding_after_synthesis(tmp_path, monkeypatch, change, plays):
     adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
     adapter._voice_fx_cfg.update(ack_enabled=True, event_acks_enabled=True, join_ack_phrases=['joined'])
-    mixer = MagicMock()
+    mixer = MagicMock(speech_active=False)
     adapter._voice_mixers = {1: mixer}
     adapter._voice_text_channels = {1: 10}
     adapter._reset_voice_timeout = MagicMock()
@@ -81,9 +81,29 @@ async def test_playback_rechecks_binding_after_synthesis(tmp_path, monkeypatch, 
     if change == 'binding':
         adapter._voice_text_channels[1] = 20
     if change == 'mixer':
-        adapter._voice_mixers[1] = MagicMock()
+        adapter._voice_mixers[1] = MagicMock(speech_active=False)
+    if change == 'speech':
+        mixer.speech_active = True
     release.set()
     assert await task is plays
     assert spoken == ['joined']
     assert mixer.play_speech.called is plays
     assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event,synthesizes', [('cancellation', False), ('busy', True)])
+async def test_event_ack_skips_live_speech_but_busy_keeps_layering(monkeypatch, event, synthesizes):
+    adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
+    adapter._voice_fx_cfg.update(ack_enabled=True, event_acks_enabled=True)
+    adapter._voice_mixers = {1: MagicMock(speech_active=True)}
+    adapter._voice_text_channels = {1: 10}
+    calls = []
+
+    async def run_thread(fn, *args, **kwargs):
+        calls.append(fn)
+        return json.dumps({'success': False})
+
+    monkeypatch.setattr(native.asyncio, 'to_thread', run_thread)
+    assert await adapter.play_ack_in_voice(1, event=event) is False
+    assert bool(calls) is synthesizes
