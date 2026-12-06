@@ -21,8 +21,8 @@ def test_event_catalog_and_fallback(event, monkeypatch):
         config[f'{event}_ack_phrases'] = invalid
         assert catalog.select_phrase(config, event, 3) == 'generic'
     config['ack_phrases'] = 'invalid'
-    monkeypatch.setattr(catalog, 'default_voice_ack_phrases', lambda: ['localized'])
-    assert catalog.select_phrase(config, event, 3) == 'localized'
+    assert catalog.select_phrase(config, event, 3, ['localized']) == 'localized'
+    assert catalog.select_phrase(config, event, 3) is None
 
 
 @pytest.mark.parametrize('count,expected', [(None, None), (0, None), (2, None), (3, 'resume')])

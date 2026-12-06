@@ -5,15 +5,10 @@ import logging
 import random
 from typing import Any
 
-from agent.i18n import t
 from hermes_cli.config import read_raw_config
 
 logger = logging.getLogger(__name__)
 EVENTS = frozenset({"busy", "cancellation", "join", "model_switch", "restart_join", "session_resume"})
-
-
-def default_voice_ack_phrases() -> list[str]:
-    return [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)]
 
 
 def load_voice_fx_config(extra: dict) -> dict[str, Any]:
@@ -28,7 +23,7 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
         "lead_silence_ms": 200,  # silence prepended to each clip so the
                                  # voice socket's warm-up doesn't clip the first word
         "ack_enabled": True,     # speak a short phrase before tool calls
-        "ack_phrases": None,     # None = the localized defaults (``default_voice_ack_phrases``)
+        "ack_phrases": None,     # None = the caller's localized defaults
     }
     defaults.update({f"{event}_ack_phrases": None for event in EVENTS})
     defaults.update(event_acks_enabled=False, session_resume_user_turn_threshold=2)
@@ -47,8 +42,12 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
     return defaults
 
 
-def select_phrase(config: dict, event: str, user_turn_count: int | None = None) -> str | None:
-    """One selector for all events; non-busy speech is opt-in, resume uses strict >."""
+def select_phrase(config: dict, event: str, user_turn_count: int | None = None,
+                  defaults: list[str] | tuple[str, ...] = ()) -> str | None:
+    """One selector for all events; non-busy speech is opt-in, resume uses strict >.
+
+    ``defaults`` are the caller's localized generic phrases, used when no valid list is configured.
+    """
     if event not in EVENTS or not config.get("ack_enabled"):
         return None
     if event != "busy" and config.get("event_acks_enabled") is not True:
@@ -62,4 +61,4 @@ def select_phrase(config: dict, event: str, user_turn_count: int | None = None) 
     for phrases in (config.get(f"{event}_ack_phrases"), config.get("ack_phrases")):
         if isinstance(phrases, list) and phrases and all(isinstance(p, str) and p.strip() for p in phrases):
             return random.choice(phrases)
-    return random.choice(default_voice_ack_phrases())
+    return random.choice(defaults) if defaults else None

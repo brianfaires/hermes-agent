@@ -3483,7 +3483,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if mixer is None:
             return False
         if phrase is None:
-            phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count)
+            phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count,
+                                   [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)])
             if phrase is None:
                 return False
         # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
