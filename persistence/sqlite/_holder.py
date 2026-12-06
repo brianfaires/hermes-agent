@@ -1397,7 +1397,10 @@ class StoreHolder:
 
     def __del__(self) -> None:
         """Safety net: close() if the caller forgot. Attribute access stays
-        guarded: module teardown order is undefined."""
+        guarded: module teardown order is undefined. Skipped at interpreter shutdown: close() imports,
+        and a daemon thread frozen mid-import holds the import lock forever, hanging exit."""
+        if sys.is_finalizing():
+            return
         if self.__dict__.get("_conn") is not None:
             try:
                 self.close()
