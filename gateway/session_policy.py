@@ -1120,9 +1120,6 @@ def restore_policy(data):
     """
     try:
         policy = _stored_policy(data)
-        from dataclasses import asdict
-        from agent.safe_worker_policy import review_worker_binding
-        review_worker_binding(asdict(policy))
         _check_stored_surface(policy)
         if not isinstance(policy.cwd, str) or not _stored_cwd_is_absolute(policy.cwd):
             raise _policy_refused('cwd', 'the stored working directory is missing or not absolute')
@@ -1166,6 +1163,9 @@ def restore_policy(data):
                 raise _policy_refused(name, 'the stored policy object is not valid JSON') from exc
             if not isinstance(value, dict):
                 raise _policy_refused(name, 'the stored policy object is not a JSON object')
+        from dataclasses import asdict
+        from agent.safe_worker_policy import review_worker_binding
+        review_worker_binding(asdict(policy))
         terminal = json.loads(policy.terminal_json)
         if terminal_uses_host_cwd(terminal) and terminal.get('TERMINAL_CWD') != policy.cwd:
             raise _policy_refused('terminal_json', 'TERMINAL_CWD does not match the stored cwd')
