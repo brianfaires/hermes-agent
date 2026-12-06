@@ -10,6 +10,7 @@ current directory (the ``just fix`` and pre-commit recipes).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -52,16 +53,25 @@ def _version_of(cmd: list[str]) -> str | None:
     return parts[1] if len(parts) >= 2 and parts[0] == "ruff" else None
 
 
-def resolve_ruff(repo: Path) -> list[str]:
-    """Command prefix for the pinned ruff: a matching install, else ``uvx ruff@<pin>``."""
+def resolve_ruff(repo: Path, *, existing_only: bool = False) -> list[str]:
+    """Resolve the pin; existing-only mode refuses before the usual uvx fallback."""
+    existing_only = existing_only or os.environ.get("__HERMES_EXISTING_ONLY") == "1"
     pin = pinned_version(repo)
     candidates = [Path(sys.prefix) / "bin" / "ruff", Path(sys.prefix) / "Scripts" / "ruff.exe"]
     on_path = shutil.which("ruff")
     if on_path:
         candidates.insert(0, Path(on_path))
+    if existing_only:
+        from pm.testenv import testenv_python
+
+        python = testenv_python(repo)
+        if python is not None:
+            candidates.append(python.with_name("ruff.exe" if os.name == "nt" else "ruff"))
     for cand in candidates:
-        if cand.exists() and _version_of([str(cand)]) == pin:
+        if cand.is_file() and os.access(cand, os.X_OK) and _version_of([str(cand)]) == pin:
             return [str(cand)]
+    if existing_only:
+        raise RuntimeError(f"existing-only resolution requires an installed ruff {pin}; uvx was not invoked")
     uvx = shutil.which("uvx")
     if uvx and _version_of([uvx, f"ruff@{pin}"]) == pin:
         return [uvx, f"ruff@{pin}"]
@@ -110,7 +120,9 @@ def _record(results: dict[str, RuffFile], root: Path, diag: dict) -> None:
 
 def main(argv: list[str]) -> int:
     repo = Path(__file__).resolve().parents[2]
-    return subprocess.run([*resolve_ruff(repo), *argv], timeout=600, check=False).returncode
+    existing_only = bool(argv and argv[0] == "--existing-only")
+    args = argv[1:] if existing_only else argv
+    return subprocess.run([*resolve_ruff(repo, existing_only=existing_only), *args], timeout=600, check=False).returncode
 
 
 if __name__ == "__main__":
