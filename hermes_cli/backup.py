@@ -390,7 +390,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
         if skipped_git is not None:
             for d in list(kept):
                 tree, rel = Path(dirpath) / d, rel_dir / d
-                if (rel.parent == Path("profiles") or _is_link_path(tree)
+                if (rel.parent == Path("profiles") or "plugins" in rel.parts or _is_link_path(tree)
                         or not os.path.lexists(tree / ".git")):
                     continue
                 info = _github_tree(tree)

@@ -101,6 +101,14 @@ def test_profile_home_git_tree_is_kept(make_tree, tmp_path):
     assert skipped == []
 
 
+@pytest.mark.parametrize("rel", ["plugins/some-plugin", "profiles/p/plugins/some-plugin"])
+def test_installed_plugin_checkouts_are_kept(make_tree, tmp_path, rel):
+    make_tree(rel)
+    skipped = []
+    assert f"{rel}/README" in walk(tmp_path / "home", skipped)
+    assert skipped == []
+
+
 def test_root_hermes_agent_carve_out_unchanged(make_tree, tmp_path):
     make_tree("hermes-agent", url="https://gitlab.com/x/y.git")
     skipped = []
