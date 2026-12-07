@@ -3475,7 +3475,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return b"\x00" * (_voice_mixer_module().BYTES_PER_MS * lead_ms)
 
     async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
-                                event: str = "busy", user_turn_count: int | None = None, model: str = "") -> bool:
+                                event: str = "tool_call", user_turn_count: int | None = None, model: str = "") -> bool:
         """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks."""
         if not self._voice_fx_cfg.get("ack_enabled"):
             return False
@@ -3488,7 +3488,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if phrase is None:
                 return False
         # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
-        if event != "busy" and mixer.speech_active:
+        if event != "tool_call" and mixer.speech_active:
             return False
         binding = self._voice_text_channels.get(guild_id)
         import uuid as _uuid
@@ -3509,7 +3509,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             pcm = await asyncio.to_thread(decode_to_pcm, actual)
             if (not pcm or self._voice_mixers.get(guild_id) is not mixer
                     or self._voice_text_channels.get(guild_id) != binding
-                    or (event != "busy" and mixer.speech_active)):
+                    or (event != "tool_call" and mixer.speech_active)):
                 return False
             mixer.play_speech(
                 self._lead_silence_bytes() + pcm,

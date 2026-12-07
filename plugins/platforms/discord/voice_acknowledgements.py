@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import random
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,12 @@ from hermes_constants import get_hermes_home
 from hermes_yaml import safe_load
 
 logger = logging.getLogger(__name__)
-EVENTS = frozenset({"busy", "cancellation", "join", "model_switch", "restart_join", "session_resume"})
+# ``tool_call``: first tool call of a turn (always on). ``busy``: a voice join while the session is mid-turn.
+EVENTS = frozenset({"busy", "cancellation", "join", "model_switch", "restart_join", "session_resume", "tool_call"})
+# Config list keys per event, first valid wins; ``busy_ack_phrases`` predates the rename and stays the
+# tool-call ack's fallback, so join-while-busy uses ``busy_join_ack_phrases``.
+_CONFIG_KEYS = {event: (f"{event}_ack_phrases",) for event in EVENTS} | {
+    "busy": ("busy_join_ack_phrases",), "tool_call": ("tool_call_ack_phrases", "busy_ack_phrases")}
 
 
 def load_voice_fx_config(extra: dict) -> dict[str, Any]:
@@ -28,7 +34,7 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
         "ack_enabled": True,     # speak a short phrase before tool calls
         "ack_phrases": None,     # None = the caller's localized defaults
     }
-    defaults.update({f"{event}_ack_phrases": None for event in EVENTS})
+    defaults.update({key: None for keys in _CONFIG_KEYS.values() for key in keys})
     defaults.update(event_acks_enabled=False, session_resume_user_turn_threshold=2)
     try:
         cfg = read_raw_config() or {}
@@ -96,12 +102,17 @@ def load_phrase_catalog(path: Path) -> dict[str, list[tuple[str, float, list[str
         return {}
 
 
+def _model_matches(name: str, patterns: list[str]) -> bool:
+    """Shell-style globs (``gpt-*-sol``, ``*-luna``, ``*``), case-insensitive."""
+    return any(fnmatchcase(name.lower(), p.lower()) for p in patterns)
+
+
 def _catalog_phrase(config: dict, event: str, model: str) -> str | None:
     """Weighted pick from the profile catalog for *model* (provider-free); ``[name]`` becomes the model."""
     name = (model or "").strip().rsplit("/", 1)[-1]
-    entries = (config.get("phrase_catalog") or {}).get("tool_call" if event == "busy" else event) or []
+    entries = (config.get("phrase_catalog") or {}).get(event) or []
     eligible = [(text, weight) for text, weight, include, exclude in entries
-                if not ("*" in exclude or name in exclude) and ("*" in include or name in include)
+                if not _model_matches(name, exclude) and _model_matches(name, include)
                 and (name or "[name]" not in text)]
     if not eligible:
         return None
@@ -111,14 +122,14 @@ def _catalog_phrase(config: dict, event: str, model: str) -> str | None:
 
 def select_phrase(config: dict, event: str, user_turn_count: int | None = None,
                   defaults: list[str] | tuple[str, ...] = (), *, model: str = "") -> str | None:
-    """One selector for all events; non-busy speech is opt-in, resume uses strict >.
+    """One selector for all events; only the tool-call ack is on by default, resume uses strict >.
 
-    The profile catalog wins for events it covers (``busy``, the first-tool-call ack, reads its
-    ``tool_call`` event); else config lists, then ``defaults`` (the caller's localized phrases).
+    The profile catalog wins for events it covers; else config lists, then ``defaults``
+    (the caller's localized phrases).
     """
     if event not in EVENTS or not config.get("ack_enabled"):
         return None
-    if event != "busy" and config.get("event_acks_enabled") is not True:
+    if event != "tool_call" and config.get("event_acks_enabled") is not True:
         return None
     if event == "session_resume":
         threshold = config.get("session_resume_user_turn_threshold", 2)
@@ -128,7 +139,7 @@ def select_phrase(config: dict, event: str, user_turn_count: int | None = None,
             return None
     if (phrase := _catalog_phrase(config, event, model)) is not None:
         return phrase
-    for phrases in (config.get(f"{event}_ack_phrases"), config.get("ack_phrases")):
+    for phrases in (*(config.get(key) for key in _CONFIG_KEYS[event]), config.get("ack_phrases")):
         if isinstance(phrases, list) and phrases and all(isinstance(p, str) and p.strip() for p in phrases):
             return random.choice(phrases)
     return random.choice(defaults) if defaults else None
