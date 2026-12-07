@@ -122,7 +122,13 @@ class GatewayVoiceMixin:
         if (self._delivery_adapter_for(origin) is not adapter
                 or self._voice_ack_guild_for(origin) != guild_id):
             return False
-        return await _speak_voice_event_ack(self, origin, "restart_join" if restarted else "join")
+        return await _speak_voice_event_ack(
+            self, origin, self._voice_join_event(origin, "restart_join" if restarted else "join"))
+
+    def _voice_join_event(self, source: SessionSource, event: str) -> str:
+        """Joining while the bound session is mid-turn speaks ``busy`` instead of *event*."""
+        running, key_for = getattr(self, "_is_session_running", None), getattr(self, "_session_key_for_source", None)
+        return "busy" if running and key_for and running(key_for(source)) else event
 
     def _bind_voice_input_callback(self, adapter) -> None:
         """Route voice transcripts back through the adapter that captured them."""
@@ -291,7 +297,7 @@ class GatewayVoiceMixin:
             adapter._voice_sources[guild_id] = event.source.to_dict()
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "all")
-        play_voice_event_ack(self, event.source, "join")
+        play_voice_event_ack(self, event.source, self._voice_join_event(event.source, "join"))
         return t("gateway.voice.channel_joined", name=voice_channel.name)
 
     async def _handle_voice_channel_leave(self, event: MessageEvent) -> str:

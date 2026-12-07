@@ -28,6 +28,14 @@ class Runner(GatewayVoiceMixin):
                 _voice_text_channels={1: 10}, voice_mixer_active=lambda guild: True,
                 _auto_tts_disabled_chats=set(), play_voice_event_ack=speak)
 
+        self.running = set()
+
+    def _session_key_for_source(self, source):
+        return f'{source.profile}:{source.chat_id}'
+
+    def _is_session_running(self, key):
+        return key in self.running
+
     def _delivery_adapter_for(self, source):
         return self.adapters[source.profile]
 
@@ -117,3 +125,14 @@ async def test_command_reply_does_not_wait_for_speech():
     assert not task.done() and runner.spoken == []
     release.set()
     assert await task and runner.spoken == ['cancellation']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restarted,idle_event', [(False, 'join'), (True, 'restart_join')])
+async def test_join_while_session_mid_turn_speaks_busy(restarted, idle_event):
+    runner = Runner()
+    adapter = runner.adapters['second']
+    assert await runner._acknowledge_voice_join(adapter, 1, source().to_dict(), restarted=restarted)
+    runner.running.add('second:10')
+    assert await runner._acknowledge_voice_join(adapter, 1, source().to_dict(), restarted=restarted)
+    assert [s[3] for s in runner.spoken] == [idle_event, 'busy']

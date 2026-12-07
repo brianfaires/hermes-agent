@@ -498,6 +498,25 @@ class TestVoiceChannelCommands:
 
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("running,spoken", [(False, "join"), (True, "busy")])
+    async def test_join_ack_speaks_busy_when_session_mid_turn(self, runner, monkeypatch, running, spoken):
+        from gateway import run_voice
+        events = []
+        monkeypatch.setattr(run_voice, "play_voice_event_ack", lambda r, src, ev, **kw: events.append(ev))
+        runner._session_key_for_source = lambda src: "key"
+        runner._is_session_running = lambda key: running
+        mock_adapter = AsyncMock()
+        mock_adapter.join_voice_channel = AsyncMock(return_value=True)
+        mock_adapter.get_user_voice_channel = AsyncMock(return_value=MagicMock())
+        mock_adapter._voice_text_channels = {}
+        mock_adapter._voice_sources = {}
+        event = self._make_discord_event()
+        runner.adapters[event.source.platform] = mock_adapter
+        await runner._handle_voice_channel_join(event)
+        assert events == [spoken]
+
+
+    @pytest.mark.asyncio
     async def test_join_missing_voice_dependencies(self, runner):
         """Missing PyNaCl/davey should return a user-actionable install hint."""
         mock_channel = MagicMock()

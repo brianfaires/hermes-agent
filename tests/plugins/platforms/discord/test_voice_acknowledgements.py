@@ -15,10 +15,11 @@ from plugins.platforms.discord import voice_acknowledgements as catalog
 def test_event_catalog_and_fallback(event, monkeypatch):
     config = dict(ack_enabled=True, event_acks_enabled=True, ack_phrases=['generic'])
     assert catalog.select_phrase(config, event, 3) == 'generic'
-    config[f'{event}_ack_phrases'] = ['specific']
+    key = catalog._CONFIG_KEYS[event][0]
+    config[key] = ['specific']
     assert catalog.select_phrase(config, event, 3) == 'specific'
     for invalid in ('characters', [], [7], [''], ['valid', None]):
-        config[f'{event}_ack_phrases'] = invalid
+        config[key] = invalid
         assert catalog.select_phrase(config, event, 3) == 'generic'
     config['ack_phrases'] = 'invalid'
     assert catalog.select_phrase(config, event, 3, ['localized']) == 'localized'
@@ -42,12 +43,13 @@ def test_settings_preserve_defaults_and_platform_precedence(monkeypatch):
     first = catalog.load_voice_fx_config({'voice_fx': {'ack_phrases': ['first']}})
     second = catalog.load_voice_fx_config({'voice_fx': {'ack_phrases': ['second']}})
     legacy = catalog.load_voice_fx_config({})
-    assert [catalog.select_phrase(c, 'busy') for c in (first, second, legacy)] == ['first', 'second', 'legacy']
+    assert [catalog.select_phrase(c, 'tool_call') for c in (first, second, legacy)] == ['first', 'second', 'legacy']
     assert first['speech_gain'] == 0.5
     assert first['enabled'] is False
     assert catalog.select_phrase(first, 'join') is None
-    first['ack_enabled'] = False
     assert catalog.select_phrase(first, 'busy') is None
+    first['ack_enabled'] = False
+    assert catalog.select_phrase(first, 'tool_call') is None
     assert catalog.select_phrase(second, 'unknown') is None
 
 
@@ -92,8 +94,8 @@ async def test_playback_rechecks_binding_after_synthesis(tmp_path, monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('event,synthesizes', [('cancellation', False), ('busy', True)])
-async def test_event_ack_skips_live_speech_but_busy_keeps_layering(monkeypatch, event, synthesizes):
+@pytest.mark.parametrize('event,synthesizes', [('cancellation', False), ('busy', False), ('tool_call', True)])
+async def test_event_ack_skips_live_speech_but_tool_call_keeps_layering(monkeypatch, event, synthesizes):
     adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
     adapter._voice_fx_cfg.update(ack_enabled=True, event_acks_enabled=True)
     adapter._voice_mixers = {1: MagicMock(speech_active=True)}
@@ -116,6 +118,9 @@ acknowledgements:
   tool_call:
     groups:
       general: {phrases: ["[sarcastic] On it."]}
+  busy:
+    groups:
+      general: {phrases: ["Still working; joined anyway."]}
   model_switch:
     groups:
       general: {phrases: ["You're on [name] now."]}
@@ -145,9 +150,40 @@ def test_catalog_filters_by_model_weights_groups_and_fills_name(tmp_path, monkey
     assert seen == {"You're on [name] now.": 1.0}
 
 
-def test_catalog_tool_call_backs_busy_ack_and_keeps_audio_tags(tmp_path):
+def test_catalog_tool_call_wins_and_keeps_audio_tags(tmp_path):
     config = catalog_config(tmp_path, busy_ack_phrases=['configured'])
-    assert catalog.select_phrase(config, 'busy') == '[sarcastic] On it.'
+    assert catalog.select_phrase(config, 'tool_call') == '[sarcastic] On it.'
+
+
+def test_busy_join_reads_catalog_busy_and_its_own_config_key(tmp_path):
+    config = catalog_config(tmp_path)
+    assert catalog.select_phrase(config, 'busy') == 'Still working; joined anyway.'
+    config.update(phrase_catalog={}, busy_ack_phrases=['tool'], busy_join_ack_phrases=['joined busy'])
+    assert catalog.select_phrase(config, 'busy') == 'joined busy'
+    assert catalog.select_phrase(config, 'tool_call') == 'tool'  # legacy key keeps the tool-call ack
+    config['event_acks_enabled'] = False
+    assert catalog.select_phrase(config, 'busy') is None
+    assert catalog.select_phrase(config, 'tool_call') == 'tool'
+
+
+GLOBS = '''
+schema_version: 2
+acknowledgements:
+  model_switch:
+    groups:
+      smart: {models: {include: ["gpt-*-sol", "Claude-Opus-*"]}, phrases: ["smart"]}
+      dumb: {models: {include: ["*-luna", "*flash*"], exclude: ["gemini-*"]}, phrases: ["dumb"]}
+      exact: {models: {include: ["grok-4"]}, phrases: ["exact"]}
+'''
+
+
+@pytest.mark.parametrize('model,expected', [
+    ('openai/gpt-5.5-sol', 'smart'), ('anthropic/claude-opus-5-5', 'smart'), ('gpt-5-luna', 'dumb'),
+    ('some-flash-lite', 'dumb'), ('gemini-2.5-flash', 'generic'), ('grok-4', 'exact'),
+    ('grok-4-fast', 'generic'), ('gpt-5.5-sol-preview', 'generic')])
+def test_catalog_model_globs(tmp_path, model, expected):
+    config = catalog_config(tmp_path, GLOBS)
+    assert catalog.select_phrase(config, 'model_switch', model=model) == expected
 
 
 def test_missing_catalog_event_or_model_name_uses_config_lists(tmp_path):
@@ -166,7 +202,7 @@ def test_malformed_catalog_logs_and_falls_back(tmp_path, caplog, text):
     config = catalog_config(tmp_path, text)
     assert config['phrase_catalog'] == {}
     assert 'Ignoring voice acknowledgement catalog' in caplog.text
-    assert catalog.select_phrase(config, 'busy') == 'generic'
+    assert catalog.select_phrase(config, 'tool_call') == 'generic'
 
 
 def test_missing_catalog_file_is_silent(tmp_path, caplog):
@@ -180,4 +216,4 @@ def test_settings_load_profile_catalog(monkeypatch, tmp_path):
     monkeypatch.setattr(catalog, 'get_hermes_home', lambda: tmp_path)
     monkeypatch.setattr(catalog, 'read_raw_config', dict)
     config = catalog.load_voice_fx_config({})
-    assert catalog.select_phrase(config, 'busy') == '[sarcastic] On it.'
+    assert catalog.select_phrase(config, 'tool_call') == '[sarcastic] On it.'
