@@ -316,9 +316,10 @@ def _should_exclude(rel_path: Path) -> bool:
 
 
 def _git_out(tree: Path, *args: str) -> str:
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-    return subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True,
-                          timeout=10, check=True, env=env, stdin=subprocess.DEVNULL).stdout
+    from tools.environments.local import build_subprocess_env
+    env = build_subprocess_env(extra={"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
+    return subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=10, check=True, env=env, stdin=subprocess.DEVNULL).stdout
 
 
 def _github_backed_tree(tree: Path) -> Optional[dict]:
