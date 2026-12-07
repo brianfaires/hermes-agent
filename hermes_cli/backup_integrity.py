@@ -115,7 +115,8 @@ def _required_members(homes: list[str]) -> set[str]:
     return {str(Path(home) / "state.db") for home in homes} | {"shared-state.db"}
 
 
-def capture_manifest(root: Path, files: list[tuple[Path, Path]], excluded: set, links: set = frozenset()) -> dict:
+def capture_manifest(root: Path, files: list[tuple[Path, Path]], excluded: set, links: set = frozenset(),
+                     git_trees: list = ()) -> dict:
     """Require native root/named-home coverage before publishing a strict capture.
 
     Native profile metadata resolves custom roots via HERMES_HOME; named homes are
@@ -147,7 +148,8 @@ def capture_manifest(root: Path, files: list[tuple[Path, Path]], excluded: set, 
     sidecars = {db + suffix for db in databases for suffix in ("-wal", "-shm", "-journal")}
     return {"version": 1, "homes": homes, "required": sorted(_required_members(homes)),
             "members": sorted(members - sidecars), "databases": sorted(databases),
-            "excluded_directories": sorted(excluded), "skipped_links": sorted(links), "excluded_sidecars": sorted(members & sidecars),
+            "excluded_directories": sorted(excluded), "skipped_links": sorted(links),
+            "skipped_git": sorted(git_trees, key=lambda t: t["path"]), "excluded_sidecars": sorted(members & sidecars),
             "external_memory": "not collected"}
 
 
