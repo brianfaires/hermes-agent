@@ -505,7 +505,8 @@ discord:
     ack_enabled: true
     event_acks_enabled: true
     ack_phrases: ["Okay."]
-    busy_ack_phrases: ["Working on it."]
+    tool_call_ack_phrases: ["Working on it."]   # legacy name busy_ack_phrases still works
+    busy_join_ack_phrases: ["Still working on it."]
     cancellation_ack_phrases: ["Stopped."]
     join_ack_phrases: ["I'm here."]
     model_switch_ack_phrases: ["Model switched."]
@@ -520,18 +521,21 @@ strings. Missing or invalid catalogs fall back to valid `ack_phrases`, then loca
 built-in phrases. Unknown events are silent. Resume speech requires **strictly more** user
 messages than the threshold; assistant/tool messages do not count. Invalid thresholds use 2.
 
-Busy speech keeps the existing first-tool-call trigger. Cancellation speaks after an accepted
+Tool-call speech keeps the existing first-tool-call trigger and is the only event on without
+`event_acks_enabled`. Cancellation speaks after an accepted
 `/stop` (an idle `/stop` is silent); model speech follows a successful `/model` change; resume
 speech follows a successful `/resume`; `/voice join` speaks after its text binding is installed.
 Failed commands stay silent, and `/voice off` suppresses event speech. An autojoin plugin may
 request `join` (user entry) or `restart_join` (presence reconciliation at ready) after a
-successful join. Speech only plays on the source's current voice/text binding.
+successful join. Any join (`/voice join`, autojoin or restart join) while the bound session
+is mid-turn speaks `busy` instead. Speech only plays on the source's current voice/text binding.
 
 If the profile has `<HERMES_HOME>/voice/acknowledgements.yaml` (schema_version 2), it supplies
-phrases for the events it defines, read once when the adapter starts; the first-tool-call ack
-reads its `tool_call` event. Each phrase takes its effective `enabled`, `weight` and
-`models.include`/`exclude` from `defaults`, then its group, then the phrase itself; only phrases
-matching the active provider-free model name (or `"*"`) are eligible, chosen by weight. `[name]`
+phrases for the events it defines (`tool_call`, `busy`, `join`, ...), read once when the
+adapter starts. Each phrase takes its effective `enabled`, `weight` and
+`models.include`/`exclude` from `defaults`, then its group, then the phrase itself. Entries are
+case-insensitive shell globs (`gpt-*-sol`, `claude-opus-*`, `*-luna`, `"*"`) matched against the
+active provider-free model name; matching phrases are eligible, chosen by weight. `[name]`
 becomes that model name; other bracketed tags such as `[sarcastic]` pass to TTS unchanged.
 Events the file lacks, and a malformed file (logged), use the config lists above.
 
