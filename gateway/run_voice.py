@@ -127,7 +127,8 @@ class GatewayVoiceMixin:
 
     def _voice_join_event(self, source: SessionSource, event: str) -> str:
         """Joining while the bound session is mid-turn speaks ``busy`` instead of *event*."""
-        return "busy" if self._is_session_running(self._session_key_for_source(source)) else event
+        running, key_for = getattr(self, "_is_session_running", None), getattr(self, "_session_key_for_source", None)
+        return "busy" if running and key_for and running(key_for(source)) else event
 
     def _bind_voice_input_callback(self, adapter) -> None:
         """Route voice transcripts back through the adapter that captured them."""
