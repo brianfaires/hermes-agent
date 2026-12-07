@@ -76,7 +76,9 @@ def begin_turn(agent: Any, conversation_history: Any) -> None:
 
 def effective_request_overrides(agent: Any) -> dict[str, Any]:
     """``agent.request_overrides`` plus the fast override while the window is open, minus
-    ``speed`` for a model this session learned has no fast capacity."""
+    ``speed`` for a model this session learned has no fast capacity, and minus ``speed`` on any
+    non-Anthropic transport: a static Anthropic pin survives a fallback, and OpenAI-wire SDKs
+    reject the unknown kwarg."""
     overrides = dict(getattr(agent, "request_overrides", None) or {})
     if getattr(agent, "service_tier", None) in BOUNDED_MODES and time.monotonic() < getattr(agent, "_fast_until", 0.0):
         from hermes_cli.models import resolve_fast_mode_overrides
@@ -86,7 +88,10 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
         overrides.update(
             resolve_fast_mode_overrides(getattr(agent, "model", None), provider=getattr(agent, "provider", None), base_url=base_url) or {}
         )
-    if "speed" in overrides and getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
+    if "speed" in overrides and (
+        getattr(agent, "api_mode", None) != "anthropic_messages"
+        or getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ())
+    ):
         overrides.pop("speed", None)
     from agent.codex_service_tiers import apply_daybreak, negotiate_request_tier
     negotiate_request_tier(agent, overrides)
@@ -95,12 +100,19 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
 
 
 def fast_mode_unprovisioned(api_error: Any, api_kwargs: Any) -> bool:
-    """True for a 429 on a ``speed: "fast"`` request whose fast-mode limit header is 0. The
-    organization has no fast capacity for the model, so waiting or rotating keys cannot help."""
+    """True for a 429 on a ``speed: "fast"`` request whose fast-mode limit header is 0, or whose
+    body says fast mode needs usage credits (subscription/OAuth: ``credits_required``). Either
+    way the account has no fast capacity for the model, so waiting or rotating keys cannot help."""
     if getattr(api_error, "status_code", None) != 429 or not isinstance(api_kwargs, dict):
         return False
     if (api_kwargs.get("extra_body") or {}).get("speed") != "fast":
         return False
+    body = getattr(api_error, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        details = error.get("details") if isinstance(error.get("details"), dict) else {}
+        if details.get("error_code") == "credits_required" or "required for fast mode" in str(error.get("message", "")):
+            return True
     headers = getattr(getattr(api_error, "response", None), "headers", None)
     if headers is None:
         return False
