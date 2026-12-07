@@ -1,4 +1,4 @@
-"""Full backups skip git checkouts whose content GitHub already holds, and record them for re-cloning."""
+"""Full backups skip git checkouts with a GitHub remote, and record them (with unsaved-work counts) for re-cloning."""
 import json
 import sqlite3
 import subprocess
@@ -59,9 +59,10 @@ def test_clean_pushed_github_tree_skipped_and_recorded(make_tree, tmp_path):
     assert entry["bytes"] > 0
 
 
-@pytest.mark.parametrize("change", ["dirty", "staged", "untracked", "unpushed", "stash", "not_github", "git_fails"])
-def test_tree_with_unique_content_is_kept(make_tree, tmp_path, monkeypatch, change):
-    tree = make_tree("work/repo", url="https://gitlab.com/x/y.git" if change == "not_github" else GITHUB)
+@pytest.mark.parametrize("change, uncommitted, unpushed", [
+    ("dirty", 1, 0), ("staged", 1, 0), ("untracked", 1, 0), ("unpushed", 0, 1), ("stash", 0, 0)])
+def test_in_progress_github_tree_skipped_with_counts(make_tree, tmp_path, change, uncommitted, unpushed):
+    tree = make_tree("work/repo")
     if change == "dirty":
         (tree / "README").write_text("edited")
     elif change == "staged":
@@ -75,12 +76,36 @@ def test_tree_with_unique_content_is_kept(make_tree, tmp_path, monkeypatch, chan
     elif change == "stash":
         (tree / "README").write_text("edited")
         git(tree, "stash", "-q")
-    elif change == "git_fails":
+    skipped = []
+    assert walk(tmp_path / "home", skipped) == set()
+    [entry] = skipped
+    assert (entry["uncommitted"], entry["unpushed"]) == (uncommitted, unpushed)
+
+
+@pytest.mark.parametrize("change", ["not_github", "git_fails"])
+def test_tree_without_github_copy_is_kept(make_tree, tmp_path, monkeypatch, change):
+    make_tree("work/repo", url="https://gitlab.com/x/y.git" if change == "not_github" else GITHUB)
+    if change == "git_fails":
         def boom(*args, **kwargs):
             raise subprocess.TimeoutExpired("git", 10)
         monkeypatch.setattr(backup.subprocess, "run", boom)
     skipped = []
     assert "work/repo/README" in walk(tmp_path / "home", skipped)
+    assert skipped == []
+
+
+def test_profile_home_git_tree_is_kept(make_tree, tmp_path):
+    make_tree("profiles/p")
+    skipped = []
+    assert "profiles/p/README" in walk(tmp_path / "home", skipped)
+    assert skipped == []
+
+
+@pytest.mark.parametrize("rel", ["plugins/some-plugin", "profiles/p/plugins/some-plugin"])
+def test_installed_plugin_checkouts_are_kept(make_tree, tmp_path, rel):
+    make_tree(rel)
+    skipped = []
+    assert f"{rel}/README" in walk(tmp_path / "home", skipped)
     assert skipped == []
 
 
@@ -97,8 +122,8 @@ def test_skipping_is_opt_in(make_tree, tmp_path):
     assert "work/repo/README" in files
 
 
-def test_verified_capture_records_and_verifies(make_tree, tmp_path, monkeypatch):
-    make_tree("work/repo")
+def test_verified_capture_records_and_verifies(make_tree, tmp_path, monkeypatch, capsys):
+    (make_tree("work/repo") / "notes.txt").write_text("n")
     home = tmp_path / "home"
     for rel in ("state.db", "shared-state.db"):
         with sqlite3.connect(home / rel) as conn:
@@ -112,6 +137,8 @@ def test_verified_capture_records_and_verifies(make_tree, tmp_path, monkeypatch)
     with zipfile.ZipFile(output) as archive:
         manifest = json.loads(archive.read("backup-manifest.json"))
         assert not any(n.startswith("work/") for n in archive.namelist())
-    assert [t["path"] for t in manifest["skipped_git"]] == ["work/repo"]
+    assert [(t["path"], t["uncommitted"], t["unpushed"]) for t in manifest["skipped_git"]] == [("work/repo", 1, 0)]
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "work/repo/  not backed up: 1 local changes / 0 unpushed commits" in out
     destination = tmp_path / "verified"
     assert backup.run_import(Namespace(zipfile=str(output), verify_only=True, destination=str(destination))) == 0

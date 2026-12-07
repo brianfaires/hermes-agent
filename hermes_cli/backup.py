@@ -322,27 +322,30 @@ def _git_out(tree: Path, *args: str) -> str:
                           errors="replace", timeout=10, check=True, env=env, stdin=subprocess.DEVNULL).stdout
 
 
-def _github_backed_tree(tree: Path) -> Optional[dict]:
-    """Re-clone info when *tree* is a git checkout with nothing GitHub lacks, else ``None``.
+def _github_tree(tree: Path) -> Optional[dict]:
+    """Re-clone info when *tree* is a git checkout with a github.com remote, else ``None``.
 
-    Requires no modified/staged/untracked files (ignored files are regenerable), no stash, and HEAD
-    on a remote-tracking ref of a github.com remote. Local refs only: never fetches. Any git error
-    or timeout returns ``None`` so the tree is archived as before.
+    Dirty files, stashes and unpushed commits do not keep a tree in the backup: in-progress work
+    belongs on a pushed branch. ``uncommitted`` (porcelain lines, untracked included) and
+    ``unpushed`` (HEAD commits on no remote-tracking ref) record what the skip leaves out.
+    Local refs only: never fetches. Any git error or timeout returns ``None`` so the tree is
+    archived as before.
     """
     try:
-        if _git_out(tree, "status", "--porcelain", "--untracked-files=all") or _git_out(tree, "stash", "list"):
-            return None
         urls = {}
         for line in _git_out(tree, "config", "--get-regexp", r"^remote\..*\.url$").splitlines():
             key, _, url = line.partition(" ")
             urls.setdefault(key[len("remote."):-len(".url")], url)
-        containing = _git_out(tree, "for-each-ref", "--contains", "HEAD", "--format=%(refname:short)", "refs/remotes")
-        remote = next((r for r in (ref.split("/", 1)[0] for ref in containing.split())
-                       if "github.com" in urls.get(r, "")), None)
-        if remote is None:
+        github = [r for r, url in urls.items() if "github.com" in url]
+        if not github:
             return None
+        containing = {ref.split("/", 1)[0] for ref in _git_out(
+            tree, "for-each-ref", "--contains", "HEAD", "--format=%(refname:short)", "refs/remotes").split()}
+        remote = next((r for r in github if r in containing), github[0])
         return {"url": urls[remote], "head": _git_out(tree, "rev-parse", "HEAD").strip(),
-                "branch": _git_out(tree, "rev-parse", "--abbrev-ref", "HEAD").strip()}
+                "branch": _git_out(tree, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                "uncommitted": len(_git_out(tree, "status", "--porcelain", "--untracked-files=all").splitlines()),
+                "unpushed": int(_git_out(tree, "rev-list", "--count", "HEAD", "--not", "--remotes"))}
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
@@ -365,8 +368,8 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
     excluded tree, the root-only ``hermes-agent`` carve-out, root runtime trees, per-file rules),
     shared by ``hermes backup`` and the pre-update path so they can never drift.
 
-    With *skipped_git*, git checkouts below the root whose content is already on GitHub
-    (``_github_backed_tree``) are pruned and recorded there for re-cloning; profile homes never are.
+    With *skipped_git*, git checkouts below the root with a github.com remote (``_github_tree``)
+    are pruned and recorded there for re-cloning; profile homes never are.
     """
     if not verified:
         reclaim_backup_staging(hermes_root / _PRE_UPDATE_BACKUPS_DIR)
@@ -387,10 +390,10 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
         if skipped_git is not None:
             for d in list(kept):
                 tree, rel = Path(dirpath) / d, rel_dir / d
-                if (rel.parent == Path("profiles") or _is_link_path(tree)
+                if (rel.parent == Path("profiles") or "plugins" in rel.parts or _is_link_path(tree)
                         or not os.path.lexists(tree / ".git")):
                     continue
-                info = _github_backed_tree(tree)
+                info = _github_tree(tree)
                 if info:
                     kept.remove(d)
                     skipped_git.append({"path": rel.as_posix(), **info, "bytes": _tree_bytes(tree)})
@@ -653,10 +656,15 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         print(f"\n  Skipped {len(skipped_external)} memory-provider path(s) outside your home directory "
               "(not portable):\n" + "\n".join(f"    {p}" for p in sorted(skipped_external)[:10]))
     if skipped_git:
-        print(f"\n  Skipped {len(skipped_git)} git checkout(s) already on GitHub "
+        print(f"\n  Skipped {len(skipped_git)} git checkout(s) with a GitHub remote "
               f"({_format_size(sum(t['bytes'] for t in skipped_git))}); re-clone to restore:\n"
               + "\n".join(f"    {t['path']}/  {t['url']} {t['branch']}@{t['head'][:12]}"
                           for t in sorted(skipped_git, key=lambda t: t["path"])))
+        unsaved = [t for t in sorted(skipped_git, key=lambda t: t["path"]) if t["uncommitted"] or t["unpushed"]]
+        if unsaved:
+            print(f"\n  WARNING: {len(unsaved)} skipped checkout(s) hold work not on GitHub and not backed up:\n"
+                  + "\n".join(f"    {t['path']}/  not backed up: {t['uncommitted']} local changes / "
+                              f"{t['unpushed']} unpushed commits" for t in unsaved))
     if skipped_dirs:
         print("\n  Excluded directories:\n" + "\n".join(f"    {d}/" for d in sorted(skipped_dirs)))
     if errors:
