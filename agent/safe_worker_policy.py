@@ -109,16 +109,21 @@ def review_worker_binding(policy: dict) -> dict | None:
     if not restricted:
         return None
     spec = context.get('review_policy')
-    if (not isinstance(spec, dict) or set(spec) != {'version', 'source_revision', 'provider', 'model'}
-            or spec != request.get('review_policy') or type(spec['version']) is not int or spec['version'] != 1):
-        raise ValueError('invalid_review_worker_binding')
-    if (not isinstance(spec['source_revision'], str)
-            or re.fullmatch(r'[0-9a-f]{40}', spec['source_revision']) is None
-            or any(not isinstance(spec[k], str) or not spec[k].strip() for k in ('provider', 'model'))):
+    if not review_policy_spec_valid(spec) or spec != request.get('review_policy'):
         raise ValueError('invalid_review_worker_binding')
     _check_review_identity(policy, request, context)
     _check_review_route(policy, request, spec)
     return spec
+
+
+def review_policy_spec_valid(spec) -> bool:
+    """The frozen v1 shape: exactly version 1, a 40-hex source revision and a non-empty provider
+    and model. Shared by the owner's binding and Kanban card creation so the two cannot drift."""
+    return (isinstance(spec, dict) and set(spec) == {'version', 'source_revision', 'provider', 'model'}
+            and type(spec['version']) is int and spec['version'] == 1
+            and isinstance(spec['source_revision'], str)
+            and re.fullmatch(r'[0-9a-f]{40}', spec['source_revision']) is not None
+            and all(isinstance(spec[k], str) and spec[k].strip() for k in ('provider', 'model')))
 
 
 def _check_review_identity(policy, request, context):

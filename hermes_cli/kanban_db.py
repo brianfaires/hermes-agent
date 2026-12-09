@@ -638,12 +638,16 @@ class Task:
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
+    # Restricted review worker opt-in (``agent.safe_worker_policy`` v1 spec), frozen at create;
+    # the dispatcher forwards it to ``kanban.run``. None = ordinary worker.
+    review_policy: Optional[dict] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
         g = lambda col, default=None: _lossy_text(_row_get(row, col, default))
         parsed = _json_or(g("skills"))
         skills_value = [str(s) for s in parsed if s] if isinstance(parsed, list) else None
+        review_policy = _json_or(g("review_policy"))
         return cls(
             **{col: _lossy_text(row[col]) for col in _TASK_REQUIRED_COLUMNS},
             **{col: _to_epoch(g(col)) for col in _TASK_EPOCH_COLUMNS},  # outside writers may store text: epoch or None
@@ -656,6 +660,7 @@ class Task:
             skills=skills_value,
             goal_mode=bool(g("goal_mode")),
             block_recurrences=int(g("block_recurrences") or 0),
+            review_policy=review_policy if isinstance(review_policy, dict) else None,
         )
 
 
@@ -1019,6 +1024,29 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     return model, provider
 
 
+def _validate_review_policy(
+    spec: Any, model: Optional[str], provider: Optional[str],
+) -> tuple[Optional[dict], Optional[str], Optional[str]]:
+    """``(review_policy, model_override, provider_override)`` for a restricted review card.
+
+    The spec must pass the owner's own v1 shape check, and the card must run on exactly the route
+    it names: a disagreeing override is refused, an absent one is filled from the spec (the owner
+    refuses a worker whose resolved route differs, so a card that cannot match is refused here).
+    """
+    if spec is None:
+        return None, model, provider
+    from agent.safe_worker_policy import review_policy_spec_valid
+    if not review_policy_spec_valid(spec):
+        raise ValueError(
+            "review_policy must be exactly {version: 1, source_revision: <40-hex commit>, "
+            "provider: <non-empty>, model: <non-empty>}"
+        )
+    spec = {k: spec[k] for k in ("version", "source_revision", "provider", "model")}
+    if (model and model != spec["model"]) or (provider and provider != spec["provider"]):
+        raise ValueError("review_policy provider/model must match the card's model/provider override")
+    return spec, spec["model"], spec["provider"]
+
+
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     """Lowercase-assignee normalization for Kanban rows (dashboard/CLI parity)."""
     if assignee is None:
@@ -1168,6 +1196,7 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    review_policy: Optional[dict] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1177,6 +1206,7 @@ def create_task(
     instead of a duplicate. ``max_runtime_seconds``: cap before the dispatcher
     SIGTERMs and re-queues. ``model_override``/``provider_override`` pin the
     worker model (provider requires model); ``reasoning_effort`` is independent.
+    ``review_policy``: restricted review worker opt-in, see ``_validate_review_policy``.
     ``creator_task_id``: inherit durable session/subscriptions independently of
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
@@ -1189,6 +1219,8 @@ def create_task(
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
+    review_policy, model_override, provider_override = _validate_review_policy(
+        review_policy, model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1267,8 +1299,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract,
+                        review_policy
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1278,6 +1311,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        json.dumps(review_policy, sort_keys=True) if review_policy is not None else None,
                     ),
                 )
                 for pid in parents:
@@ -1300,6 +1334,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        **({"review_policy": review_policy} if review_policy is not None else {}),
                     },
                 )
                 if task_status == "blocked":
