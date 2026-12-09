@@ -53,8 +53,30 @@ jobs:
             done
             echo "lane $lane: ok=$ok hang=$hang bad=$bad" | tee /tmp/vx/summary-$lane
           }
-          for lane in a b c d; do probe $lane & done
-          wait
+          loop() {
+            local lane=$1 hang=0 ok=0 bad=0
+            for i in $(seq 1 "$ITERATIONS"); do
+              log=/tmp/vx/t-$lane-$i.log
+              start=$(date +%s)
+              scripts/run_tests.sh tests/gateway/test_active_list_viewer_requests.py \
+                -p tests._viewer_exit_diag --file-retries 0 --file-timeout 120 -q >"$log" 2>&1
+              rc=$?
+              took=$(( $(date +%s) - start ))
+              if grep -q "Timeout (0:00\|exceeded; process tree" "$log"; then
+                hang=$((hang+1)); echo "::warning::test lane $lane run $i HANG (rc=$rc, ${took}s)"; cp "$log" /tmp/vx/HANG-t-$lane-$i.log
+              elif [ "$rc" -eq 0 ]; then ok=$((ok+1)); else bad=$((bad+1)); echo "test lane $lane run $i rc=$rc ${took}s"; cp "$log" /tmp/vx/BAD-t-$lane-$i.log; fi
+            done
+            echo "test lane $lane: ok=$ok hang=$hang bad=$bad" | tee /tmp/vx/summary-t-$lane
+          }
+          # Load like the full suite: CPU hogs beside the lanes (the hang was only ever seen mid-suite).
+          scripts/run_tests.sh tests/gateway/test_active_list_viewer_requests.py --file-retries 0 -q >/tmp/vx/warm.log 2>&1 || cat /tmp/vx/warm.log
+          hogs=()
+          for h in 1 2 3 4 5 6; do python3 -c "while True: pass" & hogs+=($!); done
+          lanes=()
+          for lane in a b; do probe $lane & lanes+=($!); done
+          for lane in a b c d; do loop $lane & lanes+=($!); done
+          wait "${lanes[@]}"
+          kill "${hogs[@]}" 2>/dev/null; wait 2>/dev/null
           cat /tmp/vx/summary-*
           for f in /tmp/vx/HANG-* /tmp/vx/BAD-*; do [ -e "$f" ] || continue; echo "=================== $f"; cat "$f"; done
           echo "=================== sample log"; cat /tmp/vx/a-1.log
