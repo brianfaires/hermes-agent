@@ -512,6 +512,12 @@ KANBAN_CREATE_SCHEMA = _schema(
             "Declare at creation: local-only (default), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
         )),
+        "review_policy": _prop("object", (
+            "Restricted passive review worker opt-in, frozen at creation: exactly "
+            "{version: 1, source_revision: <40-hex commit>, provider, model}. The card runs on that "
+            "provider/model (a disagreeing model/provider is refused) and the dispatcher forwards it "
+            "to the owner, which restricts the worker. Omit for an ordinary worker."
+        )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "
                 "continuation turns the worker may take before the task "

@@ -508,6 +508,9 @@ class KanbanRunParams(Params):
     run_id: int
     claim_lock: str
     db: str | None = None
+    # The card's frozen restricted-review spec (``agent.safe_worker_policy``), forwarded by the
+    # dispatcher only for a card created with one; the owner refuses a mismatch with the card.
+    review_policy: dict[str, JsonValue] | None = None
 
 
 class KanbanRunResult(Result):

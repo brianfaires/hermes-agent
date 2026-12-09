@@ -146,14 +146,21 @@ So lane authors don't have to reimplement these:
 
 ## Restricted review workers
 
-A trusted native owner can add `review_policy` to `kanban.run` (alongside board, task, run and
-claim lock) to start a review worker with automatic non-inference traffic off:
+Create the card with a `review_policy` (`kanban_create(review_policy={...})` or
+`hermes kanban create --review-policy '<json>'`) to run its worker with automatic non-inference
+traffic off:
 
 ```json
 {"version": 1, "source_revision": "<40-hex commit>", "provider": "custom", "model": "review-model"}
 ```
 
-The card must already resolve to that provider and model; fallback chains, smart routing, hook
+The policy is validated at creation, frozen for the card's life and shown by `show`. The card runs
+on exactly that provider and model: an omitted model/provider override is filled from the policy, a
+disagreeing one is refused. On every dispatch the dispatcher forwards the policy to `kanban.run`, and
+the owner refuses a dispatch of that card without the identical policy. Cards created without one
+run exactly as before.
+
+The card must resolve to that provider and model; fallback chains, smart routing, hook
 consent, editor MCP and safe/config-only mode are refused. The child binds the restriction before
 runtime imports and skips external memory, plugin/context-engine discovery, MCP, shell/outbound
 hooks and shared metrics. Native tools, skills and profile identity stay. Restores and retries keep
@@ -161,4 +168,4 @@ the restriction. The `owner_admitted` event carries a small `review_policy` rece
 restriction flags) — a policy record, not proof of what the reviewer read.
 
 Limits: this covers the fresh child only. It is not an egress sandbox: deliberate tool calls and the
-owner's own background traffic are unaffected. The dispatcher never adds `review_policy` on its own.
+owner's own background traffic are unaffected. The dispatcher adds `review_policy` only for a card created with one.
