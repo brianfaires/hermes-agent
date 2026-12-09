@@ -1224,9 +1224,9 @@ def require_mcp_2_sdk():
 
 
 def pytest_unconfigure(config):
+    _arm_exit_hang_dump()  # first: a hang in the cleanup below is dumped too
     _reap_session_hermes_processes(config)
     _remove_relocated_basetemp(config)
-    _arm_exit_hang_dump()
 
 
 # A file whose tests all passed but whose process then never exits is killed silently at the runner's
