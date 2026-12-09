@@ -131,10 +131,28 @@ class GatewayVoiceMixin:
         return "busy" if running and key_for and running(key_for(source)) else event
 
     def _bind_voice_input_callback(self, adapter) -> None:
-        """Route voice transcripts back through the adapter that captured them."""
+        """Route voice transcripts back through the adapter that captured them, and give its
+        receive path the profile scope its STT runs under."""
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = functools.partial(
                 self._handle_voice_channel_input, adapter=adapter)
+            adapter._voice_stt_scope = functools.partial(self._voice_capture_scope, adapter)
+
+    def _voice_capture_scope(self, adapter):
+        """``async with`` scope for STT on *adapter*'s voice receive path: its OWNER profile's.
+
+        The listen loop runs outside any turn (a plugin autojoin listener or a timeout task can
+        spawn it), so under multiplexing an unscoped ``get_secret`` in the STT provider fails
+        closed and every utterance is dropped. The bot that captured the audio is the one whose
+        STT config and credentials apply, as its voice config already is (``_owner_voice_config``).
+        A secondary whose profile no longer resolves binds nothing: its reads keep failing closed
+        rather than borrowing the launch profile's."""
+        from gateway.run import _async_profile_runtime_scope
+        # Static helpers called on their class: this mixin is also used without the adapter mixin.
+        from gateway.run_adapters import GatewayAdapterLifecycleMixin as lifecycle
+        owner = getattr(adapter, "_owner_profile", None)
+        home = lifecycle._routed_profile_home(owner) if isinstance(owner, str) and owner else None
+        return lifecycle._async_scope_or_null(_async_profile_runtime_scope, home)
 
     def _load_voice_modes(self) -> dict[str, str]:
         try:
