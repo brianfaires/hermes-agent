@@ -1,0 +1,52 @@
+name: DIAG t9c (temporary, never merged)
+
+on:
+  push:
+    branches: ['diag/t9c-ci']
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    name: diag ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [net, blocked]
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: ./.github/actions/setup-pm
+        with:
+          packages: ripgrep,pnpm
+          extras: '["all", "messaging", "tts-premium", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+      - name: Probe catalog endpoints
+        run: |
+          set -x
+          curl -sS -o /dev/null -w '%{http_code} %{time_total}s %{size_download}B %{redirect_url}\n' https://hermes-agent.nousresearch.com/docs/api/plugin-catalog.json || true
+          curl -sSL -o /tmp/cat.json -w '%{http_code} %{time_total}s %{size_download}B\n' https://hermes-agent.nousresearch.com/docs/api/plugin-catalog.json || true
+          nproc; free -m
+      - name: Run the four inherited failures
+        env:
+          PYTHON_CPU_COUNT: '4'
+        run: |
+          if [ "${{ matrix.mode }}" = blocked ]; then touch /tmp/diag-block-net; fi
+          cp scripts/ci/test_durations.json test_durations.json
+          scripts/run_tests.sh -j 4 --file-timeout 600 -q --file-retries 0 \
+            tests/gateway/test_session_group_peer_setup_daemons.py \
+            tests/gateway/test_session_group_peer_daemons.py \
+            tests/gateway/test_native_startup_recovery.py \
+            tests/acp_adapter/test_gateway_new_cold.py || echo "TESTS FAILED"
+      - name: Summarise daemon timings
+        if: always()
+        run: |
+          for d in /tmp/diag-logs/*; do echo "== $d $(cat $d/timing.txt)"; done
+          grep -h "HTTP Request" /tmp/diag-logs/*/*.log | sort | uniq -c | sort -rn | head -30 || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: diag-${{ matrix.mode }}
+          path: /tmp/diag-logs

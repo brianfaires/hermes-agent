@@ -232,6 +232,7 @@ def test_peer_member_on_another_gateway_joins_replies_stops_recovers_and_is_revo
             invitation = await invite(target_ws, room)
             assert invitation['catalog'] == catalog and invitation['target_profile'] == 'default', invitation
             registered = await _register(home_ws, catalog, invitation['grant'])
+            assert 'result' in registered, registered
             assert registered['result'] == {
                 'registered': True, 'mode': 'direct', 'transport_security': 'loopback',
                 'target_install_id': catalog['installation_id'], 'target_profile': 'default'}, registered
@@ -284,6 +285,7 @@ def test_peer_member_on_another_gateway_joins_replies_stops_recovers_and_is_revo
             (_, trace, cancel_scope), = stored_route()
             invitation = await invite(target_ws, room)
             registered = await _register(home_ws, catalog, invitation['grant'])
+            assert 'result' in registered, registered
             assert registered['result']['registered'], registered
             assert stored_route() == [(invitation['grant'], trace, cancel_scope)]
 

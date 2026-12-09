@@ -52,7 +52,25 @@ CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', '
 
 
 def child_env():
-    return {k: os.environ[k] for k in CHILD_ENV_KEYS if k in os.environ}
+    env = {k: os.environ[k] for k in CHILD_ENV_KEYS if k in os.environ}
+    if Path('/tmp/diag-block-net').exists():  # DIAG ONLY
+        env.update(HTTPS_PROXY='http://127.0.0.1:9', HTTP_PROXY='http://127.0.0.1:9', ALL_PROXY='http://127.0.0.1:9',
+                   https_proxy='http://127.0.0.1:9', http_proxy='http://127.0.0.1:9',
+                   NO_PROXY='127.0.0.1,localhost,::1', no_proxy='127.0.0.1,localhost,::1')
+    return env
+
+
+def _diag_copy(home, proc, started):  # DIAG ONLY
+    import shutil
+    out = Path('/tmp/diag-logs') / f'{Path(home).parent.name}-{Path(home).name}-{proc.pid}'
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'timing.txt').write_text(f'ready_after={started}\n')
+    for p in [*Path(home).glob('*.log'), *Path(home).glob('logs/*.log'), *Path(home).glob('cache/default-plugins*'),
+              *Path(home).glob('installs/*/bootstrap/*.json')]:
+        try:
+            shutil.copy(p, out / p.name)
+        except OSError:
+            pass
 
 
 async def rpc(ws, method, **params):
@@ -99,6 +117,7 @@ def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
                 except (OSError, ValueError):
                     pass
                 time.sleep(.05)
+            started = round(time.monotonic() - deadline + 120, 1)
             log.flush()
             log.seek(0)
             assert desc.get('state') == 'ready', log.read()
@@ -107,6 +126,10 @@ def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=10)
+            try:
+                _diag_copy(home, proc, locals().get('started'))
+            except Exception as exc:  # DIAG ONLY
+                print('diag copy failed', exc)
 
 
 def probe(tmp_path):

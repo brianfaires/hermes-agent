@@ -101,6 +101,7 @@ def test_a_setup_stopped_between_its_steps_leaves_a_visible_member_that_running_
         async with websocket(g.home, home_desc) as home_ws:
             # The grant outlives its gateway's restart: registering it again seats the member.
             registered = await register(home_ws, setup['grant'])
+            assert 'result' in registered, registered
             assert registered['result']['registered'], registered
             assert await routes(home_ws) == [{'room_id': 'linked', 'member_id': 'reviewer', 'status': 'ready'}]
             await _send(home_ws, 'ask', '@reviewer PEER_PROOF')
