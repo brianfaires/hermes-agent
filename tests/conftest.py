@@ -1226,6 +1226,22 @@ def require_mcp_2_sdk():
 def pytest_unconfigure(config):
     _reap_session_hermes_processes(config)
     _remove_relocated_basetemp(config)
+    _arm_exit_hang_dump()
+
+
+# A file whose tests all passed but whose process then never exits is killed silently at the runner's
+# per-file timeout. If this process is still alive this long after pytest finishes, print every
+# thread's stack to the runner's output (it keeps waiting; the runner's timeout still decides).
+_EXIT_HANG_DUMP_SECONDS = 120
+
+
+def _arm_exit_hang_dump():
+    import faulthandler
+
+    try:
+        faulthandler.dump_traceback_later(_EXIT_HANG_DUMP_SECONDS, file=sys.__stderr__)
+    except (AttributeError, OSError, RuntimeError, ValueError):  # no usable stderr: nothing to dump to
+        pass
 
 
 @pytest.hookimpl(trylast=True)  # after _pytest.tmpdir has built config._tmp_path_factory
