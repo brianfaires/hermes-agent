@@ -1,7 +1,7 @@
 name: TEMP viewer-exit diag (t_e7703994)
 
-# TEMPORARY: loop tests/gateway/test_active_list_viewer_requests.py on the CI image until its
-# post-pass exit hang reproduces, with tests/_viewer_exit_diag.py dumping every thread's stack.
+# TEMPORARY: exit while the session-prompt hook worker is mid first dispatch (lazy plugin discovery and
+# import), many times on the CI image, with a faulthandler dump if the process does not exit.
 # Remove before review.
 
 on:
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   loop:
-    name: viewer-exit loop (${{ matrix.shard }})
+    name: viewer-exit probe (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -27,32 +27,34 @@ jobs:
           packages: ripgrep,pnpm
           extras: '["all", "messaging", "tts-premium", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
           test-environment: 'true'
-      - name: Loop the file
+      - name: Probe exits
         env:
-          PYTHON_CPU_COUNT: '4'
-          ITERATIONS: '40'
+          ITERATIONS: '50'
         run: |
           set -u
           mkdir -p /tmp/vx
-          loop() {
+          echo "python: $HERMES_PYTHON"
+          probe() {
             local lane=$1 hang=0 ok=0 bad=0
             for i in $(seq 1 "$ITERATIONS"); do
+              d=/tmp/vx/home-$lane-$i; mkdir -p "$d/.hermes" "$d/tmp"
+              delay=$(python3 -c "import random; print(round(random.uniform(0.05, 4.0), 2))")
               log=/tmp/vx/$lane-$i.log
               start=$(date +%s)
-              scripts/run_tests.sh tests/gateway/test_active_list_viewer_requests.py \
-                -p tests._viewer_exit_diag --file-retries 0 --file-timeout 120 -q >"$log" 2>&1
-              rc=$?
+              # Piped like the test runner's per-file child, so a grandchild holding stdout also shows.
+              timeout -k 5 60 env -i PATH=/usr/bin:/bin HOME="$d" HERMES_HOME="$d/.hermes" TMPDIR="$d/tmp" \
+                TZ=UTC LANG=C.UTF-8 PYTHON_CPU_COUNT=4 "$HERMES_PYTHON" scripts/ci/tmp_viewer_exit_probe.py "$delay" 2>&1 | cat >"$log"
+              rc=${PIPESTATUS[0]}
               took=$(( $(date +%s) - start ))
-              if grep -q "Timeout (0:00\|exceeded; process tree" "$log"; then
-                hang=$((hang+1)); echo "::warning::lane $lane run $i HANG (rc=$rc, ${took}s)"; cp "$log" /tmp/vx/HANG-$lane-$i.log
-              elif [ "$rc" -eq 0 ]; then ok=$((ok+1)); else bad=$((bad+1)); echo "lane $lane run $i rc=$rc ${took}s"; cp "$log" /tmp/vx/BAD-$lane-$i.log; fi
+              if grep -q "Timeout (0:00" "$log" || [ "$rc" -ge 124 ] || [ "$took" -ge 30 ]; then
+                hang=$((hang+1)); echo "::warning::lane $lane run $i HANG (rc=$rc, ${took}s, delay=$delay)"; cp "$log" /tmp/vx/HANG-$lane-$i.log
+              elif [ "$rc" -eq 0 ]; then ok=$((ok+1)); else bad=$((bad+1)); echo "lane $lane run $i rc=$rc ${took}s delay=$delay"; cp "$log" /tmp/vx/BAD-$lane-$i.log; fi
+              rm -rf "$d"
             done
             echo "lane $lane: ok=$ok hang=$hang bad=$bad" | tee /tmp/vx/summary-$lane
           }
-          # Warm the test environment once, then four concurrent lanes, like the suite's -j 4.
-          scripts/run_tests.sh tests/gateway/test_active_list_viewer_requests.py --file-retries 0 -q >/tmp/vx/warm.log 2>&1 || cat /tmp/vx/warm.log
-          for lane in a b c d; do loop $lane & done
+          for lane in a b c d; do probe $lane & done
           wait
           cat /tmp/vx/summary-*
           for f in /tmp/vx/HANG-* /tmp/vx/BAD-*; do [ -e "$f" ] || continue; echo "=================== $f"; cat "$f"; done
-          echo "=================== sample passing log"; cat /tmp/vx/a-1.log
+          echo "=================== sample log"; cat /tmp/vx/a-1.log
