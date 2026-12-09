@@ -1,0 +1,58 @@
+name: TEMP viewer-exit diag (t_e7703994)
+
+# TEMPORARY: loop tests/gateway/test_active_list_viewer_requests.py on the CI image until its
+# post-pass exit hang reproduces, with tests/_viewer_exit_diag.py dumping every thread's stack.
+# Remove before review.
+
+on:
+  push:
+    branches: ['ang/viewer-exit/**']
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    name: viewer-exit loop (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: ./.github/actions/setup-pm
+        with:
+          packages: ripgrep,pnpm
+          extras: '["all", "messaging", "tts-premium", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+      - name: Loop the file
+        env:
+          PYTHON_CPU_COUNT: '4'
+          ITERATIONS: '40'
+        run: |
+          set -u
+          mkdir -p /tmp/vx
+          loop() {
+            local lane=$1 hang=0 ok=0 bad=0
+            for i in $(seq 1 "$ITERATIONS"); do
+              log=/tmp/vx/$lane-$i.log
+              start=$(date +%s)
+              scripts/run_tests.sh tests/gateway/test_active_list_viewer_requests.py \
+                -p tests._viewer_exit_diag --file-retries 0 --file-timeout 120 -q >"$log" 2>&1
+              rc=$?
+              took=$(( $(date +%s) - start ))
+              if grep -q "Timeout (0:00\|exceeded; process tree" "$log"; then
+                hang=$((hang+1)); echo "::warning::lane $lane run $i HANG (rc=$rc, ${took}s)"; cp "$log" /tmp/vx/HANG-$lane-$i.log
+              elif [ "$rc" -eq 0 ]; then ok=$((ok+1)); else bad=$((bad+1)); echo "lane $lane run $i rc=$rc ${took}s"; cp "$log" /tmp/vx/BAD-$lane-$i.log; fi
+            done
+            echo "lane $lane: ok=$ok hang=$hang bad=$bad" | tee /tmp/vx/summary-$lane
+          }
+          # Warm the test environment once, then four concurrent lanes, like the suite's -j 4.
+          scripts/run_tests.sh tests/gateway/test_active_list_viewer_requests.py --file-retries 0 -q >/tmp/vx/warm.log 2>&1 || cat /tmp/vx/warm.log
+          for lane in a b c d; do loop $lane & done
+          wait
+          cat /tmp/vx/summary-*
+          for f in /tmp/vx/HANG-* /tmp/vx/BAD-*; do [ -e "$f" ] || continue; echo "=================== $f"; cat "$f"; done
+          echo "=================== sample passing log"; cat /tmp/vx/a-1.log
