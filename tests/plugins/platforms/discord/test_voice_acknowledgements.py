@@ -1,6 +1,7 @@
 """Catalogs exercise real selection and native playback with offline synthesis/PCM fakes."""
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -109,6 +110,40 @@ async def test_event_ack_skips_live_speech_but_tool_call_keeps_layering(monkeypa
     monkeypatch.setattr(native.asyncio, 'to_thread', run_thread)
     assert await adapter.play_ack_in_voice(1, event=event) is False
     assert bool(calls) is synthesizes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('report', [True, False])
+async def test_join_ack_reports_why_it_did_not_play(monkeypatch, caplog, report):
+    adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
+    adapter._voice_fx_cfg.update(ack_enabled=True, event_acks_enabled=True, join_ack_phrases=['joined'])
+    adapter._voice_mixers = {1: MagicMock(speech_active=False)}
+    adapter._voice_text_channels = {1: 10}
+
+    async def run_thread(fn, *args, **kwargs):
+        return json.dumps({'success': False, 'error': 'ElevenLabs request failed'})
+
+    monkeypatch.setattr(native.asyncio, 'to_thread', run_thread)
+    with caplog.at_level(logging.DEBUG, logger=native.logger.name):
+        assert await adapter.play_voice_event_ack(1, 'join', report_skips=report) is False
+        adapter._voice_fx_cfg['ack_enabled'] = False
+        assert await adapter.play_voice_event_ack(1, 'join', report_skips=report) is False
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    if report:
+        assert len(warnings) == 2
+        assert 'text-to-speech failed: ElevenLabs request failed' in warnings[0]
+        assert 'ack_enabled is off' in warnings[1]
+    else:
+        assert warnings == [] and 'ack_enabled is off' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_join_ack_without_runner_logs_warning(caplog):
+    adapter = native.DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
+    adapter.gateway_runner = None
+    with caplog.at_level(logging.WARNING, logger=native.logger.name):
+        assert await adapter.acknowledge_voice_join(1, source={}) is False
+    assert 'no gateway runner is attached' in caplog.text
 
 
 CATALOG = '''
