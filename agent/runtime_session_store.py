@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
@@ -121,7 +122,17 @@ class WorkerRPC:
     No owner-loop synchronous self-RPC or SQLite fallback is permitted.
     One connection serves every call (serialized by ``lock``, correlated by id); it is
     discovered, identified and ticketed on connect exactly as each call once was.
+
+    Every call waits ``receipt_timeout_s`` for its reply. ``worker.persist`` then keeps reading the
+    same connection up to ``persist_receipt_budget_s`` in total, never resending: a busy owner
+    (a stalled loop, a contended state.db, a saturated executor) answers late, and failing the
+    turn at 20 s made the owner fence a write it was about to commit as ``unknown``. The budget
+    stays well inside the 300 s turn lease: a renewal (every 60 s) queued behind a slow persist and
+    then slow itself still lands at 60 + 2 x 90 = 240 s.
     """
+    receipt_timeout_s = 20.0
+    persist_receipt_budget_s = 90.0
+
     def __init__(self, home):
         self.home = Path(home).resolve()
         self.lock = threading.Lock()
@@ -159,6 +170,20 @@ class WorkerRPC:
                                        max_size=8 * 1024 * 1024, proxy=None, ping_interval=None))
         return self.link
 
+    def _receive(self, link, method):
+        started = time.monotonic()
+        try:
+            return link.receive(self.receipt_timeout_s)
+        except TimeoutError:
+            extra = self.persist_receipt_budget_s - self.receipt_timeout_s
+            if method != 'worker.persist' or extra <= 0:
+                raise
+        logger.warning('worker.persist receipt not in %.0fs; waiting up to %.0fs more on the same request',
+                       self.receipt_timeout_s, extra)
+        response = link.receive(extra)
+        logger.warning('worker.persist receipt arrived after %.1fs', time.monotonic() - started)
+        return response
+
     def _drop(self):
         link, self.link = self.link, None
         if link is not None:
@@ -194,7 +219,7 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = self._receive(link, method)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
