@@ -153,12 +153,13 @@ def trim_memory(
 
     ``collect=False`` drops the forced full ``gc.collect()`` and only asks the allocator to return
     already-free pages. Every call site on a busy path of a long-lived process passes it (gateway
-    housekeeping tick, agent close, TUI turn completion, post-compression): a full collection walks
-    the whole shared heap with the GIL held, 250-750 ms on a multi-million-object gateway, freezing
+    housekeeping tick, agent close, agent-cache pressure eviction, TUI turn completion,
+    post-compression): a full collection walks the whole shared heap with the GIL held, 250-750 ms
+    on a multi-million-object gateway and tens of seconds once part of it is swapped out, freezing
     every thread (adapters, streams, API requests) while it runs. Most of what those paths free goes
     by reference counting; cycles wait for ``trim_memory_when_idle``, the timer lanes' one full
-    collection per quiet period. The forced collection otherwise stays only where memory is the
-    emergency (agent-cache pressure eviction) or the process is single-session (slash worker).
+    collection per quiet period. The forced collection stays only where the process is
+    single-session (slash worker).
     """
     enabled, configured_cooldown, log_every_n, info_log_min_delta_mb = _config_settings()
     if not enabled:
