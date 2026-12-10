@@ -9,6 +9,7 @@ except ModuleNotFoundError as exc:
 
 import asyncio
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import sys
@@ -157,6 +158,9 @@ def _submit():
     try:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
+        # A restricted review card's frozen spec; absent for every other card (params unchanged).
+        if 'HERMES_KANBAN_REVIEW_POLICY' in os.environ:
+            params['review_policy'] = json.loads(os.environ['HERMES_KANBAN_REVIEW_POLICY'])
         board_db = os.environ['HERMES_KANBAN_DB']
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):

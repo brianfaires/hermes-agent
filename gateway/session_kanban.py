@@ -47,6 +47,10 @@ def build_kanban_policy(connection, params, config):
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
+    # A card created with a review policy only ever runs as that restricted worker: the dispatch
+    # must carry exactly the card's frozen spec (it can only tighten; cards without one unchanged).
+    if task.review_policy is not None and params.get('review_policy') != task.review_policy:
+        raise AuthorityRefusal('invalid_params', field='review_policy')
     cwd = task.workspace_path
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private)
