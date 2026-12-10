@@ -783,7 +783,8 @@ def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
                 parked = task["status"] in {"blocked", "scheduled"} and record.physical == "trash"
                 if task["status"] not in {"done", "archived", "failed", "cancelled"} and not parked:
                     reasons.append(f"active-owner:{label}")
-                if mark is not None and mark.default and explicit_preservation(task, related):
+                default = record.reason == SHIPPED_DEFAULT_REASON or (mark is not None and mark.default)
+                if default and explicit_preservation(task, related):
                     reasons.append(f"owner-preservation-over-default:{label}")
             elif owner in record.holders or (owner not in record.former_owners and not superseded):
                 reasons.append(f"other-owner:{label}")
