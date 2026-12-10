@@ -51,7 +51,7 @@ def test_policy_persisted_frozen_and_route_filled(conn):
     tid2 = kb.create_task(conn, title="r2", assignee="ang", review_policy=dict(SPEC),
                           model_override="review-model", provider_override="custom")
     assert kb.get_task(conn, tid2).review_policy == SPEC
-    created = [e for e in kb.list_events(conn, tid) if e.kind == "created"][0]
+    created = next(e for e in kb.list_events(conn, tid) if e.kind == "created")
     assert created.payload["review_policy"] == SPEC
 
 
@@ -59,7 +59,7 @@ def test_absent_policy_unchanged(conn):
     tid = kb.create_task(conn, title="plain", assignee="ang")
     task = kb.get_task(conn, tid)
     assert task.review_policy is None and task.model_override is None
-    created = [e for e in kb.list_events(conn, tid) if e.kind == "created"][0]
+    created = next(e for e in kb.list_events(conn, tid) if e.kind == "created")
     assert "review_policy" not in created.payload
 
 
@@ -170,8 +170,13 @@ def test_dispatch_forwards_policy_to_owner(monkeypatch, tmp_path, conn, kanban_h
         return SimpleNamespace(pid=4245)
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    # A dispatcher running inside a review worker inherits that worker's policy: it must never
+    # reach an ordinary card, and a policy card always gets its own frozen spec.
+    monkeypatch.setenv("HERMES_KANBAN_REVIEW_POLICY", json.dumps(SPEC | {"source_revision": "c" * 40}))
     kbd._default_spawn(task, str(workspace))
     assert ("HERMES_KANBAN_REVIEW_POLICY" in captured["env"]) is with_policy
+    if with_policy:
+        assert json.loads(captured["env"]["HERMES_KANBAN_REVIEW_POLICY"]) == SPEC
     actor = SessionActor("owner", str(profile), frozenset({"session:create"}), "transport")
     connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(profile)), actor=actor, native_owner=True)
     config = {"model": {"default": "review-model", "provider": "custom"},

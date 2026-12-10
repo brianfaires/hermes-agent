@@ -2850,9 +2850,12 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     if task.claim_lock:
         env["HERMES_KANBAN_CLAIM_LOCK"] = task.claim_lock
     # Restricted review card: the owner client forwards this frozen spec to ``kanban.run``.
-    # Only set for a card created with one so every other card keeps a clean env.
+    # Only set for a card created with one; popped otherwise so an inherited value (a dispatcher
+    # run from inside a review worker) can never restrict an ordinary card.
     if task.review_policy is not None:
         env["HERMES_KANBAN_REVIEW_POLICY"] = json.dumps(task.review_policy, sort_keys=True)
+    else:
+        env.pop("HERMES_KANBAN_REVIEW_POLICY", None)
     # Goal-loop mode (Ralph-style /goal judge loop in cli.py quiet-mode path).
     # Only set when enabled so non-goal tasks keep a clean env.
     if task.goal_mode:
