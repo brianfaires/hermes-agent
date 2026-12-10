@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import subprocess
 
-
+from tests.docker.conftest import OFFLINE_RUN_ARGS
 
 
 def test_chat_subcommand_passthrough(built_image: str) -> None:
@@ -20,7 +20,7 @@ def test_chat_subcommand_passthrough(built_image: str) -> None:
     Uses ``--help`` so the call doesn't need an upstream model configured.
     """
     r = subprocess.run(
-        ["docker", "run", "--rm", built_image, "chat", "--help"],
+        ["docker", "run", "--rm", *OFFLINE_RUN_ARGS, built_image, "chat", "--help"],
         capture_output=True, text=True, timeout=60,
         check=False,
     )
@@ -34,7 +34,7 @@ def test_chat_subcommand_passthrough(built_image: str) -> None:
 def test_bash_pattern(built_image: str) -> None:
     """``docker run <image> bash -c 'echo ok'`` should exec bash directly."""
     r = subprocess.run(
-        ["docker", "run", "--rm", built_image, "bash", "-c", "echo ok"],
+        ["docker", "run", "--rm", *OFFLINE_RUN_ARGS, built_image, "bash", "-c", "echo ok"],
         capture_output=True, text=True, timeout=30,
         check=False,
     )
@@ -49,7 +49,7 @@ def test_container_exit_code_matches_inner_exit(built_image: str) -> None:
     non-zero status when batch fails. Phase 2 (s6) must preserve this.
     """
     r = subprocess.run(
-        ["docker", "run", "--rm", built_image, "sh", "-c", "exit 42"],
+        ["docker", "run", "--rm", *OFFLINE_RUN_ARGS, built_image, "sh", "-c", "exit 42"],
         capture_output=True, text=True, timeout=30,
         check=False,
     )

@@ -17,14 +17,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from tests.docker.conftest import docker_exec_sh, wait_for_container_ready
+from tests.docker.conftest import OFFLINE_RUN_ARGS, docker_exec_sh, wait_for_container_ready
 
 
 def _start_container(
     built_image: str, name: str, *env: str,
 ) -> str:
     """Start a container with given env vars, return its name."""
-    args = ["docker", "run", "-d", "--name", name]
+    args = ["docker", "run", "-d", "--name", name, *OFFLINE_RUN_ARGS]
     for e in env:
         args.extend(["-e", e])
     args.extend([built_image, "sleep", "infinity"])
@@ -111,7 +111,7 @@ def _boot_with_bind_mount(
     built_image: str, name: str, host_dir: Path, *env: str,
 ) -> None:
     """Boot a container with host_dir bind-mounted to /opt/data."""
-    args = ["docker", "run", "-d", "--name", name,
+    args = ["docker", "run", "-d", "--name", name, *OFFLINE_RUN_ARGS,
             "-v", f"{host_dir}:/opt/data"]
     for e in env:
         args.extend(["-e", e])

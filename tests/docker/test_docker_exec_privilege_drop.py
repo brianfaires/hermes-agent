@@ -30,6 +30,8 @@ from collections.abc import Iterator
 
 import pytest
 
+from tests.docker.conftest import OFFLINE_RUN_ARGS
+
 
 # How long to give a `docker run -d` container before declaring it not ready.
 # Generous because under arm64 QEMU emulation cont-init (a Python config
@@ -89,7 +91,7 @@ def sleep_container(built_image: str, container_name: str) -> Iterator[str]:
         capture_output=True, check=False,
     )
     r = subprocess.run(
-        ["docker", "run", "-d", "--name", container_name, built_image,
+        ["docker", "run", "-d", "--name", container_name, *OFFLINE_RUN_ARGS, built_image,
          "sleep", "infinity"],
         capture_output=True, text=True, timeout=30,
         check=False,

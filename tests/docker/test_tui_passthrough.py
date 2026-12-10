@@ -18,6 +18,8 @@ import subprocess
 
 import pytest
 
+from tests.docker.conftest import OFFLINE_RUN_ARGS
+
 pytestmark = pytest.mark.skipif(
     shutil.which("script") is None,
     reason="`script` command not available on this host",
@@ -38,7 +40,7 @@ def test_tty_passthrough_to_container(built_image: str) -> None:
         f'if [ -t 1 ]; then echo "{marker}=$(tput cols)"; else echo "{marker}=NO_TTY"; fi'
     )
     cmd = (
-        f"docker run --rm -t -e COLUMNS=123 {built_image} "
+        f"docker run --rm -t -e COLUMNS=123 {shlex.join(OFFLINE_RUN_ARGS)} {built_image} "
         f"sh -c {shlex.quote(probe)}"
     )
     r = subprocess.run(

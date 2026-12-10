@@ -20,7 +20,7 @@ import subprocess
 
 import pytest
 
-from tests.docker.conftest import docker_exec, docker_exec_sh, wait_for_path, wait_for_log
+from tests.docker.conftest import OFFLINE_RUN_ARGS, docker_exec, docker_exec_sh, wait_for_path, wait_for_log
 
 
 def _docker(*args: str, **kw) -> subprocess.CompletedProcess[str]:
@@ -58,7 +58,7 @@ def restart_container(request, built_image: str):
     _docker("volume", "rm", "-f", volume)
     _docker("volume", "create", volume, timeout=10).check_returncode()
     r = _docker(
-        "run", "-d", "--name", name,
+        "run", "-d", "--name", name, *OFFLINE_RUN_ARGS,
         "-v", f"{volume}:/opt/data",
         built_image, "sleep", "infinity",
         timeout=30,

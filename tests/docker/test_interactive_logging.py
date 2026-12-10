@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from tests.docker.conftest import docker_exec, poll_container, wait_for_docker_logs
+from tests.docker.conftest import OFFLINE_RUN_ARGS, docker_exec, poll_container, wait_for_docker_logs
 
 _FOREGROUND = "CONSOLE_PROBE_FOREGROUND"
 _STDOUT = "CONSOLE_PROBE_SUPERVISED_STDOUT"
@@ -16,7 +16,7 @@ _CATCHALL = "/run/uncaught-logs/current"
 
 
 def _start_console(image: str, name: str, *, tty: bool, env: tuple[str, ...]) -> None:
-    args = ["docker", "run", "-d", "--name", name]
+    args = ["docker", "run", "-d", "--name", name, *OFFLINE_RUN_ARGS]
     if tty:
         args.append("-t")
     for value in env:
@@ -130,6 +130,7 @@ def test_explicit_cmd_logging_is_not_overridden(
             "-dt",
             "--name",
             container_name,
+            *OFFLINE_RUN_ARGS,
             "-e",
             "S6_LOGGING=2",
             "-e",

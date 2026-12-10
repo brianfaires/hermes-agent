@@ -21,6 +21,17 @@ import pytest
 
 IMAGE_TAG = os.environ.get("HERMES_TEST_IMAGE", "hermes-agent-harness:latest")
 
+# Every container these tests boot through the image's real entrypoint runs
+# s6 cont-init, and its stage2 hook installs the catalog's default plugins
+# from the network before services start (docker/stage2-hook.sh). On a CI
+# runner that fetch alone can eat most of the 30s readiness window, so boots
+# time out on network speed instead of the behaviour under test. The product's
+# own opt-out, HERMES_DISABLE_LAZY_INSTALLS=1 (default_plugins.fetch_policy ->
+# "denied"), is passed per container only: the image never sets it, which
+# test_immutable_install_permissions guards. Same isolation the spawned test
+# daemons got in tests/gateway/fixtures/local_recovery_probe.child_env().
+OFFLINE_RUN_ARGS: tuple[str, ...] = ("-e", "HERMES_DISABLE_LAZY_INSTALLS=1")
+
 
 def _docker_available() -> bool:
     """Return True iff a docker CLI is on PATH and the daemon answers."""
@@ -194,7 +205,7 @@ def start_container(
     Returns the container name. Raises on ``docker run`` failure or if
     the container never finishes cont-init within 30s.
     """
-    args = ["docker", "run", "-d", "--name", name]
+    args = ["docker", "run", "-d", "--name", name, *OFFLINE_RUN_ARGS]
     for e in env:
         args.extend(["-e", e])
     args.extend([image, *cmd.split()])

@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import subprocess
 
+from tests.docker.conftest import OFFLINE_RUN_ARGS
+
 
 def test_arbitrary_user_uid_rejected(
     built_image: str,
 ) -> None:
     """docker run --user 1000 must be rejected with actionable guidance."""
     r = subprocess.run(
-        ["docker", "run", "--rm", "--user", "1000:1000",
+        ["docker", "run", "--rm", "--user", "1000:1000", *OFFLINE_RUN_ARGS,
          built_image, "echo", "should_not_reach"],
         capture_output=True, text=True, timeout=60,
         check=False,
@@ -45,7 +47,7 @@ def test_user_pinned_to_hermes_uid_works(
     This is the supported non-root start from #34648 / #34837.
     """
     r = subprocess.run(
-        ["docker", "run", "--rm", "--user", "10000:10000",
+        ["docker", "run", "--rm", "--user", "10000:10000", *OFFLINE_RUN_ARGS,
          built_image, "sh", "-c", "echo OK"],
         capture_output=True, text=True, timeout=60,
         check=False,
