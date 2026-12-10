@@ -33,7 +33,8 @@ from agent.delegation_context import explicit_board_intent_is_pinned, kanban_pat
 from hermes_cli.sqlite_safe_read import connect_tracked
 
 from hermes_cli.worktree_registry import (
-    SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, filesystem_identity, lifecycle_common,
+    SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation, filesystem_identity,
+    lifecycle_common,
     lifecycle_git, lifecycle_lock, observe_checkout, save_checkout_records, legacy_hold_fingerprint, lifecycle_blocker,
     source_landed, unrecoverable_content,
 )
@@ -738,7 +739,8 @@ def _superseded(board: dict, task: dict, mark: _DispositionMark | None) -> bool:
     if mark is None or task["status"] not in _TERMINAL_HOLD_STATUSES:
         return False
     same_board = board["db"] == mark.db
-    if mark.default and not (same_board and task["id"] == mark.owner):
+    rows = [row for table in ("comments", "events", "runs") for row in board[table] if row["task_id"] == task["id"]]
+    if mark.default and not (same_board and task["id"] == mark.owner and not explicit_preservation(task, rows)):
         return False
     times = [task.get("created_at") or 0]
     times += [row["created_at"] for row in board["comments"] if row["task_id"] == task["id"]]
@@ -882,15 +884,15 @@ def _interactive(pid: int) -> bool:
     with open(f"/proc/{pid}/stat", "rb") as stat_file:
         fields = stat_file.read().rpartition(b")")[2].split()
     session, terminal = int(fields[3]), int(fields[4])
+    user = psutil.Process().uids().real
     if not terminal:
-        if session in (0, pid):
+        if session in (0, pid) or user not in psutil.Process(pid).uids():
             return False
         try:
             psutil.Process(session)
         except psutil.NoSuchProcess:
             return True
         return False
-    user = psutil.Process().uids().real
     for member in {pid, session}:
         try:
             if user in psutil.Process(member).uids():
@@ -908,9 +910,11 @@ def _opaque_process_hits(process: psutil.Process, paths: list[str], error: Excep
     made retirement unreachable. What stays readable still bounds them: argv naming the
     checkout is a consumer, and a process in this user's terminal session (or one a closed
     terminal left behind) may sit in it, so both retain. A daemon leading its own tty-less
-    session, or another user's console, is not a checkout consumer. Residual: a same-UID job
-    started with ``setsid``/``systemd-run`` outside the sandbox is not seen; Kanban, session,
-    job and install bindings cover agent use, and Trash keeps such a miss recoverable.
+    session, or another user's console, is not a checkout consumer. Residual, accepted for an
+    explicit ``--apply --select``: a same-UID tty-less process outside the sandbox whose session
+    leader is alive (an editor or VS Code server, a non-pty ``ssh host cmd``, a ``setsid`` or
+    ``systemd-run`` job) is not seen unless its argv names the checkout. Kanban, session, job
+    and install bindings cover agent use, and Trash keeps such a miss recoverable.
     """
     try:
         arguments = process.cmdline()

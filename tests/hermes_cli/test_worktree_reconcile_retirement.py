@@ -252,8 +252,8 @@ def test_orphaned_terminal_job_counts_and_a_service_does_not():
     import subprocess
     read_end, write_end = os.pipe()
     # Both wait on our pipe and exit when we close it: no signal to the reparented orphan.
-    launcher = subprocess.Popen(["setsid", "sh", "-c", f"cat 0<&{read_end} >/dev/null & echo $!"],
-                                pass_fds=(read_end,), stdout=subprocess.PIPE, text=True)
+    launcher = subprocess.Popen(["setsid", "sh", "-c", "exec 3<&0; cat <&3 >/dev/null & echo $!"],
+                                stdin=read_end, stdout=subprocess.PIPE, text=True)
     service = subprocess.Popen(["setsid", "cat"], stdin=read_end, stdout=subprocess.DEVNULL)
     os.close(read_end)
     try:
@@ -266,9 +266,10 @@ def test_orphaned_terminal_job_counts_and_a_service_does_not():
         service.wait()
 
 
-@pytest.mark.parametrize("case", ["binary-conflict", "modify-delete"])
+@pytest.mark.parametrize("case", ["binary-conflict", "modify-delete", "custom-driver"])
 def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
-    """merge-ort can write main's side of a binary or modify/delete conflict without markers."""
+    """merge-ort can write main's side of a binary or modify/delete conflict without markers,
+    and a configured merge driver can resolve to main's side with a clean exit."""
     from hermes_cli.worktree_registry import source_landed
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -277,11 +278,16 @@ def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
     (repo / "doc.txt").write_text("base\n")
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "base")
+    if case == "custom-driver":
+        git(repo, "config", "merge.ours.driver", "true")
+        (repo / ".git" / "info" / "attributes").write_text("doc.txt merge=ours\n")
     git(repo, "checkout", "-qb", "feature")
     if case == "binary-conflict":
         (repo / "bin.dat").write_bytes(b"\x00feature\x00")
-    else:
+    elif case == "modify-delete":
         (repo / "doc.txt").unlink()
+    else:
+        (repo / "doc.txt").write_text("feature line\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "feature work")
     git(repo, "checkout", "-q", "main")
@@ -291,6 +297,20 @@ def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
         (repo / "doc.txt").write_text("main edit\n")
     git(repo, "commit", "-qam", "main work")
     assert source_landed(repo, git(repo, "rev-parse", "feature"), "refs/heads/main") is False
+
+
+@pytest.mark.parametrize("text,preserves", [
+    ("Keep this worktree until Brian reviews the screenshots", True),
+    ("Preservation: keep checkout", True),
+    ("retain the checkout for the successor card", True),
+    ("Don\u2019t delete it yet", True),
+    (json.dumps({"note": "Do not\ndelete this"}), True),
+    ("Keep it small; retain nothing beyond scope", False),
+    ("preserve authorship when salvaging the PR", False),
+])
+def test_closeout_default_recognises_instructions_about_the_checkout(text, preserves):
+    from hermes_cli.worktree_registry import explicit_preservation
+    assert explicit_preservation({"body": ""}, [{"kind": "note", "payload": text}]) is preserves
 
 
 def test_content_only_a_merge_commit_carries_is_not_landed(tmp_path):

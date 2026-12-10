@@ -201,8 +201,9 @@ def source_landed(repo: str | Path, tip: str, main: str) -> bool:
     """Every change on ``tip`` is already on ``main``: ancestry, patch-equivalent commits
     (``git cherry``, only when no merge commit could carry changes it skips), or a squash
     merge proven offline by a conflict-free merge of ``tip`` into ``main`` that gives back
-    ``main``'s own tree. A conflicted merge never counts: merge-ort may write main's side
-    for binary or modify/delete conflicts without markers.
+    ``main``'s own tree. A conflicted merge never counts (merge-ort may write main's side of
+    a binary or modify/delete conflict without markers), and neither does the merge proof in
+    a repository that configures a custom merge driver, which could resolve to main's side.
     """
     if not lifecycle_git(repo, "rev-list", tip, "--not", main).strip():
         return True
@@ -210,6 +211,9 @@ def source_landed(repo: str | Path, tip: str, main: str) -> bool:
         cherry = lifecycle_git(repo, "cherry", main, tip).splitlines()
         if cherry and all(line.startswith("- ") for line in cherry):
             return True
+    drivers = _lifecycle_run(repo, "config", "--get-regexp", r"^merge\..*\.driver$")
+    if drivers.returncode != 1:
+        return False
     merged = _lifecycle_run(repo, "merge-tree", "--write-tree", "--no-messages", main, tip)
     if merged.returncode == 1:
         return False
@@ -223,11 +227,38 @@ def source_landed(repo: str | Path, tip: str, main: str) -> bool:
 SHIPPED_DEFAULT_REASON = ("Default at card close: clean checkout, branch landed on main and origin/main; "
                           "trash checkout and retire branch (reconciler re-verifies every gate)")
 
-# Explicit instructions not to remove a checkout: these stop the closeout default. The broad
-# legacy-hold words ("keep", "retain", "hold") are not enough on their own.
+# An instruction about the checkout itself stops the closeout default: a negated removal verb,
+# or a keep/retain/hold/preserve word within a few words of worktree/checkout/branch. Scope
+# boilerplate such as "Keep it small; retain nothing beyond scope" names no checkout.
+_OBJECT = r"(worktree|checkout|branch)"
+_KEEP = r"(keep\w*|kept|retain\w*|hold\w*|held|park\w*|preserv\w*)"
 _PRESERVATION = re.compile(
-    r"\b(do\s+not|don't|never)\s+(delete|remove|trash|clean\s*up|prune|retire)\b|\bpreserv(e|ed|es|ing)\b",
+    rf"\b(do\s+not|don't|never)\s+(delete|remove|trash|clean\s*up|prune|retire)\b"
+    rf"|\b{_KEEP}\b(\W+\w+){{0,4}}?\W+{_OBJECT}\b|\b{_OBJECT}\b(\W+\w+){{0,4}}?\W+{_KEEP}\b",
     re.IGNORECASE)
+
+
+def _prose(value) -> str:
+    """Stored text as written: JSON payloads decode to their string leaves; typographic
+    apostrophes read as ASCII."""
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        decoded = value
+    leaves = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for item in node.values():
+                walk(item)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif node is not None:
+            leaves.append(str(node))
+
+    walk(decoded)
+    return "\n".join(leaves).replace("\u2019", "'")
 
 
 def explicit_preservation(task: dict, related: list[dict]) -> bool:
@@ -236,7 +267,7 @@ def explicit_preservation(task: dict, related: list[dict]) -> bool:
         texts.extend(str(row.get(key) or "") for key in ("body", "summary", "metadata"))
         if not str(row.get("kind", "")).startswith("checkout_"):
             texts.append(str(row.get("payload") or ""))
-    return any(_PRESERVATION.search(text) for text in texts)
+    return any(_PRESERVATION.search(_prose(text)) for text in texts)
 
 
 def lifecycle_common(repo: str | Path) -> Path:

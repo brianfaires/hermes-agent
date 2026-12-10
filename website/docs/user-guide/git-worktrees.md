@@ -299,6 +299,15 @@ completion/park still commits with a retained, unknown-custody receipt and the r
 The automatic cleaner retains these trees, including adopted checkouts inside task scratch.
 Task status or age alone never authorizes lifecycle retirement.
 
+When a card closes (completion or archive) and its owner never chose a disposition, the
+checkout defaults to `--physical trash --source retire` only if it holds nothing
+unrecoverable, its branch has landed on both `main` and `origin/main`, and the card never
+gives an instruction about the checkout itself (a negated delete/remove/prune, or
+keep/retain/hold/preserve within a few words of worktree/checkout/branch). Otherwise it
+stays retained; record an explicit disposition. The default only requests retirement:
+the reconciler re-verifies every gate, and that default answers only the owner card's own
+earlier words, never another card's hold.
+
 All commands below run in a controller/Ops context. A delegated or task-pinned worker
 cannot run cross-board reconciliation or custody CLI commands. Paths are absolute, and
 board DB inputs must already exist. Commands print JSON; successful commands return 0,
@@ -333,6 +342,10 @@ events remains evidence. A report includes `legacy-prose-hold:DB#TASK:DIGEST` fo
 hold-bearing prose. Its owner can acknowledge that exact digest using
 `disposition --resolve-legacy-hold DIGEST` with a concrete reason. This neither edits prose
 nor releases another task's hold. New hold-bearing prose invalidates the acknowledgment.
+An owner's explicit trash disposition also answers prose and path mentions from done or
+archived cards whose every word predates it (ordered by the owner board's event log;
+across boards, a strictly earlier second). Words written after it retain again, and
+structured holders always block.
 
 ### Report, then select eligible candidates
 
@@ -365,7 +378,10 @@ and consumers. Any drift retains the candidate. A lifecycle Git lock protects th
 from older clients; existing foreign locks remain blockers. Old cleaners cannot unlock,
 remove or delete refs owned by the lifecycle ledger.
 
-The strict gates retain dirty/staged/untracked content, **all ignored content**, any
+The strict gates retain dirty/staged/untracked content, ignored content other than
+regenerable caches (`__pycache__`/`*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`,
+`.hypothesis`, `node_modules`, `test_durations.json`, and at the checkout root `venv`,
+`.venv`, `.tox`, `.nox` and the PM `.hermes/bin` launchers), any
 assume-unchanged/skip-worktree entry, private worktree refs, nested repositories, submodule
 work, protected/history/archive/backup branches, physical holds and unknown state. Expose
 hidden index entries and review their bytes before requesting a new report. This strict
@@ -373,8 +389,18 @@ policy does not change ignored-file policy for unrelated legacy worktrees.
 
 Live process cwd/executable/open files and path references, session/delegate state,
 recorded worker PIDs, installation/job metadata and launcher references also block apply.
-Inaccessible process/store state fails closed. Session retention uses authoritative cwd
-bindings and the native maintenance predicates: history in a bound session remains resumable;
+The reconciler's own open files (its lifecycle lock) are not consumers. Where the kernel
+hides a process's cwd and files (another user namespace, as under the gateway sandbox, or
+a process with capabilities), world-readable facts bound it: argv naming the checkout
+blocks, and a process in this user's terminal session, or one whose terminal session
+leader is gone, retains as unknown. A daemon leading its own tty-less session or another
+user's console does not block. Residual: a hidden same-UID tty-less process with a live
+session leader (an editor server, a non-pty `ssh host cmd`, a `setsid`/`systemd-run` job)
+is not seen unless its argv names the checkout; run the reconciler outside the sandbox for
+full visibility, and weigh this before automating apply. Other unreadable process or
+store state fails closed. Session retention uses authoritative cwd
+bindings and the native maintenance predicates: history in a bound interactive session
+remains resumable; an ended Kanban or subagent session does not bind its cwd;
 nonterminal admissions, open sessions and active loop/heartbeat/goal state also retain it.
 Transcript text mentioning a checkout from an unrelated session is not a live binding.
 Pinned resumable/running delegates retain their structured checkout paths. Each profile's
@@ -409,11 +435,14 @@ not dependency/generation payload trees. The running installation and controller
 from outside the candidate. No process is stopped by this command.
 
 Source retirement additionally requires an eligible feature-ref prefix (`wt/`, `ang/`,
-`hermes/`, `pr-`, `feature/`), no source hold, complete nongrafted local history, and exact
-tip containment in **both** local `main` and local `origin/main`. Their observed tips are
-fingerprinted and rechecked. These are offline refs, not a remote freshness assertion.
-Patch-equivalence alone is insufficient. No remote branch is deleted. Use source retention
-when this proof is unavailable.
+`hermes/`, `pr-`, `feature/`), no source hold, complete nongrafted local history, and that
+the tip has landed in **both** local `main` and local `origin/main`: it is an ancestor; or,
+with no merge commit on the branch, every commit is patch-equivalent (`git cherry`); or a
+conflict-free `merge-tree` of the tip into main returns main's own tree (a squash merge).
+A conflicted merge, or a repository configuring a custom merge driver, is not proof.
+Their observed tips are fingerprinted and rechecked. These are offline refs, not a remote
+freshness assertion. No remote branch is deleted. Use source retention when this proof
+is unavailable.
 
 ### Version 1 records and receipts
 
