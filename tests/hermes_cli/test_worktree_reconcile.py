@@ -472,16 +472,16 @@ def test_source_swap_at_trash_cannot_trash_replacement(inventory, tmp_path, monk
 @pytest.mark.parametrize("consumer", ["history", "resumable", "active", "pending", "delegate"])
 def test_native_completed_claim_uses_structured_consumers(inventory, tmp_path, monkeypatch, capsys, consumer):
     from hermes_cli import worktree_gc
-    from hermes_cli.kanban_db_workspace import adopt_checkout, set_checkout_disposition
+    from hermes_cli.kanban_db_workspace import adopt_checkout, get_checkout, set_checkout_disposition
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_session, seed_messages
     _repo, _trees, checkout, conn, task = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
     claimed = kb.claim_task(conn, task)
-    record = adopt_checkout(conn, task, checkout, expected_run_id=claimed.current_run_id)
+    adopt_checkout(conn, task, checkout, expected_run_id=claimed.current_run_id)
     assert kb.complete_task(conn, task, result="Accepted", fire_lifecycle_hook=False)
     assert kb.get_task(conn, task).current_run_id is None
-    set_checkout_disposition(conn, task, expected_revision=record.revision,
+    set_checkout_disposition(conn, task, expected_revision=get_checkout(conn, task).revision,
                              physical="trash", source="retain", reason="Accepted")
     home = Path(os.environ["HERMES_HOME"])
     home.mkdir(parents=True, exist_ok=True)

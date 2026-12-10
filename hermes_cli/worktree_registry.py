@@ -132,8 +132,12 @@ class Checkout:
         return record
 
 
-def lifecycle_git(repo: str | Path, *args: str) -> str:
-    """Strict, offline Git probe: failures never become empty successful inventory."""
+def lifecycle_git(repo: str | Path, *args: str, accept: tuple[int, ...] = (0,)) -> str:
+    """Strict, offline Git probe: failures never become empty successful inventory.
+
+    ``accept`` names extra exit codes that are answers, not failures (``merge-tree`` exits 1
+    on conflicts and still prints the tree it wrote).
+    """
     executable = next((c.value for c in locate_command("git").candidates if c.present), None)
     if executable is None:
         raise OSError("git executable unavailable")
@@ -146,9 +150,62 @@ def lifecycle_git(repo: str | Path, *args: str) -> str:
         env=env, stdin=subprocess.DEVNULL, capture_output=True,
         text=True, encoding="utf-8", errors="surrogateescape", timeout=30, check=False,
     )
-    if result.returncode:
+    if result.returncode not in accept:
         raise OSError(f"git {args[0]} failed ({result.returncode}): {result.stderr.strip()}")
     return result.stdout
+
+
+# Ignored content a tool rebuilds from the tracked tree; anything else ignored is evidence.
+_REGENERABLE_NAMES = frozenset({
+    "__pycache__", ".pytest_cache", ".pytest-cache", ".ruff_cache", ".mypy_cache", ".hypothesis",
+    ".tox", ".nox", ".venv", "venv", "node_modules",
+    "test_durations.json",  # scripts/run_tests_parallel.py timing cache
+})
+_REGENERABLE_SUFFIXES = (".pyc", ".pyo")
+_REGENERABLE_ROOT_DIRS = (".hermes/bin/",)  # PM-written checkout launchers (pm/environments.py)
+
+
+def _regenerable(entry: str) -> bool:
+    return (any(part in _REGENERABLE_NAMES for part in entry.rstrip("/").split("/"))
+            or entry.endswith(_REGENERABLE_SUFFIXES)
+            or any((entry.rstrip("/") + "/").startswith(root) for root in _REGENERABLE_ROOT_DIRS))
+
+
+def unrecoverable_content(path: str | Path) -> bool:
+    """Staged, modified, untracked or non-regenerable ignored content in a checkout.
+
+    ``matching`` reports an ignored directory once; a directory outside the allowlist is
+    expanded so evidence inside it (``.hermes/`` beside its launchers) still counts.
+    """
+    entries = lifecycle_git(path, "status", "--porcelain", "-z", "--ignored=matching",
+                            "--untracked-files=all").split("\0")
+    for entry in filter(None, entries):
+        if not entry.startswith("!! "):
+            return True
+        relative = entry[3:]
+        if _regenerable(relative):
+            continue
+        if not relative.endswith("/"):
+            return True
+        inside = lifecycle_git(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                               "--", relative).split("\0")
+        if not all(_regenerable(item) for item in inside if item):
+            return True
+    return False
+
+
+def source_landed(repo: str | Path, tip: str, main: str) -> bool:
+    """Every change on ``tip`` is already on ``main``: ancestry, patch-equivalent commits
+    (``git cherry``), or a squash merge, proven offline by merging ``tip`` into ``main``
+    and getting ``main``'s own tree back. Later edits to the same lines read as not landed.
+    """
+    if not lifecycle_git(repo, "rev-list", tip, "--not", main).strip():
+        return True
+    cherry = lifecycle_git(repo, "cherry", main, tip).splitlines()
+    if cherry and all(line.startswith("- ") for line in cherry):
+        return True
+    merged = lifecycle_git(repo, "merge-tree", "--write-tree", "--no-messages", main, tip, accept=(0, 1))
+    return merged.split("\n", 1)[0].strip() == lifecycle_git(repo, "rev-parse", main + "^{tree}").strip()
 
 
 def lifecycle_common(repo: str | Path) -> Path:

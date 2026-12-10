@@ -261,11 +261,13 @@ def read_tree_sessions(conn, worktree_paths: list[str]):
     conn.create_function("hermes_inside_trees", 1, lambda cwd: bool(matches(cwd)), deterministic=True)
     try:
         with closing(conn.execute(
-            f"SELECT s.id, s.cwd, s.chat_id, {_SERVED_SESSION_SQL} AS served, "
-            f"{_RETAINED_SESSION_SQL} AS retained FROM sessions s WHERE hermes_inside_trees(s.cwd)"
+            f"SELECT s.id, s.cwd, s.chat_id, s.source, {_SERVED_SESSION_SQL} AS served, "
+            f"{_RETAINED_SESSION_SQL} AS retained, {_PENDING_SESSION_SQL} AS pending "
+            "FROM sessions s WHERE hermes_inside_trees(s.cwd)"
         )) as rows:
             for row in rows:
-                yield matches(row[1]), dict(zip(("id", "cwd", "chat_id", "served", "retained"), row))
+                yield matches(row[1]), dict(zip(
+                    ("id", "cwd", "chat_id", "source", "served", "retained", "pending"), row))
     finally:
         conn.create_function("hermes_inside_trees", 1, None)
 

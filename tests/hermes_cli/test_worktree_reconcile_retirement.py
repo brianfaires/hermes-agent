@@ -1,0 +1,228 @@
+"""A shipped, finished checkout becomes retirable through the executable reconcile CLI.
+
+Each gate below kept every real checkout retained: kernel-hidden processes, regenerable
+ignored caches, squash-merged branches, holds from finished cards that the owner's later
+disposition answered, and ended worker sessions. Unsafe variants of each still retain.
+"""
+
+import json
+import os
+from pathlib import Path
+
+import psutil
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import worktree_gc
+from hermes_cli.kanban_db_workspace import adopt_checkout, get_checkout, set_checkout_disposition
+from tests.hermes_cli.test_worktree_reconcile import (
+    apply_saved, git, inventory as inventory_fixture, request_retirement, saved_report,
+)
+
+pytestmark = pytest.mark.platforms("linux")
+inventory = inventory_fixture
+
+
+def target_for(report, checkout):
+    return next(t for t in report["targets"] if t["path"] == str(checkout))
+
+
+class HiddenProcess:
+    """A process whose cwd, exe and fds the kernel hides, like one in another user namespace."""
+
+    def __init__(self, pid, argv, cwd=None):
+        self.pid, self._argv, self._cwd = pid, argv, cwd
+
+    def cwd(self):
+        if self._cwd is None:
+            raise psutil.AccessDenied(self.pid)
+        return self._cwd
+
+    def exe(self):
+        raise psutil.AccessDenied(self.pid)
+
+    def open_files(self):
+        raise psutil.AccessDenied(self.pid)
+
+    def cmdline(self):
+        return self._argv
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("daemon", None),
+    ("interactive", "unknown-process-state:4242:AccessDenied:interactive"),
+    ("argv", "live-process:4242"),
+    ("cwd-visible", "live-process:4242"),
+    ("stat-unreadable", "unknown-process-state:4242:FileNotFoundError"),
+])
+def test_hidden_process_state_is_bounded_by_readable_facts(inventory, tmp_path, monkeypatch, capsys, case, expected):
+    checkout = inventory[2]
+    argv = ["/usr/bin/daemon", str(checkout / "pkg")] if case == "argv" else ["/usr/bin/daemon", "--session"]
+    process = HiddenProcess(4242, argv, str(checkout / "pkg") if case == "cwd-visible" else None)
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter([process]))
+
+    def tty(pid):
+        if case == "stat-unreadable":
+            raise FileNotFoundError(f"/proc/{pid}/stat")
+        return case == "interactive"
+
+    monkeypatch.setattr(worktree_gc, "_interactive", tty)
+    request_retirement(inventory)
+    target = target_for(saved_report(inventory, tmp_path / f"{case}.json", capsys), checkout)
+    process_reasons = [r for r in target["reasons"] if r.split(":")[0] in {"live-process", "unknown-process-state"}]
+    assert process_reasons == ([expected] if expected else [])
+    assert target["action"] == ("trash-checkout" if expected is None else "retain")
+
+
+def test_interactive_flag_reads_raw_controlling_terminal():
+    stat = Path(f"/proc/{os.getpid()}/stat").read_bytes()
+    assert worktree_gc._interactive(os.getpid()) == (int(stat.rpartition(b")")[2].split()[4]) != 0)
+
+
+def test_apply_with_a_real_scan_of_its_own_process_does_not_drift(inventory, tmp_path, monkeypatch, capsys):
+    """The apply holds the lifecycle lock inside the main checkout's .git; that fd is not a consumer."""
+    checkout = inventory[2]
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter([psutil.Process()]))
+    request_retirement(inventory)
+    receipt = tmp_path / "own-process.json"
+    report = saved_report(inventory, receipt, capsys)
+    assert apply_saved(inventory, receipt, report) == 0, json.loads(receipt.read_text())["actions"]
+    assert not checkout.exists()
+
+
+@pytest.mark.parametrize("paths,retired", [
+    (["pkg/__pycache__/mod.cpython-311.pyc", ".pytest_cache/v/cache/nodeids", "node_modules/a/index.js",
+      ".venv/bin/python", "test_durations.json", ".hermes/bin/hermes"], True),
+    ([".hermes/bin/hermes", ".hermes/review-notes.md"], False),
+    (["build-output/report.txt"], False),
+])
+def test_only_regenerable_ignored_content_is_disposable(inventory, tmp_path, monkeypatch, capsys, paths, retired):
+    repo, _trees, checkout, _conn, _task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    (repo / ".git" / "info" / "exclude").write_text(
+        "__pycache__/\n.pytest_cache/\nnode_modules/\n.venv/\ntest_durations.json\n.hermes/\nbuild-output/\n")
+    for relative in paths:
+        (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / relative).write_text("generated\n")
+    target = target_for(saved_report(inventory, tmp_path / "ignored.json", capsys), checkout)
+    assert ("dirty-staged-untracked-or-ignored" not in target["reasons"]) == retired
+    assert target["action"] == ("trash-checkout" if retired else "retain")
+
+
+def land(repo, checkout, how):
+    """Two feature commits, then land them on main (and origin/main) the way ``how`` says,
+    between unrelated main commits so no landed commit can share the branch's object id."""
+    (repo / "earlier.txt").write_text("earlier main work\n")
+    git(repo, "add", "earlier.txt")
+    git(repo, "commit", "-m", "earlier main work")
+    for name in ("one", "two"):
+        (checkout / f"{name}.txt").write_text(f"{name}\n")
+        git(checkout, "add", f"{name}.txt")
+        git(checkout, "commit", "-m", f"feature {name}")
+    if how == "squash":
+        git(repo, "merge", "--squash", "wt/feature")
+        git(repo, "commit", "-m", "feature (#1)")
+    elif how == "cherry-pick":
+        git(repo, "cherry-pick", "main..wt/feature")
+    elif how == "partial":
+        git(repo, "checkout", "wt/feature~1", "--", "one.txt")
+        git(repo, "commit", "-m", "only half of the feature")
+    (repo / "later.txt").write_text("later main work\n")
+    git(repo, "add", "later.txt")
+    git(repo, "commit", "-m", "later main work")
+    git(repo, "update-ref", "refs/remotes/origin/main", "main")
+
+
+@pytest.mark.parametrize("how,landed", [("squash", True), ("cherry-pick", True), ("partial", False)])
+def test_squash_landed_branch_is_retired_and_unlanded_work_is_kept(inventory, tmp_path, monkeypatch, capsys, how, landed):
+    repo, _trees, checkout, _conn, _task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    land(repo, checkout, how)
+    record = request_retirement(inventory, source="retire")
+    receipt = tmp_path / f"{how}.json"
+    report = saved_report(inventory, receipt, capsys)
+    target = target_for(report, checkout)
+    assert ("source-not-contained:refs/heads/main" not in target["reasons"]) == landed
+    if not landed:
+        assert target["action"] == "retain"
+        assert git(repo, "rev-parse", record.branch) == record.tip
+        return
+    assert target["action"] == "trash-checkout"
+    assert apply_saved(inventory, receipt, report) == 0
+    assert not checkout.exists()
+    assert "wt/feature" not in git(repo, "branch", "--format=%(refname:short)").splitlines()
+
+
+def test_finished_card_holds_yield_to_the_owners_later_disposition(inventory, tmp_path, monkeypatch, capsys):
+    repo, _trees, checkout, conn, owner = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    audit = kb.create_task(conn, title="Cleanup audit")
+    kb.add_comment(conn, audit, "fixture", f"Retain {checkout} until its feature ships")
+    assert kb.complete_task(conn, audit, result="Audit done", fire_lifecycle_hook=False)
+    kb.add_comment(conn, owner, "fixture", "Keep the checkout until review finishes")
+    record = adopt_checkout(conn, owner, checkout)
+    (checkout / "work.txt").write_text("unlanded\n")  # stops the completion default disposition
+    assert kb.complete_task(conn, owner, result="Shipped", fire_lifecycle_hook=False)
+    (checkout / "work.txt").unlink()
+    held = target_for(saved_report(inventory, tmp_path / "held.json", capsys), checkout)
+    assert any(r.startswith("legacy-prose-hold:") and owner in r for r in held["reasons"])
+    assert any(r.startswith("other-owner:") and audit in r for r in held["reasons"])
+
+    set_checkout_disposition(conn, owner, expected_revision=get_checkout(conn, owner).revision,
+                             physical="trash", source="retain", reason="Reviewed and shipped")
+    released = target_for(saved_report(inventory, tmp_path / "released.json", capsys), checkout)
+    assert released["action"] == "trash-checkout", released["reasons"]
+
+    kb.add_comment(conn, audit, "fixture", f"Preserve {checkout} for a second audit")
+    renewed = target_for(saved_report(inventory, tmp_path / "renewed.json", capsys), checkout)
+    assert renewed["action"] == "retain"
+    assert any(r.startswith("other-owner:") and audit in r for r in renewed["reasons"])
+    assert git(repo, "rev-parse", record.branch) == record.tip
+
+
+@pytest.mark.parametrize("source,bound", [("kanban", False), ("subagent", False), ("cli", True)])
+def test_ended_worker_sessions_do_not_bind_the_checkout(inventory, tmp_path, monkeypatch, capsys, source, bound):
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    checkout = inventory[2]
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    home = Path(os.environ["HERMES_HOME"])
+    home.mkdir(parents=True, exist_ok=True)
+    with open_persistence(profile_scope(home=home)) as store:
+        seed_session(store, "worked", source, cwd=str(checkout), end_reason="ws_orphan_reap")
+        seed_messages(store, "worked", {"role": "user", "content": "Do the card"})
+    target = target_for(saved_report(inventory, tmp_path / f"{source}.json", capsys), checkout)
+    assert any(r.startswith("session-binding:") for r in target["reasons"]) == bound
+    assert target["action"] == ("retain" if bound else "trash-checkout")
+
+
+@pytest.mark.parametrize("state", ["shipped", "dirty", "unlanded", "explicit-retain"])
+def test_completion_defaults_shipped_clean_checkout_to_retirement(inventory, tmp_path, monkeypatch, capsys, state):
+    repo, _trees, checkout, conn, task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    land(repo, checkout, "partial" if state == "unlanded" else "squash")
+    record = adopt_checkout(conn, task, checkout)
+    if state == "dirty":
+        (checkout / "notes.txt").write_text("unsaved\n")
+    if state == "explicit-retain":
+        record = set_checkout_disposition(conn, task, expected_revision=record.revision, physical="retain",
+                                          source="retain", reason="Owner keeps it for a follow-up")
+    kb.add_comment(conn, task, "fixture", "Keep it small; retain nothing beyond scope")
+    assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
+    after = get_checkout(conn, task)
+    if state != "shipped":
+        assert (after.physical, after.source) == ("retain", "retain")
+        assert after.revision == record.revision
+        return
+    assert (after.physical, after.source) == ("trash", "retire")
+    requested = [e for e in kb.list_events(conn, task) if e.kind == "checkout_requested"]
+    assert requested[-1].payload["physical"] == "trash"
+    receipt = tmp_path / "closeout.json"
+    report = saved_report(inventory, receipt, capsys)
+    assert target_for(report, checkout)["action"] == "trash-checkout", target_for(report, checkout)["reasons"]
+    assert apply_saved(inventory, receipt, report) == 0
+    assert not checkout.exists()
+    assert "wt/feature" not in git(repo, "branch", "--format=%(refname:short)").splitlines()
+    assert json.loads(receipt.read_text())["actions"][-1]["phase"] == "complete"
