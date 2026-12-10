@@ -1239,6 +1239,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_receivers: dict[int, VoiceReceiver] = {}  # guild_id -> VoiceReceiver
         self._voice_listen_tasks: dict[int, asyncio.Task] = {}  # guild_id -> listen loop
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
+        self._voice_stt_scope: Optional[Callable] = None  # set by run.py: owner-profile STT scope
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
         # Voice-reply mode ("off"|"voice_only"|"all") per linked text-channel id (set by run.py) so
         # the inactivity timer keeps the bot in channel for /voice off, unlike /voice leave.
@@ -3823,7 +3824,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         try:
             await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
             from tools.transcription_tools import transcribe_audio
-            result = await asyncio.to_thread(transcribe_audio, wav_path)
+            # No turn scope here: bind the capturing bot's profile (set by the runner) so STT
+            # credential reads resolve under multiplexing; to_thread copies it into the worker.
+            stt_scope = getattr(self, "_voice_stt_scope", None)
+            async with (stt_scope() if callable(stt_scope) else nullcontext()):
+                result = await asyncio.to_thread(transcribe_audio, wav_path)
             if not result.get("success"):
                 return
             transcript = result.get("transcript", "").strip()
