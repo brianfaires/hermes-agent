@@ -199,6 +199,8 @@ def test_dispatch_forwards_policy_to_owner(monkeypatch, tmp_path, conn, kanban_h
 
     monkeypatch.setattr(kanban_worker_client, "run", owner)
     with monkeypatch.context() as child:
+        # The client process sees exactly the spawn env (Popen env=), not this dispatcher's.
+        child.delenv("HERMES_KANBAN_REVIEW_POLICY", raising=False)
         for key, value in captured["env"].items():
             child.setenv(key, value)
         assert kanban_worker_client.main() == 0
