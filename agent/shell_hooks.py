@@ -2,10 +2,13 @@
 callbacks on the plugin hook manager, so every ``invoke_hook()`` site dispatches to the scripts.
 Wire: stdin JSON ``{hook_event_name, tool_name, tool_input, session_id, cwd, extra}``; optional stdout
 JSON ``{"decision"|"action": "block"|"modify", ...}`` / ``{"context": ...}`` via ``_parse_response``.
-Exit code 2 blocks a ``pre_tool_call`` even without JSON (Claude-Code / Cursor). Fail open unless ``fail_closed``."""
+Exit code 2 blocks a ``pre_tool_call`` even without JSON (Claude-Code / Cursor). Fail open unless ``fail_closed``.
+Observer events fired on an event-loop thread (the gateway's) run on a daemon thread; their output is ignored."""
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import difflib
 import json
 import logging
@@ -63,6 +66,11 @@ _sync_lock = threading.Lock()
 _launch_consent: set[tuple[str, str, str]] = set()
 _process_accept = False
 _skip_logged: set[tuple[str, str, str]] = set()
+# Observer hooks fired on an event-loop thread run detached (_run_detached); runs in flight per
+# (event, command), capped so a script that hangs to its timeout cannot accumulate threads.
+_DETACHED_MAX_IN_FLIGHT = 3
+_detached_in_flight: dict[tuple[str, str], int] = {}
+_detached_lock = threading.Lock()
 
 
 def _home_key() -> str:
@@ -540,6 +548,45 @@ def _spawn(spec: ShellHookSpec, stdin_json: str) -> dict[str, Any]:
     return result
 
 
+def _on_event_loop_thread() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _run_detached(spec: ShellHookSpec, stdin_json: str) -> None:
+    """Run an observer hook on a daemon thread. On the gateway loop a hook's ``communicate()`` blocks
+    every platform for up to ``spec.timeout`` (a ``fallback_activated`` hook fired during runtime
+    resolution dropped Discord and Telegram on every profile); an observer's result is ignored, so
+    the caller need not wait. In-flight runs per hook are capped so a hanging script cannot pile up
+    threads; the copied context keeps the firing profile's home and secret scope."""
+    key = (spec.event, spec.command)
+    with _detached_lock:
+        if _detached_in_flight.get(key, 0) >= _DETACHED_MAX_IN_FLIGHT:
+            logger.warning("shell hook skipped: %d earlier runs still in flight (event=%s command=%s)",
+                           _DETACHED_MAX_IN_FLIGHT, spec.event, spec.command)
+            return
+        _detached_in_flight[key] = _detached_in_flight.get(key, 0) + 1
+
+    def _run() -> None:
+        try:
+            _evaluate_result(spec, _spawn(spec, stdin_json))
+        finally:
+            with _detached_lock:
+                _detached_in_flight[key] -= 1
+
+    try:
+        threading.Thread(target=contextvars.copy_context().run, args=(_run,), daemon=True,
+                         name=f"shell-hook-{spec.event}").start()
+    except RuntimeError as exc:  # thread limit (cgroup TasksMax): skip rather than block the loop
+        with _detached_lock:
+            _detached_in_flight[key] -= 1
+        logger.warning("shell hook skipped: cannot start its thread (event=%s command=%s): %s",
+                       spec.event, spec.command, exc)
+
+
 def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]]]:
     """Build the closure that ``invoke_hook()`` will call per firing."""
 
@@ -552,7 +599,12 @@ def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]
             return None
         if spec.event in _TOOL_EVENTS and not spec.matches_tool(kwargs.get("tool_name")):
             return None
-        return _evaluate_result(spec, _spawn(spec, _serialize_payload(spec.event, kwargs)))
+        stdin_json = _serialize_payload(spec.event, kwargs)  # on the firing thread: its cwd and profile
+        # Directive events wait for their answer; they fire inside agent turns, never on the loop.
+        if spec.event not in _RESPONSE_PARSERS and _on_event_loop_thread():
+            _run_detached(spec, stdin_json)
+            return None
+        return _evaluate_result(spec, _spawn(spec, stdin_json))
 
     _callback.__name__ = _callback.__qualname__ = f"shell_hook[{spec.event}:{spec.command}]"
     return _callback

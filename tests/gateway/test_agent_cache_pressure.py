@@ -290,6 +290,30 @@ class TestGatewayPressureSweep:
         _wait_for(lambda: released == ["s0", "s1", "s2"])
         assert oldest._session_messages == []
 
+    def test_pressure_release_returns_pages_without_a_full_collection(self, monkeypatch):
+        """Regression: the pressure trim's forced ``gc.collect()`` walked a partly swapped-out heap
+        with the GIL held for 13-66 s, freezing every adapter and worker RPC in the gateway. The
+        release returns free pages only and leaves the evicted agents' cycles to the idle collection."""
+        from hermes_cli import mem_trim
+
+        collects, trims = [], []
+        monkeypatch.setattr(mem_trim.gc, "collect", lambda *a: collects.append(a) or 0)
+        monkeypatch.setattr(mem_trim, "_probe_glibc_malloc_trim", lambda: lambda pad: trims.append(pad) or 1)
+        monkeypatch.setattr(mem_trim, "_config_settings", lambda: (True, 60.0, 1, 0.0))
+        monkeypatch.setattr(mem_trim, "_last_trim_monotonic", 0.0)
+        monkeypatch.setattr(mem_trim, "_last_alloc_trim_monotonic", 0.0)
+        monkeypatch.setattr(mem_trim, "_agent_closed_since_idle_collect", False)
+        runner = self._runner()
+        released: list = []
+        runner._commit_then_release_soft = lambda agent, key: released.append(key)
+
+        runner._release_pressure_batch([("s0", self._cached_agent())])
+
+        assert released == ["s0"]
+        assert trims == [0]
+        assert collects == []
+        assert mem_trim._agent_closed_since_idle_collect  # the next idle collection covers them
+
     def test_mid_turn_session_is_never_evicted(self, monkeypatch):
         runner = self._runner()
         self._at_rss(monkeypatch, 4000)

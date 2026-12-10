@@ -4,12 +4,20 @@ Only explicit local compute registrations are enabled here. A delegated child is
 the owner on its parent's receipt stream (gateway/session_worker_child.py), never registered.
 """
 import asyncio
+import logging
 import os
+import time
 from dataclasses import asdict
 
 from persistence.authority.vocabulary import admission_fingerprint
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
+
+# A persist past this is logged at WARNING with where its time went; workers wait 20 s before
+# warning themselves, so this catches the build-up to a receipt timeout.
+_SLOW_PERSIST_S = 5.0
 
 _SCOPE = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret'}
 
@@ -52,7 +60,33 @@ def _verify(connection, ref, params, claim):
                          adoption_secret=claim)
 
 
+async def _persist_timed(authority, params, scope, received):
+    """Run the persist off-loop and log where a slow one spent its time: ``verify`` is the on-loop
+    claim check, ``queue`` the wait for a default-executor thread, ``run`` the write itself
+    (state.db lock wait included). Attributes owner-side receipt timeouts (2026-12-09)."""
+    queued = time.monotonic()
+    started = []
+    workers = authority_persistence(authority).worker_executions
+
+    def run():
+        started.append(time.monotonic())
+        return workers.persist_operation(
+            epoch=params['epoch'], **scope, sequence=params['sequence'], operation=params['operation'],
+            payload=params['payload'])
+    try:
+        return await asyncio.to_thread(run)
+    finally:
+        done = time.monotonic()
+        began = started[0] if started else done
+        total = done - received
+        log = logger.warning if total >= _SLOW_PERSIST_S else logger.debug
+        log('worker.persist %s seq=%s execution=%s took %.2fs (verify %.2fs, queue %.2fs, run %.2fs)',
+            params['operation'], params['sequence'], params['execution_id'], total,
+            queued - received, began - queued, done - began)
+
+
 async def worker_request(connection, ref, params, *, operation):
+    received = time.monotonic()
     from gateway.session_authorities import require_serving
     require_serving(connection.authority)  # adopt/persist would write with the released epoch
     if operation == "persist" and isinstance(params.get("operation"), str) and params["operation"].startswith("delegation."):
@@ -83,9 +117,7 @@ async def worker_request(connection, ref, params, *, operation):
     if operation == 'adopt':
         return asdict(await authority_persistence(authority).aio.worker_executions.adopt(
             epoch=authority.epoch, **scope, adoption_secret=claim))
-    result = await asyncio.to_thread(authority_persistence(authority).worker_executions.persist_operation,
-        epoch=params['epoch'], **scope, sequence=params['sequence'], operation=params['operation'],
-        payload=params['payload'])
+    result = await _persist_timed(authority, params, scope, received)
     if params['operation'] == 'execution.finish':
         # Queued input parked behind this worker; nothing else would restart its FIFO.
         authority.wake_after_worker(params['session_id'])

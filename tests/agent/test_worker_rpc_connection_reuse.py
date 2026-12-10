@@ -70,6 +70,8 @@ def owner(monkeypatch, tmp_path):
                 break
             if request['method'] == 'stall':
                 state.relay.stall(request['params']['seconds'])
+            if 'stall_s' in request.get('params', {}):
+                state.relay.stall(request['params']['stall_s'])
             # Owners broadcast events to every attached transport; they must not satisfy a call.
             ws.send(json.dumps({'jsonrpc': '2.0', 'method': 'event', 'params': {'type': 'sessions.changed'}}))
             if request['method'] == 'fail':
@@ -271,3 +273,45 @@ def test_an_owner_error_reply_keeps_the_connection_for_the_next_call(owner, tmp_
     assert rpc('worker.persist') == {'n': 2}
     assert owner.requests == ['fail', 'worker.persist']
     assert (owner.connections, owner.tickets) == (1, 1)
+
+
+def _scaled_budgets(rpc):
+    """The 20 s / 90 s budgets scaled down; the ratio between them is what the contract is about."""
+    rpc.receipt_timeout_s, rpc.persist_receipt_budget_s = 0.5, 6.0
+    return rpc
+
+
+def test_a_slow_persist_inside_its_budget_is_received_not_failed(owner, tmp_path):
+    """Regression (2026-12-09 worker_receipt_timeout crashes): an owner that answers worker.persist
+    after the base receipt budget used to fail the turn (session_persistence_failed) and leave the
+    admission fenced ``unknown``. The persist keeps reading the same request instead: no resend,
+    no redial, and the late receipt is the call's result."""
+    from agent.runtime_session_store import WorkerRPC
+    rpc = _scaled_budgets(WorkerRPC(tmp_path))
+    assert rpc('worker.persist')['n'] == 1
+    started = time.monotonic()
+    assert rpc('worker.persist', stall_s=2.0) == {'n': 2, 'stall_s': 2.0}
+    assert time.monotonic() - started >= 1.9
+    assert owner.requests == ['worker.persist', 'worker.persist']
+    assert rpc('worker.persist')['n'] == 3
+    assert (owner.connections, owner.tickets) == (1, 1)
+
+
+def test_a_persist_past_its_whole_budget_still_fails_closed(owner, tmp_path):
+    from agent.runtime_session_store import WorkerRPC
+    rpc = WorkerRPC(tmp_path)
+    rpc.receipt_timeout_s, rpc.persist_receipt_budget_s = 0.3, 0.8
+    with pytest.raises(TimeoutError, match='worker_receipt_timeout'):
+        rpc('worker.persist', stall_s=4.0)
+    assert owner.requests == ['worker.persist']
+    assert rpc.link is None
+
+
+def test_only_persist_gets_the_extended_budget(owner, tmp_path):
+    """register/adopt keep the base budget: a worker that cannot attach fails fast."""
+    from agent.runtime_session_store import WorkerRPC
+    rpc = _scaled_budgets(WorkerRPC(tmp_path))
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match='worker_receipt_timeout'):
+        rpc('worker.adopt', stall_s=3.0)
+    assert time.monotonic() - started < 2.5

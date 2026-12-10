@@ -2182,6 +2182,8 @@ The same field is included by the shared outbound-webhook payload builder.
 
 Except for `pre_tool_call` exit code 2 described below, malformed JSON, ordinary non-zero exit codes, and timeouts fail open by default: they log a warning but do not abort the agent loop. A `fail_closed` hook changes the behavior as described below.
 
+A hook on an event whose output nothing acts on (every event except `pre_tool_call`, `pre_verify` and `pre_llm_call`) that fires on the gateway's event loop, such as `fallback_activated` during runtime resolution, runs on a background thread instead of making the loop wait for it, so a slow script cannot stall every platform. At most three runs of one hook are in flight at once; a firing beyond that is skipped with a warning.
+
 ### Exit code 2 = block (Claude Code / Cursor compatible)
 
 A `pre_tool_call` hook that exits with code **2** blocks the tool call even when its stdout carries no block JSON. The block message is resolved in priority order:
