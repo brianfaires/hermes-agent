@@ -202,8 +202,9 @@ def source_landed(repo: str | Path, tip: str, main: str) -> bool:
     (``git cherry``, only when no merge commit could carry changes it skips), or a squash
     merge proven offline by a conflict-free merge of ``tip`` into ``main`` that gives back
     ``main``'s own tree. A conflicted merge never counts (merge-ort may write main's side of
-    a binary or modify/delete conflict without markers), and neither does the merge proof in
-    a repository that configures a custom merge driver, which could resolve to main's side.
+    a binary or modify/delete conflict without markers), and the merge proof runs with
+    attributes off and is refused where configuration or ``info/attributes`` could select a
+    merge driver that resolves to main's side.
     """
     if not lifecycle_git(repo, "rev-list", tip, "--not", main).strip():
         return True
@@ -211,10 +212,13 @@ def source_landed(repo: str | Path, tip: str, main: str) -> bool:
         cherry = lifecycle_git(repo, "cherry", main, tip).splitlines()
         if cherry and all(line.startswith("- ") for line in cherry):
             return True
-    drivers = _lifecycle_run(repo, "config", "--get-regexp", r"^merge\..*\.driver$")
-    if drivers.returncode != 1:
+    drivers = _lifecycle_run(repo, "config", "--get-regexp", r"^merge\.(default|.+\.driver)$")
+    info = Path(lifecycle_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes").strip())
+    if drivers.returncode != 1 or (info.is_file() and "merge" in info.read_text(encoding="utf-8-sig", errors="replace")):
         return False
-    merged = _lifecycle_run(repo, "merge-tree", "--write-tree", "--no-messages", main, tip)
+    # In-tree .gitattributes could pick a built-in driver (union) that hides the branch's side.
+    merged = _lifecycle_run(repo, "-c", "core.attributesFile=/dev/null", f"--attr-source={_EMPTY_TREE}",
+                            "merge-tree", "--write-tree", "--no-messages", main, tip)
     if merged.returncode == 1:
         return False
     if merged.returncode:
@@ -228,14 +232,16 @@ SHIPPED_DEFAULT_REASON = ("Default at card close: clean checkout, branch landed 
                           "trash checkout and retire branch (reconciler re-verifies every gate)")
 
 # An instruction about the checkout itself stops the closeout default: a negated removal verb,
-# or a keep/retain/hold/preserve word within a few words of worktree/checkout/branch. Scope
-# boilerplate such as "Keep it small; retain nothing beyond scope" names no checkout.
-_OBJECT = r"(worktree|checkout|branch)"
+# a bare "preserve", or a keep/retain/hold/park word within a few words of a worktree,
+# checkout or branch (paths under hermes-worktrees/ included). Scope boilerplate such as
+# "Keep it small; retain nothing beyond scope" names no checkout. A false match only keeps one.
+_OBJECT = r"(worktrees?|checkouts?|branch(es)?)"
 _KEEP = r"(keep\w*|kept|retain\w*|hold\w*|held|park\w*|preserv\w*)"
 _PRESERVATION = re.compile(
-    rf"\b(do\s+not|don't|never)\s+(delete|remove|trash|clean\s*up|prune|retire)\b"
+    rf"\b(do\s+not|don'?t|never)\s+(delete|remove|trash|clean|prune|retire|touch)\b|\bpreserv(e|ed|es|ing)\b"
     rf"|\b{_KEEP}\b(\W+\w+){{0,4}}?\W+{_OBJECT}\b|\b{_OBJECT}\b(\W+\w+){{0,4}}?\W+{_KEEP}\b",
     re.IGNORECASE)
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def _prose(value) -> str:

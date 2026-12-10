@@ -783,6 +783,8 @@ def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
                 parked = task["status"] in {"blocked", "scheduled"} and record.physical == "trash"
                 if task["status"] not in {"done", "archived", "failed", "cancelled"} and not parked:
                     reasons.append(f"active-owner:{label}")
+                if mark is not None and mark.default and explicit_preservation(task, related):
+                    reasons.append(f"owner-preservation-over-default:{label}")
             elif owner in record.holders or (owner not in record.former_owners and not superseded):
                 reasons.append(f"other-owner:{label}")
             elif task["status"] not in {"done", "archived", "failed", "cancelled"}:
@@ -877,9 +879,10 @@ def _interactive(pid: int) -> bool:
     ``/proc/<pid>/stat`` (raw ``tty_nr``, not a ``/dev`` lookup a private devpts would hide).
 
     With a terminal: this UID on the process or its session leader (a root ``sudo`` child of
-    the user's shell counts; a root ``agetty`` login prompt does not). Without one: a session
-    whose leader is gone (``nohup``/``disown`` after its terminal closed). A process leading
-    its own tty-less session is a service.
+    the user's shell counts; a root ``agetty`` login prompt does not). Without one: this
+    user's process in a session whose leader is gone (``nohup``/``disown`` after its terminal
+    closed). A process leading its own tty-less session, or one whose leader is alive, is a
+    service.
     """
     with open(f"/proc/{pid}/stat", "rb") as stat_file:
         fields = stat_file.read().rpartition(b")")[2].split()

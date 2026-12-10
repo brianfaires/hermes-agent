@@ -248,6 +248,23 @@ def test_closeout_default_never_answers_another_cards_hold(inventory, tmp_path, 
     assert not any(task in r for r in target["reasons"])
 
 
+def test_a_default_mark_never_overrides_the_owners_own_preservation(inventory, tmp_path, monkeypatch, capsys):
+    """A default written without the preservation check (older code, or a racing comment)
+    still yields to the owner card's own instruction."""
+    from hermes_cli.worktree_registry import SHIPPED_DEFAULT_REASON
+    repo, _trees, checkout, conn, task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    land(repo, checkout, "squash")
+    record = adopt_checkout(conn, task, checkout)
+    kb.add_comment(conn, task, "fixture", "Don\u2019t delete it yet")
+    set_checkout_disposition(conn, task, expected_revision=record.revision, physical="trash",
+                             source="retire", reason=SHIPPED_DEFAULT_REASON)
+    assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
+    target = target_for(saved_report(inventory, tmp_path / "owner.json", capsys), checkout)
+    assert target["action"] == "retain"
+    assert any(r.startswith("owner-preservation-over-default:") for r in target["reasons"])
+
+
 def test_orphaned_terminal_job_counts_and_a_service_does_not():
     import subprocess
     read_end, write_end = os.pipe()
@@ -266,16 +283,18 @@ def test_orphaned_terminal_job_counts_and_a_service_does_not():
         service.wait()
 
 
-@pytest.mark.parametrize("case", ["binary-conflict", "modify-delete", "custom-driver"])
+@pytest.mark.parametrize("case", ["binary-conflict", "modify-delete", "custom-driver", "union-attributes"])
 def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
     """merge-ort can write main's side of a binary or modify/delete conflict without markers,
-    and a configured merge driver can resolve to main's side with a clean exit."""
+    and a configured or attribute-selected merge driver can resolve one with a clean exit."""
     from hermes_cli.worktree_registry import source_landed
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
     (repo / "bin.dat").write_bytes(b"\x00base\x00")
-    (repo / "doc.txt").write_text("base\n")
+    (repo / "doc.txt").write_text("a\nb\nc\n")
+    if case == "union-attributes":
+        (repo / ".gitattributes").write_text("doc.txt merge=union\n")
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "base")
     if case == "custom-driver":
@@ -287,14 +306,14 @@ def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
     elif case == "modify-delete":
         (repo / "doc.txt").unlink()
     else:
-        (repo / "doc.txt").write_text("feature line\n")
+        (repo / "doc.txt").write_text("a\nc\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "feature work")
     git(repo, "checkout", "-q", "main")
     if case == "binary-conflict":
         (repo / "bin.dat").write_bytes(b"\x00main\x00")
     else:
-        (repo / "doc.txt").write_text("main edit\n")
+        (repo / "doc.txt").write_text("a\nB\nc\n")
     git(repo, "commit", "-qam", "main work")
     assert source_landed(repo, git(repo, "rev-parse", "feature"), "refs/heads/main") is False
 
@@ -306,7 +325,11 @@ def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
     ("Don\u2019t delete it yet", True),
     (json.dumps({"note": "Do not\ndelete this"}), True),
     ("Keep it small; retain nothing beyond scope", False),
-    ("preserve authorship when salvaging the PR", False),
+    ("Keep both worktrees until review", True),
+    ("keep /home/brian/hermes-worktrees/foo for now", True),
+    ("dont delete", True),
+    ("please preserve it until review", True),
+    ("Shipped; removal left to custody reconcile", False),
 ])
 def test_closeout_default_recognises_instructions_about_the_checkout(text, preserves):
     from hermes_cli.worktree_registry import explicit_preservation

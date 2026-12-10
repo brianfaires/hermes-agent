@@ -302,11 +302,12 @@ Task status or age alone never authorizes lifecycle retirement.
 When a card closes (completion or archive) and its owner never chose a disposition, the
 checkout defaults to `--physical trash --source retire` only if it holds nothing
 unrecoverable, its branch has landed on both `main` and `origin/main`, and the card never
-gives an instruction about the checkout itself (a negated delete/remove/prune, or
-keep/retain/hold/preserve within a few words of worktree/checkout/branch). Otherwise it
-stays retained; record an explicit disposition. The default only requests retirement:
-the reconciler re-verifies every gate, and that default answers only the owner card's own
-earlier words, never another card's hold.
+gives an instruction about the checkout itself (a negated delete/remove/prune/touch, a bare
+"preserve", or keep/retain/hold/park within a few words of a worktree, checkout or branch).
+Otherwise it stays retained; record an explicit disposition. The default only requests
+retirement: the reconciler re-verifies every gate, retains with
+`owner-preservation-over-default` if the owner card carries such an instruction, and lets
+the default answer only the owner card's own earlier words, never another card's hold.
 
 All commands below run in a controller/Ops context. A delegated or task-pinned worker
 cannot run cross-board reconciliation or custody CLI commands. Paths are absolute, and
@@ -438,8 +439,9 @@ Source retirement additionally requires an eligible feature-ref prefix (`wt/`, `
 `hermes/`, `pr-`, `feature/`), no source hold, complete nongrafted local history, and that
 the tip has landed in **both** local `main` and local `origin/main`: it is an ancestor; or,
 with no merge commit on the branch, every commit is patch-equivalent (`git cherry`); or a
-conflict-free `merge-tree` of the tip into main returns main's own tree (a squash merge).
-A conflicted merge, or a repository configuring a custom merge driver, is not proof.
+conflict-free `merge-tree` of the tip into main, with merge attributes off, returns main's
+own tree (a squash merge). A conflicted merge, or a repository whose config or
+`info/attributes` could select a merge driver, is not proof.
 Their observed tips are fingerprinted and rechecked. These are offline refs, not a remote
 freshness assertion. No remote branch is deleted. Use source retention when this proof
 is unavailable.
