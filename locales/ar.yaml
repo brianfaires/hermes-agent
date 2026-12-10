@@ -615,6 +615,8 @@ gateway:
     channel_joined: "انضممت إلى القناة الصوتية **{name}**.\nسأنطق ردودي وأستمع إليك. استخدم /voice leave لقطع الاتصال."
     channel_not_joined: "لست في قناة صوتية."
     channel_left: "خرجت من القناة الصوتية."
+    repeat_none: "لا يوجد رد سابق لتكراره."
+    approval_ambiguous: "هناك {count} موافقات في الانتظار، لذا فإن الرد الصوتي غامض. أجب نصيًا: ‎/approve أو ‎/deny للأقدم، أو أضف 'all'."
     transcript_echo: "**[صوت]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ وضع YOLO **مُعطّل** لهذه الجلسة — ستتطلّب الأوامر الخطيرة موافقة."

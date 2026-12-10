@@ -35,6 +35,7 @@ from agent.display import ToolPreview
 from agent.i18n import get_language, t
 from agent.retry_utils import parse_retry_after_seconds
 from plugins.platforms.discord.voice_acknowledgements import load_voice_fx_config, select_phrase
+from plugins.platforms.discord.voice_commands import load_stt_aliases, rewrite_stt_alias
 
 logger = logging.getLogger(__name__)
 
@@ -1240,6 +1241,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_listen_tasks: dict[int, asyncio.Task] = {}  # guild_id -> listen loop
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
         self._voice_stt_scope: Optional[Callable] = None  # set by run.py: owner-profile STT scope
+        self._stt_aliases = load_stt_aliases()  # spoken phrase -> command, this profile's voice/commands.toml
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
         # Voice-reply mode ("off"|"voice_only"|"all") per linked text-channel id (set by run.py) so
         # the inactivity timer keeps the bot in channel for /voice off, unlike /voice leave.
@@ -3840,7 +3842,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return
             if self._voice_input_callback:
                 await self._voice_input_callback(
-                    guild_id=guild_id, user_id=user_id, transcript=transcript,
+                    guild_id=guild_id, user_id=user_id, transcript=rewrite_stt_alias(getattr(self, "_stt_aliases", {}), transcript),
                 )
         except Exception as e:
             # Surface ffmpeg's captured stderr from CalledProcessError, else log just says "exit status N".
@@ -3855,10 +3857,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             else:
                 logger.warning("Voice input processing failed: %s", e, exc_info=True)
         finally:
-            try:
+            with suppress(OSError):
                 os.unlink(wav_path)
-            except OSError:
-                pass
 
     def _discord_channel_ids_allowed(self, channel_ids: set[str]) -> bool:
         """True when *channel_ids* intersect ``DISCORD_ALLOWED_CHANNELS``."""

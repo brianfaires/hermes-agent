@@ -615,6 +615,8 @@ gateway:
     channel_joined: "**{name}** ses kanalına katıldım.\nYanıtlarımı sesli söyleyip sizi dinleyeceğim. Bağlantıyı kesmek için /voice leave kullanın."
     channel_not_joined: "Bir ses kanalında değilim."
     channel_left: "Ses kanalından ayrıldım."
+    repeat_none: "Tekrarlanacak önceki bir yanıt yok."
+    approval_ambiguous: "{count} onay bekliyor, bu yüzden sesli yanıt belirsiz. Metinle yanıtlayın: en eskisi için /approve veya /deny, ya da 'all' ekleyin."
     transcript_echo: "**[Ses]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ Bu oturumda YOLO modu **KAPALI** — tehlikeli komutlar onay gerektirecek."

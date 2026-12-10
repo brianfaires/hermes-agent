@@ -615,6 +615,8 @@ gateway:
     channel_joined: "By stemkanaal **{name}** aangesluit.\nEk sal my antwoorde praat en na jou luister. Gebruik /voice leave om te ontkoppel."
     channel_not_joined: "Nie in 'n stemkanaal nie."
     channel_left: "Stemkanaal verlaat."
+    repeat_none: "Geen vorige antwoord om te herhaal nie."
+    approval_ambiguous: "{count} goedkeurings wag, so 'n gesproke antwoord is dubbelsinnig. Antwoord in teks: /approve of /deny vir die oudste, of voeg 'all' by."
     transcript_echo: "**[Stem]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ YOLO-modus **AF** vir hierdie sessie — gevaarlike opdragte sal goedkeuring vereis."

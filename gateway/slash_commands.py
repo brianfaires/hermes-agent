@@ -22,7 +22,7 @@ from typing import Optional, Union
 from agent.i18n import t
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import EphemeralReply
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_voice import play_voice_event_ack
 from gateway.session import AsyncSessionStore
 from gateway.session_transcript import TranscriptReadError
@@ -68,6 +68,14 @@ _FOOTER_STATE_BY_ARG = {**dict.fromkeys(("on", "enable", "true", "1"), True),
 # /approve modifier tokens -> approval choice (default "once").
 _APPROVE_CHOICE_BY_ARG = {**dict.fromkeys(("always", "permanent", "permanently"), "always"),
                           **dict.fromkeys(("session", "ses"), "session")}
+
+
+def _message_text(content) -> str:
+    """Plain text of a transcript message's content; multimodal parts are flattened."""
+    if isinstance(content, list):
+        parts = (p.get("text") for p in content if isinstance(p, dict) and p.get("type") in {"text", "output_text"})
+        return "\n".join(p for p in parts if isinstance(p, str) and p).strip()
+    return content.strip() if isinstance(content, str) else ""
 
 
 _WINDOWS_UPDATE_HELPER = """
@@ -695,7 +703,7 @@ class GatewaySlashCommandsMixin(
         return t("gateway.set_home.success", name=chat_name, chat_id=chat_id)
 
     async def _handle_voice_command(self, event: MessageEvent) -> str:
-        """Handle /voice [on|off|tts|channel|leave|status] command."""
+        """Handle /voice [on|off|tts|channel|leave|repeat|status] command."""
         args = event.get_command_args().strip().lower()
         if args.split()[:1] == ["summary"]:
             return await summary_command(self, event, args)
@@ -727,6 +735,8 @@ class GatewaySlashCommandsMixin(
             return await self._handle_voice_channel_join(event)
         if args == "leave":
             return await self._handle_voice_channel_leave(event)
+        if args == "repeat":
+            return await self._voice_repeat_last_reply(event)
         if args == "status":
             mode = self._voice_mode.get(voice_key, "off")
             label = t(f"gateway.voice.label_{mode}") if mode in ("off", "voice_only", "all") else mode
@@ -750,6 +760,21 @@ class GatewaySlashCommandsMixin(
         supports_voice_channels = adapter is not None and hasattr(adapter, "join_voice_channel")
         channels = t("gateway.voice.help_channels") if supports_voice_channels else ""
         return t("gateway.voice.help", toggle=toggle_line, channels=channels)
+
+    async def _voice_repeat_last_reply(self, event: MessageEvent) -> str:
+        """``/voice repeat``: the session's last assistant reply, returned as this command's reply,
+        so a spoken request hears it again through the normal auto-TTS path with no model call."""
+        session_entry = await self.async_session_store.get_or_create_session(event.source)
+        try:
+            history = await self.async_session_store.load_transcript(session_entry.session_id)
+        except TranscriptReadError:
+            return history_unreadable()
+        for message in reversed(history):
+            # display_kind rows are display-only notices, not something the agent said.
+            if message.get("role") == "assistant" and not message.get("display_kind"):
+                if text := _message_text(message.get("content")):
+                    return text
+        return t("gateway.voice.repeat_none")
 
     async def _handle_rollback_command(self, event: MessageEvent) -> str:
         """Handle /rollback command — list or restore filesystem checkpoints."""
@@ -1218,10 +1243,15 @@ class GatewaySlashCommandsMixin(
         sender may answer the approvals this command selects (*choice* names its ``/approve`` or
         ``/deny`` for the chat's slash policy: the bare-word "always" lands here without dispatch's
         gate), else ``(session_key, reply, [])``.
-        A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so."""
-        from tools.approval import has_blocking_approval
+        A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so.
+        A spoken answer resolves nothing while several approvals wait: the speaker cannot see
+        which one "approve" or "deny" would hit, so they are told to answer in text."""
+        from tools.approval import has_blocking_approval, list_gateway_approval_authority
         session_key = self._session_key_for_source(event.source)
         if has_blocking_approval(session_key):
+            pending = len(list_gateway_approval_authority(session_key))
+            if event.message_type == MessageType.VOICE and pending > 1:
+                return session_key, t("gateway.voice.approval_ambiguous", count=pending), []
             from gateway.relay.admitted_authors import answer_admitted
             from gateway.approval_actor import answerable_request_ids, refusal_text
             from gateway.slash_access import policy_for_runner_source

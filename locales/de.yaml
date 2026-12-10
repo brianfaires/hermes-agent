@@ -615,6 +615,8 @@ gateway:
     channel_joined: "Sprachkanal **{name}** beigetreten.\nIch spreche meine Antworten und höre Ihnen zu. Verwenden Sie /voice leave zum Trennen."
     channel_not_joined: "Nicht in einem Sprachkanal."
     channel_left: "Sprachkanal verlassen."
+    repeat_none: "Keine frühere Antwort zum Wiederholen."
+    approval_ambiguous: "{count} Freigaben warten, eine gesprochene Antwort ist daher mehrdeutig. Antworte per Text: /approve oder /deny für die älteste, oder hänge 'all' an."
     transcript_echo: "**[Sprache]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ YOLO-Modus für diese Sitzung **AUS** — gefährliche Befehle benötigen eine Genehmigung."
