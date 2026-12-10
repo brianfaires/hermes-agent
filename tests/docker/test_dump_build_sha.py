@@ -26,6 +26,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from tests.docker.conftest import OFFLINE_RUN_ARGS
+
 
 _VERSION_LINE = re.compile(r"^version:\s+(?P<rest>.+)$", re.MULTILINE)
 # The stamp-first version line is "X.Y.Z [<sha>] (YYYY-MM-DD)" — the sha
@@ -43,7 +45,7 @@ def _run_dump(image: str) -> str:
     would break cleanup on non-root hosts).
     """
     r = subprocess.run(
-        ["docker", "run", "--rm", image, "dump"],
+        ["docker", "run", "--rm", *OFFLINE_RUN_ARGS, image, "dump"],
         capture_output=True, text=True, timeout=120,
         check=False,
     )

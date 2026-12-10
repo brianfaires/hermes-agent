@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import subprocess
 
+from tests.docker.conftest import OFFLINE_RUN_ARGS
+
 
 def test_hermes_help(built_image: str) -> None:
     """``docker run --rm <image> --help`` must exit 0.
@@ -26,7 +28,7 @@ def test_hermes_help(built_image: str) -> None:
     entrypoint, so the smoke test was a no-op.
     """
     r = subprocess.run(
-        ["docker", "run", "--rm", built_image, "--help"],
+        ["docker", "run", "--rm", *OFFLINE_RUN_ARGS, built_image, "--help"],
         capture_output=True, text=True, timeout=60,
         check=False,
     )
@@ -48,7 +50,7 @@ def test_dashboard_subcommand_present(built_image: str) -> None:
     from the installed package.
     """
     r = subprocess.run(
-        ["docker", "run", "--rm", built_image, "dashboard", "--help"],
+        ["docker", "run", "--rm", *OFFLINE_RUN_ARGS, built_image, "dashboard", "--help"],
         capture_output=True, text=True, timeout=60,
         check=False,
     )
@@ -73,7 +75,7 @@ def test_hermes_help_under_wrapped_init(built_image: str) -> None:
     to the direct bootstrap path so the requested command still runs.
     """
     r = subprocess.run(
-        ["docker", "run", "--init", "--rm", built_image, "--help"],
+        ["docker", "run", "--init", "--rm", *OFFLINE_RUN_ARGS, built_image, "--help"],
         capture_output=True, text=True, timeout=120,
         check=False,
     )

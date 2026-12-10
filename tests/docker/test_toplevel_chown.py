@@ -17,6 +17,7 @@ from pathlib import Path
 import subprocess
 
 from tests.docker.conftest import (
+    OFFLINE_RUN_ARGS,
     docker_exec,
     docker_exec_sh,
     restart_container,
@@ -133,7 +134,7 @@ def test_symlinked_allowlisted_file_not_chowned(
 
         # Boot the container with the bind mount
         subprocess.run(
-            ["docker", "run", "-d", "--name", container_name,
+            ["docker", "run", "-d", "--name", container_name, *OFFLINE_RUN_ARGS,
              "-v", f"{host_data}:/opt/data",
              built_image, "sleep", "infinity"],
             check=True, capture_output=True, timeout=60,
