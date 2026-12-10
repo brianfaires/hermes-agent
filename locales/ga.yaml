@@ -615,6 +615,8 @@ gateway:
     channel_joined: "Chuaigh mé isteach sa chainéal gutha **{name}**.\nLabhróidh mé mo fhreagraí agus éistfidh mé leat. Úsáid /voice leave chun dícheangal."
     channel_not_joined: "Níl mé i gcainéal gutha."
     channel_left: "D'fhág mé an cainéal gutha."
+    repeat_none: "Níl aon fhreagra roimhe seo le hathrá."
+    approval_ambiguous: "Tá {count} faomhadh ag fanacht, mar sin tá freagra labhartha débhríoch. Freagair i dtéacs: /approve nó /deny don cheann is sine, nó cuir 'all' leis."
     transcript_echo: "**[Guth]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ Mód YOLO **AS** don seisiún seo — beidh cead de dhíth d'orduithe contúirteacha."

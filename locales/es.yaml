@@ -615,6 +615,8 @@ gateway:
     channel_joined: "Me uní al canal de voz **{name}**.\nDiré mis respuestas en voz alta y te escucharé. Usa /voice leave para desconectar."
     channel_not_joined: "No estoy en un canal de voz."
     channel_left: "Salí del canal de voz."
+    repeat_none: "No hay una respuesta anterior que repetir."
+    approval_ambiguous: "Hay {count} aprobaciones en espera, así que una respuesta hablada es ambigua. Responde por texto: /approve o /deny para la más antigua, o añade 'all'."
     transcript_echo: "**[Voz]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ Modo YOLO **DESACTIVADO** en esta sesión — los comandos peligrosos requerirán aprobación."

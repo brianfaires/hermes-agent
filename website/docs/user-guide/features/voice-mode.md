@@ -466,6 +466,7 @@ Use these in the Discord text channel where the bot is present:
 /voice join      Bot joins your current voice channel
 /voice channel   Alias for /voice join
 /voice leave     Bot disconnects from voice channel
+/voice repeat    Reply again with the agent's last message (spoken in the VC)
 /voice status    Show voice mode and connected channel
 ```
 
@@ -491,6 +492,29 @@ When the bot is in a voice channel:
 - Agent responses are sent as text in the channel AND spoken in the VC
 - The text channel is the one where `/voice join` was issued
 - Running `/voice join` from another text channel moves the binding there; speech captured before the move, whether still being transcribed or not yet finished, is dropped, not posted to the new channel
+
+### Spoken commands
+
+A profile can map spoken phrases to commands in `<HERMES_HOME>/voice/commands.toml`
+(`~/.hermes/profiles/<name>/voice/commands.toml` for a named profile). Each key under
+`[stt_aliases]` is the text to send instead; its value lists the phrases that trigger it:
+
+```toml
+[stt_aliases]
+"/status" = ["status", "what model are you on"]
+"/voice leave" = ["leave the channel", "hang up"]
+"/new" = ["new session"]
+```
+
+A transcript is replaced only when the whole utterance equals a phrase, ignoring case,
+punctuation and apostrophes ("New session." matches, "start a new session about taxes" does
+not). There is no partial or fuzzy matching, so a destructive command fires only on its exact
+words. The replacement goes through the normal command path and authorization. A phrase listed
+under two different commands is ignored. The catalog is read when the Discord adapter starts:
+restart the gateway after editing it.
+
+A spoken approval or denial acts only when exactly one approval is pending; with several
+waiting, the bot asks you to answer in text.
 
 ### Optional event acknowledgements
 

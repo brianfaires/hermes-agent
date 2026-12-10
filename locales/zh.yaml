@@ -615,6 +615,8 @@ gateway:
     channel_joined: "已加入语音频道 **{name}**。\n我会用语音播报回复并听取你的发言。使用 /voice leave 断开连接。"
     channel_not_joined: "当前不在语音频道中。"
     channel_left: "已离开语音频道。"
+    repeat_none: "没有可重复的上一条回复。"
+    approval_ambiguous: "有 {count} 个批准正在等待，语音回答无法确定对象。请用文字回答：/approve 或 /deny 处理最早的一个，或加上 'all'。"
     transcript_echo: "**[语音]** <@{user}>：{text}"
   yolo:
     disabled: "⚠️ 本会话 YOLO 模式 **已关闭** — 危险命令将需要批准。"

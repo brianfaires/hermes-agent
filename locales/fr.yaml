@@ -704,6 +704,8 @@ gateway:
       Je lirai mes réponses à voix haute et je vous écouterai. Utilisez /voice leave pour me déconnecter.
     channel_not_joined: "Pas dans un canal vocal."
     channel_left: "Canal vocal quitté."
+    repeat_none: "Aucune réponse précédente à répéter."
+    approval_ambiguous: "{count} approbations sont en attente : une réponse orale est ambiguë. Répondez par écrit : /approve ou /deny pour la plus ancienne, ou ajoutez 'all'."
     transcript_echo: "**[Voix]** <@{user}> : {text}"
   yolo:
     disabled: "⚠️ Mode YOLO **DÉSACTIVÉ** pour cette session — les commandes dangereuses nécessiteront une approbation."
