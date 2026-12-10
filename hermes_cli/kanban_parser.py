@@ -205,6 +205,10 @@ _SPECS = [
                   "the worker). Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
+        _arg("--review-policy", metavar="JSON", dest="review_policy",
+             help='Restricted review worker opt-in, frozen at creation: JSON object exactly '
+                  '{"version": 1, "source_revision": "<40-hex>", "provider": "...", "model": "..."}. '
+                  "The card runs on that provider/model."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
