@@ -95,13 +95,14 @@ def test_apply_with_a_real_scan_of_its_own_process_does_not_drift(inventory, tmp
       ".venv/bin/python", "test_durations.json", ".hermes/bin/hermes"], True),
     ([".hermes/bin/hermes", ".hermes/review-notes.md"], False),
     (["build-output/report.txt"], False),
+    (["docs/venv/important.md"], False),
 ])
 def test_only_regenerable_ignored_content_is_disposable(inventory, tmp_path, monkeypatch, capsys, paths, retired):
     repo, _trees, checkout, _conn, _task = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
     request_retirement(inventory)
     (repo / ".git" / "info" / "exclude").write_text(
-        "__pycache__/\n.pytest_cache/\nnode_modules/\n.venv/\ntest_durations.json\n.hermes/\nbuild-output/\n")
+        "__pycache__/\n.pytest_cache/\nnode_modules/\n.venv/\nvenv/\ntest_durations.json\n.hermes/\nbuild-output/\n")
     for relative in paths:
         (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
         (checkout / relative).write_text("generated\n")
@@ -198,7 +199,7 @@ def test_ended_worker_sessions_do_not_bind_the_checkout(inventory, tmp_path, mon
     assert target["action"] == ("retain" if bound else "trash-checkout")
 
 
-@pytest.mark.parametrize("state", ["shipped", "dirty", "unlanded", "explicit-retain"])
+@pytest.mark.parametrize("state", ["shipped", "dirty", "unlanded", "explicit-retain", "preserve"])
 def test_completion_defaults_shipped_clean_checkout_to_retirement(inventory, tmp_path, monkeypatch, capsys, state):
     repo, _trees, checkout, conn, task = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
@@ -210,6 +211,8 @@ def test_completion_defaults_shipped_clean_checkout_to_retirement(inventory, tmp
         record = set_checkout_disposition(conn, task, expected_revision=record.revision, physical="retain",
                                           source="retain", reason="Owner keeps it for a follow-up")
     kb.add_comment(conn, task, "fixture", "Keep it small; retain nothing beyond scope")
+    if state == "preserve":
+        kb.add_comment(conn, task, "fixture", "Do not delete this worktree; Brian wants to inspect it")
     assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
     after = get_checkout(conn, task)
     if state != "shipped":
@@ -219,6 +222,7 @@ def test_completion_defaults_shipped_clean_checkout_to_retirement(inventory, tmp
     assert (after.physical, after.source) == ("trash", "retire")
     requested = [e for e in kb.list_events(conn, task) if e.kind == "checkout_requested"]
     assert requested[-1].payload["physical"] == "trash"
+    assert kb.archive_task(conn, task)  # a payload-less status event adds no words
     receipt = tmp_path / "closeout.json"
     report = saved_report(inventory, receipt, capsys)
     assert target_for(report, checkout)["action"] == "trash-checkout", target_for(report, checkout)["reasons"]
@@ -226,3 +230,91 @@ def test_completion_defaults_shipped_clean_checkout_to_retirement(inventory, tmp
     assert not checkout.exists()
     assert "wt/feature" not in git(repo, "branch", "--format=%(refname:short)").splitlines()
     assert json.loads(receipt.read_text())["actions"][-1]["phase"] == "complete"
+
+
+def test_closeout_default_never_answers_another_cards_hold(inventory, tmp_path, monkeypatch, capsys):
+    repo, _trees, checkout, conn, task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    land(repo, checkout, "squash")
+    audit = kb.create_task(conn, title="Cleanup audit")
+    kb.add_comment(conn, audit, "fixture", f"Retain {checkout} until Brian inspects it")
+    assert kb.complete_task(conn, audit, result="Audit done", fire_lifecycle_hook=False)
+    adopt_checkout(conn, task, checkout)
+    assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
+    assert get_checkout(conn, task).physical == "trash"
+    target = target_for(saved_report(inventory, tmp_path / "audit.json", capsys), checkout)
+    assert target["action"] == "retain"
+    assert any(r.startswith("other-owner:") and audit in r for r in target["reasons"])
+    assert not any(task in r for r in target["reasons"])
+
+
+def test_orphaned_terminal_job_counts_and_a_service_does_not():
+    import subprocess
+    read_end, write_end = os.pipe()
+    # Both wait on our pipe and exit when we close it: no signal to the reparented orphan.
+    launcher = subprocess.Popen(["setsid", "sh", "-c", f"cat 0<&{read_end} >/dev/null & echo $!"],
+                                pass_fds=(read_end,), stdout=subprocess.PIPE, text=True)
+    service = subprocess.Popen(["setsid", "cat"], stdin=read_end, stdout=subprocess.DEVNULL)
+    os.close(read_end)
+    try:
+        orphan = int(launcher.stdout.readline())
+        launcher.wait()  # the session leader is gone; its background job is left behind
+        assert worktree_gc._interactive(orphan) is True
+        assert worktree_gc._interactive(service.pid) is False
+    finally:
+        os.close(write_end)
+        service.wait()
+
+
+@pytest.mark.parametrize("case", ["binary-conflict", "modify-delete"])
+def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
+    """merge-ort can write main's side of a binary or modify/delete conflict without markers."""
+    from hermes_cli.worktree_registry import source_landed
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "bin.dat").write_bytes(b"\x00base\x00")
+    (repo / "doc.txt").write_text("base\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    git(repo, "checkout", "-qb", "feature")
+    if case == "binary-conflict":
+        (repo / "bin.dat").write_bytes(b"\x00feature\x00")
+    else:
+        (repo / "doc.txt").unlink()
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "feature work")
+    git(repo, "checkout", "-q", "main")
+    if case == "binary-conflict":
+        (repo / "bin.dat").write_bytes(b"\x00main\x00")
+    else:
+        (repo / "doc.txt").write_text("main edit\n")
+    git(repo, "commit", "-qam", "main work")
+    assert source_landed(repo, git(repo, "rev-parse", "feature"), "refs/heads/main") is False
+
+
+def test_content_only_a_merge_commit_carries_is_not_landed(tmp_path):
+    """git cherry skips merge commits, so patch-equivalence cannot vouch for a branch with one."""
+    from hermes_cli.worktree_registry import source_landed
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "doc.txt").write_text("base\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    for branch, name in (("side", "side.txt"), ("feature", "feature.txt")):
+        git(repo, "checkout", "-q", "-b", branch, "main")
+        (repo / name).write_text(f"{branch}\n")
+        git(repo, "add", name)
+        git(repo, "commit", "-qm", f"{branch} work")
+    git(repo, "merge", "-q", "--no-ff", "--no-commit", "side")
+    (repo / "evil.txt").write_text("only in the merge commit\n")
+    git(repo, "add", "evil.txt")
+    git(repo, "commit", "-qm", "merge side")
+    git(repo, "checkout", "-q", "main")
+    (repo / "main.txt").write_text("main\n")
+    git(repo, "add", "main.txt")
+    git(repo, "commit", "-qm", "main moves on")
+    git(repo, "cherry-pick", "side", "feature~1")
+    assert all(line.startswith("- ") for line in git(repo, "cherry", "main", "feature").splitlines())
+    assert source_landed(repo, git(repo, "rev-parse", "feature"), "refs/heads/main") is False

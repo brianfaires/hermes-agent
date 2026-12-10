@@ -33,7 +33,7 @@ from agent.delegation_context import explicit_board_intent_is_pinned, kanban_pat
 from hermes_cli.sqlite_safe_read import connect_tracked
 
 from hermes_cli.worktree_registry import (
-    Checkout, CheckoutOwner, checkout_records, filesystem_identity, lifecycle_common,
+    SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, filesystem_identity, lifecycle_common,
     lifecycle_git, lifecycle_lock, observe_checkout, save_checkout_records, legacy_hold_fingerprint, lifecycle_blocker,
     source_landed, unrecoverable_content,
 )
@@ -706,6 +706,8 @@ class _DispositionMark:
     db: str
     event_id: int
     created_at: int
+    owner: str
+    default: bool  # the closeout default, which answers only the owner card's own words
 
 
 def _disposition_mark(record: Checkout, boards: list[dict]) -> _DispositionMark | None:
@@ -720,7 +722,8 @@ def _disposition_mark(record: Checkout, boards: list[dict]) -> _DispositionMark 
                 continue
             payload = json.loads(event["payload"] or "{}")
             if payload.get("revision") == record.revision and payload.get("physical") == "trash":
-                return _DispositionMark(board["db"], event["id"], event["created_at"])
+                return _DispositionMark(board["db"], event["id"], event["created_at"], record.owner.task_id,
+                                        payload.get("reason") == SHIPPED_DEFAULT_REASON)
     return None
 
 
@@ -728,18 +731,21 @@ def _superseded(board: dict, task: dict, mark: _DispositionMark | None) -> bool:
     """A finished card whose every word predates the owner's explicit trash disposition.
 
     On the owner's board the event log orders exactly (every native comment, run and result
-    lands with an event); across boards only a strictly earlier second counts. A card with
-    no events has no provable order and keeps its hold.
+    lands with an event; payload-less status events such as ``archived`` carry no words);
+    across boards only a strictly earlier second counts. A card with no events has no
+    provable order and keeps its hold.
     """
     if mark is None or task["status"] not in _TERMINAL_HOLD_STATUSES:
         return False
     same_board = board["db"] == mark.db
-    times = [task.get("created_at") or 0, task.get("completed_at") or 0]
+    if mark.default and not (same_board and task["id"] == mark.owner):
+        return False
+    times = [task.get("created_at") or 0]
     times += [row["created_at"] for row in board["comments"] if row["task_id"] == task["id"]]
     times += [row.get(key) or 0 for row in board["runs"] if row["task_id"] == task["id"]
               for key in ("started_at", "ended_at")]
-    events = [event for event in board["events"]
-              if event["task_id"] == task["id"] and not str(event["kind"]).startswith("checkout_")]
+    events = [event for event in board["events"] if event["task_id"] == task["id"] and event["payload"]
+              and not str(event["kind"]).startswith("checkout_")]
     if not events or (same_board and max(event["id"] for event in events) > mark.event_id):
         return False
     times += [event["created_at"] for event in events]
@@ -865,17 +871,27 @@ def _source_proof(repo: Path, record: Checkout) -> dict[str, str]:
 
 
 def _interactive(pid: int) -> bool:
-    """Whether a terminal session of this user holds the process: a controlling terminal from
-    world-readable ``/proc/<pid>/stat`` (raw ``tty_nr``, not a ``/dev`` lookup a private devpts
-    would hide) and this UID on the process or its session leader. A root ``sudo`` child of the
-    user's shell counts; a root ``agetty`` login prompt does not.
+    """Whether the process may be this user's terminal work, from world-readable
+    ``/proc/<pid>/stat`` (raw ``tty_nr``, not a ``/dev`` lookup a private devpts would hide).
+
+    With a terminal: this UID on the process or its session leader (a root ``sudo`` child of
+    the user's shell counts; a root ``agetty`` login prompt does not). Without one: a session
+    whose leader is gone (``nohup``/``disown`` after its terminal closed). A process leading
+    its own tty-less session is a service.
     """
     with open(f"/proc/{pid}/stat", "rb") as stat_file:
         fields = stat_file.read().rpartition(b")")[2].split()
-    if int(fields[4]) == 0:
+    session, terminal = int(fields[3]), int(fields[4])
+    if not terminal:
+        if session in (0, pid):
+            return False
+        try:
+            psutil.Process(session)
+        except psutil.NoSuchProcess:
+            return True
         return False
     user = psutil.Process().uids().real
-    for member in {pid, int(fields[3])}:
+    for member in {pid, session}:
         try:
             if user in psutil.Process(member).uids():
                 return True
@@ -890,9 +906,11 @@ def _opaque_process_hits(process: psutil.Process, paths: list[str], error: Excep
     Same-UID processes in another user namespace (the gateway runs in one), with capabilities
     (``systemd --user``) or non-dumpable are as hidden as root's; failing closed on all of them
     made retirement unreachable. What stays readable still bounds them: argv naming the
-    checkout is a consumer, and a process in this user's terminal session may sit in it, so
-    both retain. A tty-less daemon or another user's console is not a checkout consumer;
-    Kanban, session, job and install bindings cover agent use, and Trash keeps a miss recoverable.
+    checkout is a consumer, and a process in this user's terminal session (or one a closed
+    terminal left behind) may sit in it, so both retain. A daemon leading its own tty-less
+    session, or another user's console, is not a checkout consumer. Residual: a same-UID job
+    started with ``setsid``/``systemd-run`` outside the sandbox is not seen; Kanban, session,
+    job and install bindings cover agent use, and Trash keeps such a miss recoverable.
     """
     try:
         arguments = process.cmdline()
