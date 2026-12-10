@@ -132,8 +132,7 @@ class Checkout:
         return record
 
 
-def lifecycle_git(repo: str | Path, *args: str) -> str:
-    """Strict, offline Git probe: failures never become empty successful inventory."""
+def _lifecycle_run(repo: str | Path, *args: str) -> subprocess.CompletedProcess:
     executable = next((c.value for c in locate_command("git").candidates if c.present), None)
     if executable is None:
         raise OSError("git executable unavailable")
@@ -141,14 +140,140 @@ def lifecycle_git(repo: str | Path, *args: str) -> str:
     if env is None:
         raise OSError("Cannot establish noninteractive Git environment")
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
-    result = subprocess.run(
+    return subprocess.run(
         [executable, "--no-replace-objects", "-C", str(repo), *args],
         env=env, stdin=subprocess.DEVNULL, capture_output=True,
         text=True, encoding="utf-8", errors="surrogateescape", timeout=30, check=False,
     )
+
+
+def lifecycle_git(repo: str | Path, *args: str) -> str:
+    """Strict, offline Git probe: failures never become empty successful inventory."""
+    result = _lifecycle_run(repo, *args)
     if result.returncode:
         raise OSError(f"git {args[0]} failed ({result.returncode}): {result.stderr.strip()}")
     return result.stdout
+
+
+# Ignored content a tool rebuilds from the tracked tree; anything else ignored is evidence.
+# Cache names are unambiguous anywhere; an environment directory counts only at the root.
+_REGENERABLE_NAMES = frozenset({
+    "__pycache__", ".pytest_cache", ".pytest-cache", ".ruff_cache", ".mypy_cache", ".hypothesis",
+    "node_modules",
+    "test_durations.json",  # scripts/run_tests_parallel.py timing cache
+})
+_REGENERABLE_ROOT_NAMES = frozenset({".venv", "venv", ".tox", ".nox"})
+_REGENERABLE_SUFFIXES = (".pyc", ".pyo")
+_REGENERABLE_ROOT_DIRS = (".hermes/bin/",)  # PM-written checkout launchers (pm/environments.py)
+
+
+def _regenerable(entry: str) -> bool:
+    parts = entry.rstrip("/").split("/")
+    return (any(part in _REGENERABLE_NAMES for part in parts) or parts[0] in _REGENERABLE_ROOT_NAMES
+            or entry.endswith(_REGENERABLE_SUFFIXES)
+            or any((entry.rstrip("/") + "/").startswith(root) for root in _REGENERABLE_ROOT_DIRS))
+
+
+def unrecoverable_content(path: str | Path) -> bool:
+    """Staged, modified, untracked or non-regenerable ignored content in a checkout.
+
+    ``matching`` reports an ignored directory once; a directory outside the allowlist is
+    expanded so evidence inside it (``.hermes/`` beside its launchers) still counts.
+    """
+    entries = lifecycle_git(path, "status", "--porcelain", "-z", "--ignored=matching",
+                            "--untracked-files=all").split("\0")
+    for entry in filter(None, entries):
+        if not entry.startswith("!! "):
+            return True
+        relative = entry[3:]
+        if _regenerable(relative):
+            continue
+        if not relative.endswith("/"):
+            return True
+        inside = lifecycle_git(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                               "--", relative).split("\0")
+        if not all(_regenerable(item) for item in inside if item):
+            return True
+    return False
+
+
+def source_landed(repo: str | Path, tip: str, main: str) -> bool:
+    """Every change on ``tip`` is already on ``main``: ancestry, patch-equivalent commits
+    (``git cherry``, only when no merge commit could carry changes it skips), or a squash
+    merge proven offline by a conflict-free merge of ``tip`` into ``main`` that gives back
+    ``main``'s own tree. A conflicted merge never counts (merge-ort may write main's side of
+    a binary or modify/delete conflict without markers), and the merge proof runs with
+    attributes off and is refused where configuration or ``info/attributes`` could select a
+    merge driver that resolves to main's side.
+    """
+    if not lifecycle_git(repo, "rev-list", tip, "--not", main).strip():
+        return True
+    if not lifecycle_git(repo, "rev-list", "--merges", tip, "--not", main).strip():
+        cherry = lifecycle_git(repo, "cherry", main, tip).splitlines()
+        if cherry and all(line.startswith("- ") for line in cherry):
+            return True
+    drivers = _lifecycle_run(repo, "config", "--get-regexp", r"^merge\.(default|.+\.driver)$")
+    info = Path(lifecycle_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes").strip())
+    if drivers.returncode != 1 or (info.is_file() and "merge" in info.read_text(encoding="utf-8-sig", errors="replace")):
+        return False
+    # In-tree .gitattributes could pick a built-in driver (union) that hides the branch's side.
+    merged = _lifecycle_run(repo, "-c", "core.attributesFile=/dev/null", f"--attr-source={_EMPTY_TREE}",
+                            "merge-tree", "--write-tree", "--no-messages", main, tip)
+    if merged.returncode == 1:
+        return False
+    if merged.returncode:
+        raise OSError(f"git merge-tree failed ({merged.returncode}): {merged.stderr.strip()}")
+    return merged.stdout.strip() == lifecycle_git(repo, "rev-parse", main + "^{tree}").strip()
+
+
+# Set by the closeout default (kanban_db_workspace.default_shipped_disposition). The reconciler
+# reads it to tell that default from an owner's explicit trash disposition.
+SHIPPED_DEFAULT_REASON = ("Default at card close: clean checkout, branch landed on main and origin/main; "
+                          "trash checkout and retire branch (reconciler re-verifies every gate)")
+
+# An instruction about the checkout itself stops the closeout default: a negated removal verb,
+# a bare "preserve", or a keep/retain/hold/park word within a few words of a worktree,
+# checkout or branch (paths under hermes-worktrees/ included). Scope boilerplate such as
+# "Keep it small; retain nothing beyond scope" names no checkout. A false match only keeps one.
+_OBJECT = r"(worktrees?|checkouts?|branch(es)?)"
+_KEEP = r"(keep\w*|kept|retain\w*|hold\w*|held|park\w*|preserv\w*)"
+_PRESERVATION = re.compile(
+    rf"\b(do\s+not|don'?t|never)\s+(delete|remove|trash|clean|prune|retire|touch)\b|\bpreserv(e|ed|es|ing)\b"
+    rf"|\b{_KEEP}\b(\W+\w+){{0,4}}?\W+{_OBJECT}\b|\b{_OBJECT}\b(\W+\w+){{0,4}}?\W+{_KEEP}\b",
+    re.IGNORECASE)
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def _prose(value) -> str:
+    """Stored text as written: JSON payloads decode to their string leaves; typographic
+    apostrophes read as ASCII."""
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        decoded = value
+    leaves = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for item in node.values():
+                walk(item)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif node is not None:
+            leaves.append(str(node))
+
+    walk(decoded)
+    return "\n".join(leaves).replace("\u2019", "'")
+
+
+def explicit_preservation(task: dict, related: list[dict]) -> bool:
+    texts = [str(task.get(key) or "") for key in ("body", "result")]
+    for row in related:
+        texts.extend(str(row.get(key) or "") for key in ("body", "summary", "metadata"))
+        if not str(row.get("kind", "")).startswith("checkout_"):
+            texts.append(str(row.get("payload") or ""))
+    return any(_PRESERVATION.search(_prose(text)) for text in texts)
 
 
 def lifecycle_common(repo: str | Path) -> Path:

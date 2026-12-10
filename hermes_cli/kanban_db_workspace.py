@@ -21,8 +21,9 @@ import json
 from dataclasses import asdict, replace
 
 from hermes_cli.worktree_registry import (
-    Checkout, CheckoutOwner, checkout_records, lifecycle_lock, observe_checkout,
-    save_checkout_records, protect_checkout_registration, legacy_hold_fingerprint,
+    SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation, lifecycle_git,
+    lifecycle_lock, observe_checkout, save_checkout_records, protect_checkout_registration,
+    legacy_hold_fingerprint, source_landed, unrecoverable_content,
 )
 
 from hermes_cli.worktree_ops import release_lsp_clients
@@ -378,10 +379,12 @@ def _is_managed_scratch_path(p: Path) -> bool:
 
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
     """Remove a task's scratch workspace dir and kill its stale tmux session.
-    Called from :func:`complete_task` after the transaction commits; best-effort
-    so cleanup never blocks completion. ``scratch`` is removed; ``worktree``
+    Called from :func:`complete_task` and :func:`archive_task` after the transaction commits;
+    best-effort so cleanup never blocks completion. ``scratch`` is removed; ``worktree``
     only when provably free of work (clean tree, every commit reachable from a
-    remote-tracking ref); ``dir`` is intentionally preserved."""
+    remote-tracking ref); ``dir`` is intentionally preserved. An adopted checkout first gets
+    its default closing disposition (:func:`default_shipped_disposition`)."""
+    default_shipped_disposition(conn, task_id)
     try:
         row = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
         if not row:
@@ -952,6 +955,34 @@ def set_checkout_disposition(
         records[updated.path] = updated
         save_checkout_records(common, records)
     return updated
+
+
+def default_shipped_disposition(conn: sqlite3.Connection, task_id: str) -> None:
+    """After a card closes, retire a checkout its owner never gave a disposition when the
+    tree holds nothing unrecoverable, the branch has landed, and the card never says not to
+    remove it. Anything else, or any probe failure, keeps the retain receipt the transition
+    already wrote. The reconciler lets this default answer only the owner card's own earlier
+    words, never another card's.
+    """
+    try:
+        record = get_checkout(conn, task_id)
+        if (record is None or record.state != "ready" or record.owner != _checkout_owner(conn, task_id)
+                or (record.physical, record.source, record.reason) != ("retain", "retain", Checkout.reason)
+                or record.holders or record.source_hold or record.physical_hold):
+            return
+        task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+        related = [dict(row) for table in ("task_comments", "task_events", "task_runs")
+                   for row in conn.execute(f"SELECT * FROM {table} WHERE task_id = ?", (task_id,))]
+        if explicit_preservation(task, related):
+            return
+        tip = lifecycle_git(record.path, "rev-parse", "--verify", record.branch + "^{commit}").strip()
+        if unrecoverable_content(record.path) or not all(
+                source_landed(record.path, tip, main) for main in ("refs/heads/main", "refs/remotes/origin/main")):
+            return
+        set_checkout_disposition(conn, task_id, expected_revision=record.revision,
+                                 physical="trash", source="retire", reason=SHIPPED_DEFAULT_REASON)
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        _kb._log.warning("Checkout for task %s keeps its retain disposition: %s", task_id, exc)
 
 
 def _record_checkout_transition(conn: sqlite3.Connection, task_id: str, transition: str) -> None:

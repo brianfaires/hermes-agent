@@ -33,8 +33,10 @@ from agent.delegation_context import explicit_board_intent_is_pinned, kanban_pat
 from hermes_cli.sqlite_safe_read import connect_tracked
 
 from hermes_cli.worktree_registry import (
-    Checkout, CheckoutOwner, checkout_records, filesystem_identity, lifecycle_common,
+    SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation, filesystem_identity,
+    lifecycle_common,
     lifecycle_git, lifecycle_lock, observe_checkout, save_checkout_records, legacy_hold_fingerprint, lifecycle_blocker,
+    source_landed, unrecoverable_content,
 )
 from hermes_platform.resolver import locate_command
 from hermes_cli.worktree_archive import ArchiveError
@@ -695,10 +697,68 @@ def _read_board(path: Path, records: dict[str, Checkout]) -> dict:
     return board
 
 
+_TERMINAL_HOLD_STATUSES = frozenset({"done", "archived"})
+# Ended sessions of these sources are never resumed in their cwd (delegate pins are separate).
+_WORKER_SESSION_SOURCES = frozenset({"kanban", "subagent"})
+
+
+@dataclass(frozen=True)
+class _DispositionMark:
+    db: str
+    event_id: int
+    created_at: int
+    owner: str
+    default: bool  # the closeout default, which answers only the owner card's own words
+
+
+def _disposition_mark(record: Checkout, boards: list[dict]) -> _DispositionMark | None:
+    """The owner's board event that requested the current trash disposition."""
+    if record.physical != "trash":
+        return None
+    for board in boards:
+        if board["db"] != record.owner.db:
+            continue
+        for event in board["events"]:
+            if event["task_id"] != record.owner.task_id or event["kind"] != "checkout_requested":
+                continue
+            payload = json.loads(event["payload"] or "{}")
+            if payload.get("revision") == record.revision and payload.get("physical") == "trash":
+                return _DispositionMark(board["db"], event["id"], event["created_at"], record.owner.task_id,
+                                        payload.get("reason") == SHIPPED_DEFAULT_REASON)
+    return None
+
+
+def _superseded(board: dict, task: dict, mark: _DispositionMark | None) -> bool:
+    """A finished card whose every word predates the owner's explicit trash disposition.
+
+    On the owner's board the event log orders exactly (every native comment, run and result
+    lands with an event; payload-less status events such as ``archived`` carry no words);
+    across boards only a strictly earlier second counts. A card with no events has no
+    provable order and keeps its hold.
+    """
+    if mark is None or task["status"] not in _TERMINAL_HOLD_STATUSES:
+        return False
+    same_board = board["db"] == mark.db
+    rows = [row for table in ("comments", "events", "runs") for row in board[table] if row["task_id"] == task["id"]]
+    if mark.default and not (same_board and task["id"] == mark.owner and not explicit_preservation(task, rows)):
+        return False
+    times = [task.get("created_at") or 0]
+    times += [row["created_at"] for row in board["comments"] if row["task_id"] == task["id"]]
+    times += [row.get(key) or 0 for row in board["runs"] if row["task_id"] == task["id"]
+              for key in ("started_at", "ended_at")]
+    events = [event for event in board["events"] if event["task_id"] == task["id"] and event["payload"]
+              and not str(event["kind"]).startswith("checkout_")]
+    if not events or (same_board and max(event["id"] for event in events) > mark.event_id):
+        return False
+    times += [event["created_at"] for event in events]
+    return max(times) <= mark.created_at if same_board else max(times) < mark.created_at
+
+
 def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
     reasons = []
     owner_seen = False
     known = {record.owner, *record.holders, *record.former_owners}
+    mark = _disposition_mark(record, boards)
     for board in boards:
         for task in board["tasks"]:
             owner = CheckoutOwner(board["db"], task["id"])
@@ -717,12 +777,16 @@ def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
             if not matched:
                 continue
             label = f"{owner.db}#{owner.task_id}"
+            superseded = owner not in record.holders and _superseded(board, task, mark)
             if owner == record.owner:
                 owner_seen = True
                 parked = task["status"] in {"blocked", "scheduled"} and record.physical == "trash"
                 if task["status"] not in {"done", "archived", "failed", "cancelled"} and not parked:
                     reasons.append(f"active-owner:{label}")
-            elif owner in record.holders or owner not in record.former_owners:
+                default = record.reason == SHIPPED_DEFAULT_REASON or (mark is not None and mark.default)
+                if default and explicit_preservation(task, related):
+                    reasons.append(f"owner-preservation-over-default:{label}")
+            elif owner in record.holders or (owner not in record.former_owners and not superseded):
                 reasons.append(f"other-owner:{label}")
             elif task["status"] not in {"done", "archived", "failed", "cancelled"}:
                 reasons.append(f"active-former-owner:{label}")
@@ -740,7 +804,7 @@ def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
                 if run.get("worker_pid") and psutil.pid_exists(int(run["worker_pid"])):
                     reasons.append(f"recorded-worker-live-or-reused:{label}")
             digest = legacy_hold_fingerprint(task, related)
-            if digest and dict(record.legacy_releases).get(label) != digest:
+            if digest and not superseded and dict(record.legacy_releases).get(label) != digest:
                 reasons.append(f"legacy-prose-hold:{label}:{digest}")
     if not owner_seen:
         reasons.append("owner-task-missing")
@@ -764,7 +828,7 @@ def _strict_checkout_reasons(record: Checkout, registration: dict) -> list[str]:
     short_branch = record.branch.removeprefix("refs/heads/")
     if short_branch in _PROTECTED_BRANCHES or re.search(r"(^|/)(history|archive|backup)(/|$)", short_branch):
         reasons.append("protected-source-ref")
-    if lifecycle_git(record.path, "status", "--porcelain", "-z", "--ignored", "--untracked-files=all"):
+    if unrecoverable_content(record.path):
         reasons.append("dirty-staged-untracked-or-ignored")
     # A hidden index entry is not full byte-level proof, even if clean filters
     # would normalize it to the index. Require the owner to expose it first.
@@ -799,7 +863,7 @@ def _source_retirement_reasons(repo: Path, record: Checkout) -> list[str]:
     if (Path(record.common) / "info" / "grafts").exists():
         reasons.append("grafted-source-history")
     for main in ("refs/heads/main", "refs/remotes/origin/main"):
-        if lifecycle_git(repo, "rev-list", record.tip, "--not", main).strip():
+        if not source_landed(repo, record.tip, main):
             reasons.append("source-not-contained:" + main)
     return reasons
 
@@ -811,17 +875,91 @@ def _source_proof(repo: Path, record: Checkout) -> dict[str, str]:
             for ref in (record.branch, "refs/heads/main", "refs/remotes/origin/main")}
 
 
+def _interactive(pid: int) -> bool:
+    """Whether the process may be this user's terminal work, from world-readable
+    ``/proc/<pid>/stat`` (raw ``tty_nr``, not a ``/dev`` lookup a private devpts would hide).
+
+    With a terminal: this UID on the process or its session leader (a root ``sudo`` child of
+    the user's shell counts; a root ``agetty`` login prompt does not). Without one: this
+    user's process in a session whose leader is gone (``nohup``/``disown`` after its terminal
+    closed). A process leading its own tty-less session, or one whose leader is alive, is a
+    service.
+    """
+    with open(f"/proc/{pid}/stat", "rb") as stat_file:
+        fields = stat_file.read().rpartition(b")")[2].split()
+    session, terminal = int(fields[3]), int(fields[4])
+    user = psutil.Process().uids().real
+    if not terminal:
+        if session in (0, pid) or user not in psutil.Process(pid).uids():
+            return False
+        try:
+            psutil.Process(session)
+        except psutil.NoSuchProcess:
+            return True
+        return False
+    for member in {pid, session}:
+        try:
+            if user in psutil.Process(member).uids():
+                return True
+        except psutil.NoSuchProcess:
+            return True  # an orphaned terminal session has no provable owner
+    return False
+
+
+def _opaque_process_hits(process: psutil.Process, paths: list[str], error: Exception) -> dict[str, str]:
+    """A process whose cwd, exe and fds the kernel hides from us.
+
+    Same-UID processes in another user namespace (the gateway runs in one), with capabilities
+    (``systemd --user``) or non-dumpable are as hidden as root's; failing closed on all of them
+    made retirement unreachable. What stays readable still bounds them: argv naming the
+    checkout is a consumer, and a process in this user's terminal session (or one a closed
+    terminal left behind) may sit in it, so both retain. A daemon leading its own tty-less
+    session, or another user's console, is not a checkout consumer. Residual, accepted for an
+    explicit ``--apply --select``: a same-UID tty-less process outside the sandbox whose session
+    leader is alive (an editor or VS Code server, a non-pty ``ssh host cmd``, a ``setsid`` or
+    ``systemd-run`` job) is not seen unless its argv names the checkout. Kanban, session, job
+    and install bindings cover agent use, and Trash keeps such a miss recoverable.
+    """
+    try:
+        arguments = process.cmdline()
+        interactive = _interactive(process.pid)
+    except psutil.NoSuchProcess:
+        return {}
+    except (psutil.Error, OSError, ValueError, IndexError) as exc:
+        return {path: f"unknown-process-state:{process.pid}:{type(exc).__name__}" for path in paths}
+    hits = {}
+    for path in paths:
+        if any(path in argument for argument in arguments):
+            hits[path] = f"live-process:{process.pid}"
+        elif interactive:
+            hits[path] = f"unknown-process-state:{process.pid}:{type(error).__name__}:interactive"
+    return hits
+
+
 def _process_consumers(paths: list[str]) -> dict[str, list[str]]:
-    """Fail closed on inaccessible process state; no argv-based process identity guesses."""
+    """No argv-based process identity guesses; argv is only checked for checkout paths."""
     hits = {path: [] for path in paths}
     for process in psutil.process_iter():
+        own = process.pid == os.getpid()
         try:
-            locations = [process.cwd(), process.exe(), *[f.path for f in process.open_files()]]
-            arguments = process.cmdline() if process.pid != os.getpid() else []
+            locations, hidden = [], None
+            # Our own fds are this run's lifecycle lock and stores, not a consumer.
+            for read in (lambda: [process.cwd()], lambda: [process.exe()],
+                         lambda: [] if own else [f.path for f in process.open_files()]):
+                try:
+                    locations.extend(read())
+                except psutil.NoSuchProcess:
+                    raise
+                except (psutil.Error, OSError) as exc:
+                    hidden = exc
+            arguments = process.cmdline() if not own and hidden is None else []
             for path in paths:
                 if (any(Path(p).is_relative_to(path) for p in locations if p)
                         or any(path in argument for argument in arguments)):
                     hits[path].append(f"live-process:{process.pid}")
+            if hidden is not None:
+                for path, reason in _opaque_process_hits(process, paths, hidden).items():
+                    hits[path].append(reason)
         except psutil.NoSuchProcess:
             continue
         except (psutil.Error, OSError) as exc:
@@ -858,7 +996,7 @@ def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, job
         _bound_connection(conn, budget)
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
-        served, retained = set(), set()
+        served, bound = set(), set()
         chats = {path: set() for path in paths}
         with contextlib.closing(read_tree_sessions(conn, paths)) as sessions:
             for matches, row in sessions:
@@ -866,8 +1004,11 @@ def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, job
                 for path in matches:
                     if row["served"]:
                         served.add(path)
-                    if row["retained"]:
-                        retained.add(path)
+                    # An ended worker session is never resumed in place and its transcript
+                    # lives in state.db; a resumable interactive one may come back to its cwd.
+                    if row["served"] or row["pending"] or (
+                            row["retained"] and row["source"] not in _WORKER_SESSION_SOURCES):
+                        bound.add(path)
                     if row["chat_id"] is not None:
                         chats[path].add(row["chat_id"])
         delegates = _bounded_rows(conn,
@@ -876,7 +1017,7 @@ def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, job
             "AND (expires_at IS NULL OR expires_at > ?) LIMIT 10001", budget, (time.time(),))
         for path in paths:
             budget.charge()
-            if path in retained or path in served:
+            if path in bound:
                 hits[path].append(f"session-binding:{db}")
             if _job_consumes(jobs, path, () if path in served else chats[path], budget):
                 hits[path].append(f"session-job-binding:{db}")
