@@ -52,7 +52,10 @@ CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', '
 
 
 def child_env():
-    return {k: os.environ[k] for k in CHILD_ENV_KEYS if k in os.environ}
+    # The suite's HERMES_DISABLE_LAZY_INSTALLS does not reach a child built from this allowlist. Without
+    # it every daemon fetches the live plugin catalog and installs its default plugins from the network
+    # in the background, and the boot, CPU and teardown cost depends on what that catalog says today.
+    return {k: os.environ[k] for k in CHILD_ENV_KEYS if k in os.environ} | {'HERMES_DISABLE_LAZY_INSTALLS': '1'}
 
 
 async def rpc(ws, method, **params):

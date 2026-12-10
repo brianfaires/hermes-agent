@@ -44,26 +44,46 @@ def play_voice_event_ack(runner, source: SessionSource, event: str, *,
     return task
 
 
+def _ack_skipped(report: bool, event: str, reason: str, *args) -> bool:
+    """Log why an event acknowledgement did not play: WARNING when the caller asked for one (a voice
+    join must never be silently mute), DEBUG for routine events such as a model switch with no call."""
+    logger.log(logging.WARNING if report else logging.DEBUG,
+               "Voice %s acknowledgement skipped: " + reason, event, *args)
+    return False
+
+
 async def _speak_voice_event_ack(runner, source: SessionSource, event: str, *,
-                                 user_turn_count: int | None = None, model: str = "") -> bool:
+                                 user_turn_count: int | None = None, model: str = "",
+                                 report_skips: bool = False) -> bool:
     """Best-effort speech only on the source's existing, enabled voice binding."""
     if source.platform != Platform.DISCORD or source.profile_route_rejected:
-        return False
+        return _ack_skipped(report_skips, event, "source is not an admitted Discord route (chat=%s)",
+                            source.chat_id)
     try:
         resolve = getattr(runner, "_voice_ack_guild_for", None)
         guild_id = resolve(source) if callable(resolve) else None
         if type(guild_id) is not int:
-            return False
+            return _ack_skipped(report_skips, event, "no active voice call is bound to chat %s",
+                                source.chat_id)
         adapter = runner._delivery_adapter_for(source)
         speak = getattr(adapter, "play_voice_event_ack", None)
-        if not callable(speak) or str(source.chat_id) in getattr(adapter, "_auto_tts_disabled_chats", set()):
-            return False
+        if not callable(speak):
+            return _ack_skipped(report_skips, event, "the delivery adapter cannot speak event acks")
+        if str(source.chat_id) in getattr(adapter, "_auto_tts_disabled_chats", set()):
+            return _ack_skipped(report_skips, event, "voice mode is off for chat %s", source.chat_id)
         async with runner._async_profile_scope_for_source(source):
             if adapter._voice_text_channels.get(guild_id) != int(source.chat_id):
-                return False
-            return await speak(guild_id, event, user_turn_count=user_turn_count, model=model)
+                return _ack_skipped(report_skips, event, "the voice binding of guild %s moved off chat %s",
+                                    guild_id, source.chat_id)
+            # Only a reporting caller passes the flag, so older adapters keep their signature.
+            extra = {"report_skips": True} if report_skips else {}
+            played = await speak(guild_id, event, user_turn_count=user_turn_count, model=model, **extra)
+            if played is not True:
+                return _ack_skipped(report_skips, event, "the adapter did not play it (guild=%s)", guild_id)
+            return True
     except Exception:
-        logger.debug("Voice event acknowledgement failed", exc_info=True)
+        logger.log(logging.WARNING if report_skips else logging.DEBUG,
+                   "Voice %s acknowledgement failed", event, exc_info=True)
         return False
 
 
@@ -117,13 +137,37 @@ class GatewayVoiceMixin:
         return self._voice_key(source.platform, source.chat_id, profile=profile)
 
     async def _acknowledge_voice_join(self, adapter, guild_id: int, source: dict, *, restarted: bool) -> bool:
-        """A successful native plugin join, with the binding it actually admitted."""
+        """Adopt a successful native plugin join (with the binding it actually admitted) as a voice
+        session, exactly as ``/voice join`` would, then speak its acknowledgement.
+
+        The plugin join only connects and binds; without the session state the bound chat keeps any
+        persisted ``/voice off`` (every ``/voice leave`` and inactivity timeout writes one), which
+        silently muted both the join ack and spoken replies to the call. Every skip logs a WARNING."""
         origin = SessionSource.from_dict(source)
-        if (self._delivery_adapter_for(origin) is not adapter
-                or self._voice_ack_guild_for(origin) != guild_id):
-            return False
+        event = "restart_join" if restarted else "join"
+        if self._delivery_adapter_for(origin) is not adapter:
+            return _ack_skipped(True, event, "the joining adapter does not deliver for chat %s (guild=%s)",
+                                origin.chat_id, guild_id)
+        if self._voice_ack_guild_for(origin) != guild_id:
+            return _ack_skipped(True, event, "chat %s is not bound to an active voice call in guild %s",
+                                origin.chat_id, guild_id)
+        self._wire_voice_session(adapter, origin)
+        self._apply_voice_mode(adapter, self._voice_key_for_source(origin), origin.chat_id, "all")
         return await _speak_voice_event_ack(
-            self, origin, self._voice_join_event(origin, "restart_join" if restarted else "join"))
+            self, origin, self._voice_join_event(origin, event), report_skips=True)
+
+    def _wire_voice_session(self, adapter, source: SessionSource) -> None:
+        """Runner callbacks a voice call needs, shared by ``/voice join`` and plugin joins: transcript
+        routing (``/voice leave`` clears it), disconnect cleanup back to ``off``, and the live mode the
+        inactivity timer reads so it doesn't disconnect a deliberately text-only (/voice off) session."""
+        self._bind_voice_input_callback(adapter)
+        voice_profile = self._adapter_profile_for_source(source)
+        if hasattr(adapter, "_on_voice_disconnect"):
+            adapter._on_voice_disconnect = functools.partial(
+                self._handle_voice_timeout_cleanup, adapter=adapter)
+        if hasattr(adapter, "_voice_mode_getter"):
+            adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
+                self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")
 
     def _voice_join_event(self, source: SessionSource, event: str) -> str:
         """Joining while the bound session is mid-turn speaks ``busy`` instead of *event*."""
@@ -283,16 +327,7 @@ class GatewayVoiceMixin:
         if not voice_channel:
             return t("gateway.voice.channel_not_in_voice")
         # Wire callbacks BEFORE join so voice input arriving right after connection is not lost.
-        self._bind_voice_input_callback(adapter)
-        voice_profile = self._adapter_profile_for_source(event.source)
-        if hasattr(adapter, "_on_voice_disconnect"):
-            adapter._on_voice_disconnect = functools.partial(
-                self._handle_voice_timeout_cleanup, adapter=adapter)
-        # Let the adapter's inactivity timer see the live voice-reply mode so it doesn't
-        # disconnect a deliberately text-only (/voice off) session.
-        if hasattr(adapter, "_voice_mode_getter"):
-            adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
-                self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")
+        self._wire_voice_session(adapter, event.source)
         try:
             success = await adapter.join_voice_channel(voice_channel)
         except Exception as e:

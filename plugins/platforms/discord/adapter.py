@@ -3476,21 +3476,29 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return b"\x00" * (_voice_mixer_module().BYTES_PER_MS * lead_ms)
 
     async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
-                                event: str = "tool_call", user_turn_count: int | None = None, model: str = "") -> bool:
-        """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks."""
-        if not self._voice_fx_cfg.get("ack_enabled"):
+                                event: str = "tool_call", user_turn_count: int | None = None, model: str = "",
+                                report_skips: bool = False) -> bool:
+        """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks.
+        ``report_skips`` logs every reason it did not play at WARNING (voice joins); otherwise DEBUG."""
+        level = logging.WARNING if report_skips else logging.DEBUG
+
+        def skip(reason: str, *args) -> bool:
+            logger.log(level, "Voice %s ack not played (guild=%s): " + reason, event, guild_id, *args)
             return False
+
+        if not self._voice_fx_cfg.get("ack_enabled"):
+            return skip("discord.voice_fx.ack_enabled is off")
         mixer = self._voice_mixers.get(guild_id)
         if mixer is None:
-            return False
+            return skip("no voice mixer is installed")
         if phrase is None:
             phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count,
                                    [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)], model=model)
             if phrase is None:
-                return False
+                return skip("no phrase is configured or enabled for this event")
         # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
         if event != "tool_call" and mixer.speech_active:
-            return False
+            return skip("speech is already playing")
         binding = self._voice_text_channels.get(guild_id)
         import uuid as _uuid
         audio_path = os.path.join(
@@ -3505,21 +3513,23 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             result = json.loads(result_json)
             actual = result.get("file_path", audio_path)
             if not result.get("success") or not os.path.isfile(actual):
-                return False
+                return skip("text-to-speech failed: %s", result.get("error") or "no audio file")
             decode_to_pcm = _voice_mixer_module().decode_to_pcm
             pcm = await asyncio.to_thread(decode_to_pcm, actual)
-            if (not pcm or self._voice_mixers.get(guild_id) is not mixer
-                    or self._voice_text_channels.get(guild_id) != binding
-                    or (event != "tool_call" and mixer.speech_active)):
-                return False
+            if not pcm:
+                return skip("the synthesized audio did not decode")
+            if self._voice_mixers.get(guild_id) is not mixer or self._voice_text_channels.get(guild_id) != binding:
+                return skip("the voice call changed during synthesis")
+            if event != "tool_call" and mixer.speech_active:
+                return skip("speech started during synthesis")
             mixer.play_speech(
                 self._lead_silence_bytes() + pcm,
                 gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
             )
             self._reset_voice_timeout(guild_id)
             return True
-        except Exception as e:
-            logger.debug("play_ack_in_voice failed: %s", e)
+        except Exception:
+            logger.log(level, "Voice %s ack failed (guild=%s)", event, guild_id, exc_info=True)
             return False
         finally:
             for p in {audio_path, locals().get("actual")}:
@@ -3533,13 +3543,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """Notify a successful plugin join using its admitted binding and the gateway's profile scope."""
         runner = getattr(self, "gateway_runner", None)
         if runner is None:
+            logger.warning("Voice join ack not played (guild=%s): no gateway runner is attached", guild_id)
             return False
         return await runner._acknowledge_voice_join(self, guild_id, source, restarted=restarted)
 
     async def play_voice_event_ack(self, guild_id: int, event: str, *,
-                                   user_turn_count: int | None = None, model: str = "") -> bool:
+                                   user_turn_count: int | None = None, model: str = "",
+                                   report_skips: bool = False) -> bool:
         """Speak a catalog event through the current mixer; caller binds the owning profile scope."""
-        return await self.play_ack_in_voice(guild_id, event=event, user_turn_count=user_turn_count, model=model)
+        return await self.play_ack_in_voice(guild_id, event=event, user_turn_count=user_turn_count, model=model,
+                                            report_skips=report_skips)
 
     def voice_mixer_active(self, guild_id: int) -> bool:
         """True when a continuous mixer is installed for this guild."""
