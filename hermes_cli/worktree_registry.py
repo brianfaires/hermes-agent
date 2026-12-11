@@ -200,11 +200,13 @@ def unrecoverable_content(path: str | Path) -> bool:
 def source_landed(repo: str | Path, tip: str, main: str) -> bool:
     """Every change on ``tip`` is already on ``main``: ancestry, patch-equivalent commits
     (``git cherry``, only when no merge commit could carry changes it skips), or a squash
-    merge proven offline by a conflict-free merge of ``tip`` into ``main`` that gives back
-    ``main``'s own tree. A conflicted merge never counts (merge-ort may write main's side of
-    a binary or modify/delete conflict without markers), and the merge proof runs with
-    attributes off and is refused where configuration or ``info/attributes`` could select a
-    merge driver that resolves to main's side.
+    merge proven offline by a conflict-free merge of ``tip`` that gives back the merged-into
+    tree: either ``main`` itself, or a commit on ``main``'s first-parent line merged into its
+    own parent (the squash commit, still provable after ``main`` later edits the same lines).
+    A conflicted merge never counts (merge-ort may write main's side of a binary or
+    modify/delete conflict without markers), and the merge proof runs with attributes off and
+    is refused where configuration or ``info/attributes`` could select a merge driver that
+    resolves to main's side.
     """
     if not lifecycle_git(repo, "rev-list", tip, "--not", main).strip():
         return True
@@ -216,14 +218,71 @@ def source_landed(repo: str | Path, tip: str, main: str) -> bool:
     info = Path(lifecycle_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes").strip())
     if drivers.returncode != 1 or (info.is_file() and "merge" in info.read_text(encoding="utf-8-sig", errors="replace")):
         return False
+    return _merge_gives_back(repo, main, tip, main) or _squash_commit_on(repo, tip, main)
+
+
+# Bounds on the squash-commit search; past them the branch is kept, never guessed landed.
+_SQUASH_PROOF_MAX_PATHS = 2000
+_SQUASH_PROOF_PATHSPEC = 8
+_SQUASH_PROOF_MAX_COMMITS = 50
+
+
+def _squash_commit_on(repo: str | Path, tip: str, main: str) -> bool:
+    """Whether a commit on ``main``'s first-parent line is ``tip`` merged into its own parent.
+
+    A squash commit is made after the tip and touches the branch's paths, so a few of them
+    find it (a pathspec per changed file makes the history walk minutes long). Every merge-tree
+    across a long-diverged base costs seconds, so a candidate runs one only when its sampled
+    paths look like that merge's output (``_squash_could_leave``).
+    """
+    base = lifecycle_git(repo, "merge-base", main, tip).strip()
+    paths = [p for p in lifecycle_git(repo, "diff", "--no-renames", "--name-only", "-z", base, tip).split("\0") if p]
+    if not paths or len(paths) > _SQUASH_PROOF_MAX_PATHS:
+        return False
+    sample = paths[:_SQUASH_PROOF_PATHSPEC]
+    made = lifecycle_git(repo, "show", "-s", "--format=%ct", tip).strip()
+    candidates = lifecycle_git(repo, "--literal-pathspecs", "rev-list", "--first-parent", "--min-parents=1",
+                               f"--max-count={_SQUASH_PROOF_MAX_COMMITS}", f"--max-age={made}",
+                               main, "^" + base, "--", *sample).split()
+    if not candidates:
+        return False
+    at_base, at_tip = _blobs(repo, base, sample), _blobs(repo, tip, sample)
+    for commit in candidates:
+        parent, landed = _blobs(repo, commit + "^1", sample), _blobs(repo, commit, sample)
+        if all(_squash_could_leave(parent.get(p), landed.get(p), at_base.get(p), at_tip.get(p)) for p in sample) \
+                and _merge_gives_back(repo, commit + "^1", tip, commit):
+            return True
+    return False
+
+
+def _squash_could_leave(parent: str | None, landed: str | None, base: str | None, tip: str | None) -> bool:
+    """Cheap pre-check of one branch-changed path before the merge proof (which alone decides).
+
+    Where main's side still holds the base, the merge takes the tip's version; where it holds
+    neither, a squash brings the branch's edit in. A wrong guess only keeps a landed branch;
+    it can never mark one landed.
+    """
+    if parent == base:
+        return landed == tip
+    return parent == tip or landed != parent
+
+
+def _blobs(repo: str | Path, commit: str, paths: list[str]) -> dict[str, str]:
+    """Mode, type and object id per path in ``commit``; an absent path is missing from the map."""
+    entries = lifecycle_git(repo, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths).split("\0")
+    return {path: meta for meta, _, path in (e.partition("\t") for e in entries if e)}
+
+
+def _merge_gives_back(repo: str | Path, into: str, tip: str, expected: str) -> bool:
+    """Whether merging ``tip`` into ``into`` is conflict-free and yields ``expected``'s tree."""
     # In-tree .gitattributes could pick a built-in driver (union) that hides the branch's side.
     merged = _lifecycle_run(repo, "-c", "core.attributesFile=/dev/null", f"--attr-source={_EMPTY_TREE}",
-                            "merge-tree", "--write-tree", "--no-messages", main, tip)
+                            "merge-tree", "--write-tree", "--no-messages", into, tip)
     if merged.returncode == 1:
         return False
     if merged.returncode:
         raise OSError(f"git merge-tree failed ({merged.returncode}): {merged.stderr.strip()}")
-    return merged.stdout.strip() == lifecycle_git(repo, "rev-parse", main + "^{tree}").strip()
+    return merged.stdout.strip() == lifecycle_git(repo, "rev-parse", expected + "^{tree}").strip()
 
 
 # Set by the closeout default (kanban_db_workspace.default_shipped_disposition). The reconciler
