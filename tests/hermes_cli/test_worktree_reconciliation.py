@@ -103,7 +103,8 @@ def test_wal_commit_during_report_preserves_consistent_snapshot(inventory, tmp_p
 @pytest.mark.parametrize("when", ["report", "apply"])
 @pytest.mark.parametrize("change,reason", [
     ("task", "other-owner:"), ("hold", "legacy-prose-hold:"),
-    ("comment", "other-owner:"), ("event", "other-owner:"),
+    # An idle card's words yield to the owner's explicit disposition, but still drift the report.
+    ("comment", None), ("event", None),
     ("run", "active-or-unknown-run:"), ("unknown-run", "active-or-unknown-run:"),
     ("timestamp", None), ("schema", None),
 ])
@@ -160,6 +161,8 @@ def test_concurrent_relevant_write_requires_fresh_apply(
     if reason:
         assert target["action"] == "retain"
         assert any(r.startswith(reason) for r in target["reasons"])
+    else:
+        assert target["action"] == "trash-checkout", target["reasons"]
 
 
 @pytest.mark.parametrize("when", ["before-apply", "during-report"])
@@ -245,8 +248,11 @@ def test_large_board_accounts_for_late_prose_and_complete_history(inventory, tmp
     target = next(t for t in value["targets"] if t["path"] == str(checkout))
     reasons = "\n".join(target["reasons"])
     assert target["action"] == "retain"
-    for task in ("late-comment", "late-event", "late-summary", "late-metadata"):
+    # Finished cards' words never hold; a card with a live or unknown run still does.
+    for task in ("late-summary", "late-metadata"):
         assert f"other-owner:{record.owner.db}#{task}" in reasons
+    for task in ("late-comment", "late-event"):
+        assert f"#{task}" not in reasons
     assert f"legacy-prose-hold:{record.owner.db}#{owner}:" in reasons
     assert f"active-or-unknown-run:{record.owner.db}#late-summary" in reasons
     assert "checkout-history" not in reasons

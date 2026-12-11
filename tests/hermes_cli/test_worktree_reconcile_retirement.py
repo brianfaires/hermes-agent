@@ -168,18 +168,61 @@ def test_finished_card_holds_yield_to_the_owners_later_disposition(inventory, tm
     (checkout / "work.txt").unlink()
     held = target_for(saved_report(inventory, tmp_path / "held.json", capsys), checkout)
     assert any(r.startswith("legacy-prose-hold:") and owner in r for r in held["reasons"])
-    assert any(r.startswith("other-owner:") and audit in r for r in held["reasons"])
+    assert not any(audit in r for r in held["reasons"])  # a finished card's words never hold
 
     set_checkout_disposition(conn, owner, expected_revision=get_checkout(conn, owner).revision,
                              physical="trash", source="retain", reason="Reviewed and shipped")
     released = target_for(saved_report(inventory, tmp_path / "released.json", capsys), checkout)
     assert released["action"] == "trash-checkout", released["reasons"]
 
+    # A finished card never resumes, so its later words no longer hold; a working one still does.
     kb.add_comment(conn, audit, "fixture", f"Preserve {checkout} for a second audit")
+    finished = target_for(saved_report(inventory, tmp_path / "finished.json", capsys), checkout)
+    assert finished["action"] == "trash-checkout", finished["reasons"]
+    second = kb.create_task(conn, title="Second audit", body=f"Preserve {checkout} for a second audit")
+    assert kb.claim_task(conn, second)
     renewed = target_for(saved_report(inventory, tmp_path / "renewed.json", capsys), checkout)
     assert renewed["action"] == "retain"
-    assert any(r.startswith("other-owner:") and audit in r for r in renewed["reasons"])
+    assert any(r.startswith("other-owner:") and second in r for r in renewed["reasons"])
     assert git(repo, "rev-parse", record.branch) == record.tip
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_cards_requesting_the_retirement_do_not_hold_it(inventory, tmp_path, monkeypatch, capsys, live):
+    """Live repro: the cards that asked for the retirement name the path next to report words
+    such as "retained" and "keeps". After the owner's explicit trash disposition, finished and
+    parked cards never hold the checkout; a card with a live run still does."""
+    _repo, _trees, checkout, conn, _owner = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    done = kb.create_task(conn, title="Retire it once")
+    kb.add_comment(conn, done, "fixture", f"Readback: {checkout} is still retained; it keeps the branch")
+    assert kb.complete_task(conn, done, result="retain-stop", fire_lifecycle_hook=False)
+    request = kb.create_task(conn, title="Make the reconciler retire it",
+                             body=f"Even shipped, {checkout} is retained. Hold nothing.")
+    assert kb.claim_task(conn, request)
+    if not live:
+        assert kb.block_task(conn, request, kind="needs_input", reason=f"Waiting on the retire of {checkout}")
+    target = target_for(saved_report(inventory, tmp_path / f"live-{live}.json", capsys), checkout)
+    assert not any(done in r for r in target["reasons"]), target["reasons"]
+    assert target["action"] == ("retain" if live else "trash-checkout"), target["reasons"]
+    if live:
+        assert any(r.startswith("other-owner:") and request in r for r in target["reasons"])
+        assert any(r.startswith("worker-or-run:") and request in r for r in target["reasons"])
+
+
+@pytest.mark.parametrize("ended,held", [(2, False), (None, True)])
+def test_a_rate_limited_run_that_ended_does_not_hold_the_checkout(inventory, tmp_path, monkeypatch, capsys, ended, held):
+    """A quota-wall exit ends the run (the dispatcher requeues the card); only an open run holds."""
+    _repo, _trees, checkout, conn, owner = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)
+    conn.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at) VALUES (?,'rate_limited',1,?)",
+                 (owner, ended))
+    conn.commit()
+    target = target_for(saved_report(inventory, tmp_path / f"quota-{ended}.json", capsys), checkout)
+    assert any(r.startswith("active-or-unknown-run:") for r in target["reasons"]) == held
+    assert target["action"] == ("retain" if held else "trash-checkout"), target["reasons"]
 
 
 @pytest.mark.parametrize("source,bound", [("kanban", False), ("subagent", False), ("cli", True)])
@@ -233,12 +276,15 @@ def test_completion_defaults_shipped_clean_checkout_to_retirement(inventory, tmp
 
 
 def test_closeout_default_never_answers_another_cards_hold(inventory, tmp_path, monkeypatch, capsys):
+    """Only an explicit owner disposition answers an unfinished card's words; the closeout default
+    does not. (A finished card's words never hold, under either disposition.)"""
     repo, _trees, checkout, conn, task = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
     land(repo, checkout, "squash")
     audit = kb.create_task(conn, title="Cleanup audit")
     kb.add_comment(conn, audit, "fixture", f"Retain {checkout} until Brian inspects it")
-    assert kb.complete_task(conn, audit, result="Audit done", fire_lifecycle_hook=False)
+    assert kb.claim_task(conn, audit)
+    assert kb.block_task(conn, audit, kind="needs_input", reason="Brian inspects it")
     adopt_checkout(conn, task, checkout)
     assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
     assert get_checkout(conn, task).physical == "trash"
