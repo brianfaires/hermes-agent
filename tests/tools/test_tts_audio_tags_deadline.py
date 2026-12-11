@@ -112,7 +112,7 @@ def test_expired_dns_holds_admission_and_cannot_connect_after_release(pilot, mon
                 assert speak()["success"]
         assert monotonic() - start < 2.0, "saturation must refuse immediately"
         assert len(workers) == 1
-        assert secrets == ["FIXTURE_API_KEY"]
+        assert secrets == [{"read_only": True, "refresh_if_expiring": False}]
         assert all(item[0] == "Hello [literal] world." for item in spoken)
     finally:
         release.set()

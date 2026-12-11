@@ -7,7 +7,8 @@ Implement Ang's accepted design for task `t_5cfaff71`, run 1688, against
 `20261123-expressive-speech-autonomous-completion` (2026-11-23).
 Offline source/mocks only; sole prospective pilot is default-profile built-in
 scheduled job `ded454c362a1` (`daily-deliver-morning-brief`). This is not deployment,
-recipient qualification, or acoustic validation.
+activation or acoustic validation. The bounded subscription correction below records
+the selected recipient from receipts #5299 and #5362 (2026-11-24).
 
 ## Plan
 
@@ -35,8 +36,9 @@ This is an explicitly scoped missing capability, not a general provider defect.
 
 ## State
 
-Prepared schema only, inside the existing TTS subtree. No owner configuration was
-read or edited; no real recipient values are supplied here.
+Default-off subscription schema inside the existing TTS subtree. This synthetic
+example records the selected public route and receipt #5362; it does not activate
+configuration. No owner configuration or credential contents were read or edited.
 
 ```yaml
 tts:
@@ -44,44 +46,73 @@ tts:
     audio_tags:
       mode: disabled
       recipient:
-        provider: ""       # owner-qualified nonempty provider label
-        endpoint: ""       # complete HTTPS URL ending /chat/completions
-        model: ""          # exact nonempty model identifier
-        credential_ref: "" # existing native scoped secret name
-        approval_ref: ""   # owner qualification receipt
+        provider: openai-codex
+        endpoint: https://chatgpt.com/backend-api/codex/responses
+        model: gpt-6.1-sol
+        credential_ref: HERMES_CODEX_OAUTH # native reference label, NOT an env var
+        approval_ref: "#5362"
 ```
 
-Recipient fields form one immutable request destination; no default model,
-auxiliary resolver, provider pool, Luna assumption, or fallback destination.
-Only direct OpenAI-compatible chat completions are supported. Ops must establish
-that an existing eligible recipient supports this protocol. Another protocol
-needs bounded adaptation after metadata qualification, never an implicit fallback.
-Missing qualified metadata is an **owner metadata gate**, not an implementation
-failure. Credentials resolve through `agent.secret_scope.get_secret` only after
-eligibility and recipient validation; offline tests replace the read.
+The five recipient fields form one immutable request destination. Provider, model,
+endpoint and credential reference must match the example exactly; approval metadata
+must be nonempty. Extra fields, aliases and alternate endpoints fail before auth.
+There is no selectable Chat Completions route, direct API-key route, auxiliary
+resolver, model override, priority/Fast setting, retry or fallback destination.
+
+Only an admitted, unexpired eligible call invokes
+`hermes_cli.auth_codex.resolve_codex_runtime_credentials(read_only=True,
+refresh_if_expiring=False)`. The returned provider must be `openai-codex`, auth mode
+`chatgpt`, base URL exactly `https://chatgpt.com/backend-api/codex`, and API-key field
+a nonempty string. Foreign URLs are never normalized into eligibility. The native
+expiry helper rejects known expired tokens with zero skew. Native request identity
+comes from `agent.codex_headers.codex_cloudflare_headers` with that exact base.
+There is no `get_secret` or environment-key fallback for annotation.
+
+The native accessor's documented read-only branch avoids refresh, adoption, locks,
+store writes and network. Its existing pool fallback can return the first available
+stored token; this adapter adds no selection/recovery/switch loop. Tests mock the
+accessor entirely; these native guarantees were inspected in source, not exercised
+against an auth store. Synchronous credential reads cannot be preempted; the
+immediate post-read deadline check prevents an expired read from dispatching.
 
 The candidate uses a fixed two-second monotonic deadline beginning before route,
 admission, and credential work. One nonblocking process-wide slot permits zero
 queue wait; overload neither reserves a receipt nor dispatches later. Checks
-after admission, credentials, receipt creation, and immediately before HTTP
-dispatch prevent work that has already expired from sending a request. Async
+after admission, credentials, receipt creation, and HTTP request construction
+immediately before dispatch prevent work that has already expired from sending a request. Async
 HTTP receives cancellation on timeout; late output is rejected even when a
 transport suppresses cancellation and returns. Running-loop callers remain
 unchanged. The synchronous TTS path owns a short-lived event loop and closes it
 without joining the DNS executor. Request and cancellation cleanup waits share
 the same absolute deadline; there is no background request loop. Pending requests
 are cancelled before closure, so a late DNS result cannot resume connect/POST.
-One worker handles the loop's resolver offloads. The process-wide slot stays held
+Early terminal acceptance also closes suspended stream generators within the same
+remaining deadline. Finalizer errors are discarded privately; the final deadline
+check follows loop cleanup and admission release. One worker handles the loop's
+resolver offloads. The process-wide slot stays held
 until their actual executor Futures finish, even when the asyncio waiters were
 cancelled. Saturated calls neither queue nor consume an execution receipt.
 
 Only one exact POST is permitted, with transport retries zero, redirects and
 environment trust disabled, and normal TLS verification. The request contains
-one instruction plus the normalized script, no history/tools, and a 256-token
-output ceiling. Input reserves 112 characters for eight cues inside the smaller
-of the provider limit and 4,096 characters. Responses are capped at 16,384 bytes;
-encoded bodies, non-2xx, incomplete completions, malformed/duplicate-key JSON,
-invalid cues, and late responses fall back to original synthesis once.
+the existing instruction plus one user `input_text` containing only the normalized
+script, with `store: false` and `stream: true`. No history, tools, temperature or
+token-cap parameters are sent: the native Codex transport omits token caps. Input
+reserves 112 characters for eight cues inside the smaller of the provider limit
+and 4,096 characters. Aggregate streamed bytes and each event are bounded by
+16,384 bytes, including unterminated events.
+
+Incremental SSE accepts fragmented bytes, CRLF and multiline data. Only a
+`response.completed` event with completed status, exact `gpt-6.1-sol` model, and
+one completed assistant message containing one `output_text` supplies cue JSON.
+Reasoning items are ignored; deltas never supply final content. Usage fields are
+optional. Refusals, tools, unknown output types, incomplete/error/failed events,
+multiple assistant outputs, duplicate keys, nonstandard JSON constants, malformed
+JSON, encoded bodies, non-2xx responses and late results fall back to original
+synthesis once. A trailing `[DONE]` is tolerated only after completion; it cannot
+establish success. Duplicate completions already buffered are rejected. The stream
+closes at its terminal boundary without waiting for EOF or reading later chunks;
+no claim is made about unconsumed post-terminal bytes.
 
 Cues are sorted unique codepoint offsets, restricted to `curious`, `whispers`,
 `sighs`, `laughs`, and `short pause`. Boundaries conservatively allow start/end or
@@ -114,6 +145,44 @@ Source-candidate limits, separate from owner metadata:
   latency, ElevenLabs cue interpretation, or acoustic quality.
 - Receipt accumulation is intentional until the owner defines retention. Removing
   receipts would remove the corresponding execution's at-most-once protection.
+
+## Bounded subscription correction (2026-11-24)
+
+The old feature-specific bearer Chat Completions adapter could not use the selected
+subscription recipient. This correction changes only `tools/tts_audio_tags.py`,
+the three existing audio-tag test files, the new subscription contract test file,
+and this document. `tools/tts_tool.py`, auth/provider/auxiliary code, renderer,
+voice, scheduler identity and persisted receipt semantics are unchanged.
+
+Additional local documentation/source consulted:
+
+- `website/docs/user-guide/configuration.md`: auxiliary routing, recovery and fallback.
+- `hermes_cli/auth_codex.py:590-692`: native read-only credential resolution.
+- `agent/codex_headers.py`: official identity/account headers.
+- `agent/transports/codex.py:779-789,864-875`: Responses payload and omitted Codex token cap.
+- `tests/agent/test_codex_usage_attribution.py`: synthetic trailing `[DONE]` framing.
+- `agent/codex_runtime.py`: terminal acceptance need not wait for stream drain.
+- Installed HTTPX stream iterators and asyncio async-generator shutdown: early
+  terminal acceptance requires bounded finalization before closing the caller loop.
+
+The documented general auxiliary route can recover, retry or switch models; it
+cannot meet this adapter's fixed-recipient, single-attempt contract. Renderer
+extensions and pre/post-tool hooks still do not own this insertion seam. The
+accepted credential-authority ADR is respected: the existing authority is read
+without copying grants or adding a refresh owner.
+
+RED first proved the unchanged source never dispatched to the subscription route.
+Further RED cases exposed expired request construction dispatch, trailing marker
+handling, nonstandard JSON acceptance, suspended stream-generator cleanup, and a
+result accepted before cleanup consumed the deadline. All commands, raw runner
+logs, exits, UTC timestamps, and before/after source snapshots/hashes are retained
+under `.cache/subscription/evidence/`. Final results and the exact patch manifest
+are in `.cache/subscription/CODEX-REPORT.md`.
+
+These are synthetic source/transport tests, not live subscription or acoustic
+proof. Native accessor calls are mocked. No auth, runtime, profile, activation,
+scheduler, board, publication, commit, or review action belongs to this round.
+The existing test-only runner overlay remains unchanged for the owner checkpoint.
 
 ## Bounded R1 correction (2026-11-24)
 
@@ -211,6 +280,6 @@ provisioning was not run under this confined runner-only authorization.
 Ang owns final reconciliation and native same-card review, including removal of
 the test-only runner overlay. The synchronous return-time limitation above remains
 for that reconciliation. R1 corrects DNS executor shutdown separately.
-Owner recipient/protocol metadata
-remains a separate activation gate. Deployment, credentials, activation,
-acoustics, and receipt retention policy remain outside this coding round.
+The subscription correction above supersedes the earlier recipient/protocol
+metadata gap. Deployment, credentials, activation, acoustics, and receipt
+retention policy remain outside this coding round.

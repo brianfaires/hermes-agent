@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import httpx
 
-from tests.tools.test_tts_audio_tags import occurrence, pilot
+from tests.tools.test_tts_audio_tags import occurrence, pilot, subscription_response, synthetic_credentials
 
 
 def _attempt(config, home, barrier, results):
@@ -18,10 +18,9 @@ def _attempt(config, home, barrier, results):
 
     def handle(request):
         calls.append(str(request.url))
-        return httpx.Response(200, json={"choices": [{"message": {
-            "content": '[{"offset":0,"cue":"curious"}]'}, "finish_reason": "stop"}]})
+        return subscription_response()
 
-    with patch("agent.secret_scope.get_secret", return_value="offline-placeholder"), patch(
+    with patch("hermes_cli.auth_codex.resolve_codex_runtime_credentials", return_value=synthetic_credentials()), patch(
             "httpx.AsyncHTTPTransport", side_effect=lambda **kwargs: httpx.MockTransport(handle)):
         with occurrence():
             barrier.wait(timeout=15)
