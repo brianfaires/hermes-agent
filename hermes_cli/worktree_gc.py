@@ -768,6 +768,38 @@ def _superseded(board: dict, task: dict, mark: _DispositionMark | None) -> bool:
     return max(times) <= mark.created_at if same_board else max(times) < mark.created_at
 
 
+def _live_run_reasons(task: dict, runs: list[dict], label: str) -> list[str]:
+    reasons = []
+    if any(task.get(key) for key in ("worker_pid", "claim_lock", "current_run_id")):
+        reasons.append(f"worker-or-run:{label}")
+    for run in runs:
+        if run["task_id"] != task["id"]:
+            continue
+        if run["ended_at"] is None or run["status"] not in {
+            "done", "completed", "blocked", "crashed", "timed_out", "failed", "released",
+            "reclaimed", "review", "review_requested", "scheduled", "gave_up", "cancelled",
+            "spawn_failed", "todo", "rate_limited",
+        }:
+            reasons.append(f"active-or-unknown-run:{label}")
+        if run.get("worker_pid") and psutil.pid_exists(int(run["worker_pid"])):
+            reasons.append(f"recorded-worker-live-or-reused:{label}")
+    return reasons
+
+
+def _yields_to_owner(task: dict, mark: _DispositionMark | None, structural: bool, live: bool) -> bool:
+    """Another card that only mentions the checkout in prose stops holding it.
+
+    Prose cannot tell a hold from a report: the cards that request a retirement name the path
+    next to "retained" and "keeps". A finished card never resumes into the checkout, so its
+    words never hold it; an unfinished one's yield only to the owner's explicit trash
+    disposition, never the closeout default. A live run or a structural tie (workspace,
+    branch or task id) always holds. The caller keeps the owner and native holders out.
+    """
+    if structural or live:
+        return False
+    return task["status"] in _TERMINAL_HOLD_STATUSES or (mark is not None and not mark.default)
+
+
 def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
     reasons = []
     owner_seen = False
@@ -783,15 +815,18 @@ def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
                                              for key in ("body", "summary", "metadata"))
             prose += "\n" + "\n".join(str(row.get("payload") or "") for row in related
                                        if not str(row.get("kind", "")).startswith("checkout_"))
-            matched = (owner in known or task["workspace_path"] == record.path
-                       or task["branch_name"] in {record.branch, record.branch.removeprefix("refs/heads/")}
-                       or task["id"] in Path(record.path).parts or task["id"] in record.branch.split("/")
-                       or (task["workspace_path"] and Path(task["workspace_path"]).is_relative_to(record.path))
-                       or any(value in prose for value in _checkout_prose_references(record)))
-            if not matched:
+            structural = (owner in known or task["workspace_path"] == record.path
+                          or task["branch_name"] in {record.branch, record.branch.removeprefix("refs/heads/")}
+                          or task["id"] in Path(record.path).parts or task["id"] in record.branch.split("/")
+                          or (task["workspace_path"] and Path(task["workspace_path"]).is_relative_to(record.path)))
+            if not structural and not any(value in prose for value in _checkout_prose_references(record)):
                 continue
             label = f"{owner.db}#{owner.task_id}"
-            superseded = owner not in record.holders and _superseded(board, task, mark)
+            runs = _live_run_reasons(task, board["runs"], label)
+            reasons.extend(runs)
+            superseded = owner not in record.holders and (
+                _superseded(board, task, mark)
+                or (owner != record.owner and _yields_to_owner(task, mark, structural, bool(runs))))
             if owner == record.owner:
                 owner_seen = True
                 parked = task["status"] in {"blocked", "scheduled"} and record.physical == "trash"
@@ -802,21 +837,8 @@ def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
                     reasons.append(f"owner-preservation-over-default:{label}")
             elif owner in record.holders or (owner not in record.former_owners and not superseded):
                 reasons.append(f"other-owner:{label}")
-            elif task["status"] not in {"done", "archived", "failed", "cancelled"}:
+            elif owner in record.former_owners and task["status"] not in {"done", "archived", "failed", "cancelled"}:
                 reasons.append(f"active-former-owner:{label}")
-            if any(task.get(key) for key in ("worker_pid", "claim_lock", "current_run_id")):
-                reasons.append(f"worker-or-run:{label}")
-            for run in board["runs"]:
-                if run["task_id"] != task["id"]:
-                    continue
-                if run["ended_at"] is None or run["status"] not in {
-                    "done", "completed", "blocked", "crashed", "timed_out", "failed", "released",
-                    "reclaimed", "review", "review_requested", "scheduled", "gave_up", "cancelled",
-                    "spawn_failed", "todo",
-                }:
-                    reasons.append(f"active-or-unknown-run:{label}")
-                if run.get("worker_pid") and psutil.pid_exists(int(run["worker_pid"])):
-                    reasons.append(f"recorded-worker-live-or-reused:{label}")
             digest = legacy_hold_fingerprint(task, related)
             if digest and not superseded and dict(record.legacy_releases).get(label) != digest:
                 reasons.append(f"legacy-prose-hold:{label}:{digest}")
