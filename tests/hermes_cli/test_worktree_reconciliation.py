@@ -4,7 +4,9 @@ import contextlib
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -256,6 +258,41 @@ def test_large_board_accounts_for_late_prose_and_complete_history(inventory, tmp
     conn.execute("UPDATE task_events SET payload=? WHERE task_id='old-0'", (f"Preserve {checkout}",))
     conn.commit()
     assert report(inventory, tmp_path / "drift.json", capsys)["fingerprint"] != value["fingerprint"]
+
+
+def slow_prose_scan(monkeypatch, seconds):
+    """The board's prose scan takes ``seconds`` of wall clock (a large board under load)."""
+    skew = [0.0]
+    clock = worktree_gc.time.monotonic
+    scan = worktree_gc._board_task_ids
+
+    def took_long(*args):
+        skew[0] += seconds
+        return scan(*args)
+
+    monkeypatch.setattr(worktree_gc, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: clock() + skew[0]}))
+    monkeypatch.setattr(worktree_gc, "_board_task_ids", took_long)
+
+
+def test_slow_board_read_within_its_bound_still_reports(inventory, tmp_path, monkeypatch, capsys):
+    """Regression: a 5 s board budget failed closed on the 30 MB live board, so nothing retired."""
+    _, _, checkout, *_ = inventory
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter(()))
+    request_retirement(inventory)
+    slow_prose_scan(monkeypatch, 6)
+    value = report(inventory, tmp_path / "slow.json", capsys)
+    assert value["errors"] == []
+    assert next(t for t in value["targets"] if t["path"] == str(checkout))["action"] == "trash-checkout"
+
+
+def test_board_read_past_its_bound_fails_closed(inventory, tmp_path, monkeypatch, capsys):
+    _, _, checkout, *_ = inventory
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter(()))
+    request_retirement(inventory)
+    slow_prose_scan(monkeypatch, 31)
+    value = report(inventory, tmp_path / "stalled.json", capsys, expected_exit=1)
+    assert [e for e in value["errors"] if e.startswith("board-inventory")]
+    assert next(t for t in value["targets"] if t["path"] == str(checkout))["action"] == "retain"
 
 
 def test_late_owners_and_structural_links_survive_large_task_portfolio(inventory, tmp_path, monkeypatch, capsys):
