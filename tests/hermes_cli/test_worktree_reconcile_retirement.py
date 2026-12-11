@@ -121,9 +121,16 @@ def land(repo, checkout, how):
         (checkout / f"{name}.txt").write_text(f"{name}\n")
         git(checkout, "add", f"{name}.txt")
         git(checkout, "commit", "-m", f"feature {name}")
-    if how == "squash":
+    if how in ("squash", "squash-then-edited", "squash-then-more-work"):
         git(repo, "merge", "--squash", "wt/feature")
         git(repo, "commit", "-m", "feature (#1)")
+    if how == "squash-then-edited":  # main reworks the landed lines, so tip no longer merges into main cleanly
+        (repo / "one.txt").write_text("one, reworked on main\n")
+        git(repo, "commit", "-am", "rework one")
+    if how == "squash-then-more-work":  # the branch moved on after its squash merge
+        (checkout / "three.txt").write_text("three\n")
+        git(checkout, "add", "three.txt")
+        git(checkout, "commit", "-m", "feature three")
     elif how == "cherry-pick":
         git(repo, "cherry-pick", "main..wt/feature")
     elif how == "partial":
@@ -135,7 +142,9 @@ def land(repo, checkout, how):
     git(repo, "update-ref", "refs/remotes/origin/main", "main")
 
 
-@pytest.mark.parametrize("how,landed", [("squash", True), ("cherry-pick", True), ("partial", False)])
+@pytest.mark.parametrize("how,landed", [
+    ("squash", True), ("squash-then-edited", True), ("squash-then-more-work", False), ("cherry-pick", True),
+    ("partial", False)])
 def test_squash_landed_branch_is_retired_and_unlanded_work_is_kept(inventory, tmp_path, monkeypatch, capsys, how, landed):
     repo, _trees, checkout, _conn, _task = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
