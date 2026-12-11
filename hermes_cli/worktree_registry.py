@@ -241,8 +241,11 @@ def _squash_commit_on(repo: str | Path, tip: str, main: str) -> bool:
         return False
     sample = paths[:_SQUASH_PROOF_PATHSPEC]
     made = lifecycle_git(repo, "show", "-s", "--format=%ct", tip).strip()
-    candidates = lifecycle_git(repo, "rev-list", "--first-parent", f"--max-count={_SQUASH_PROOF_MAX_COMMITS}",
-                               f"--max-age={made}", main, "^" + base, "--", *sample).split()
+    candidates = lifecycle_git(repo, "--literal-pathspecs", "rev-list", "--first-parent", "--min-parents=1",
+                               f"--max-count={_SQUASH_PROOF_MAX_COMMITS}", f"--max-age={made}",
+                               main, "^" + base, "--", *sample).split()
+    if not candidates:
+        return False
     at_base, at_tip = _blobs(repo, base, sample), _blobs(repo, tip, sample)
     for commit in candidates:
         parent, landed = _blobs(repo, commit + "^1", sample), _blobs(repo, commit, sample)
@@ -266,7 +269,7 @@ def _squash_could_leave(parent: str | None, landed: str | None, base: str | None
 
 def _blobs(repo: str | Path, commit: str, paths: list[str]) -> dict[str, str]:
     """Mode, type and object id per path in ``commit``; an absent path is missing from the map."""
-    entries = lifecycle_git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths).split("\0")
+    entries = lifecycle_git(repo, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths).split("\0")
     return {path: meta for meta, _, path in (e.partition("\t") for e in entries if e)}
 
 
