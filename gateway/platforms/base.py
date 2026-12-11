@@ -1668,6 +1668,32 @@ class EphemeralReply(str):
         return str.__str__(self)
 
 
+class VoiceAckReply(str):
+    """Command reply whose spoken form is a voice event acknowledgement it already scheduled (a
+    spoken ``/model`` says the catalog's short model-switch phrase). Auto-TTS reads the text only
+    when no ack played; the text itself is still posted. ``ack_tasks`` are the scheduled acks."""
+    ack_tasks: tuple
+
+    def __new__(cls, text: str, ack_tasks):
+        instance = super().__new__(cls, text)
+        instance.ack_tasks = tuple(ack_tasks)
+        return instance
+
+
+# Bounds how long a reply's text waits for its ack to finish synthesizing (a short phrase takes ~1s).
+VOICE_ACK_REPLY_WAIT_SECONDS = 10.0
+
+
+async def voice_ack_played(response: Any) -> bool:
+    """True when a :class:`VoiceAckReply`'s ack played; an ack still pending past the bound, failed
+    or skipped is False, so the reply is read aloud as before."""
+    tasks = response.ack_tasks if isinstance(response, VoiceAckReply) else ()
+    if not tasks:
+        return False
+    done, _pending = await asyncio.wait(tasks, timeout=VOICE_ACK_REPLY_WAIT_SECONDS)
+    return any(not t.cancelled() and t.exception() is None and t.result() is True for t in done)
+
+
 def merge_pending_message_event(pending_messages: dict[str, MessageEvent], session_key: str,
                                 event: MessageEvent, *, merge_text: bool = False) -> None:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
@@ -4363,6 +4389,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 if diagnostic_wake_muted(event):
                     response = None
             is_ephemeral_response = isinstance(response, EphemeralReply)
+            voice_acked_reply = response if isinstance(response, VoiceAckReply) else None
             # Unwrap EphemeralReply for downstream text processing; TTL applies after send.
             response, _ephemeral_ttl = self._unwrap_ephemeral(response)
             # None/empty is normal (streamed/queued). Suppress a stale response after an interrupt.
@@ -4380,7 +4407,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
                 _tts_paths, _tts_requested_path = [], None
                 if self._wants_auto_tts(
-                        event, session_key, interrupt_event, text_content, media_files):
+                        event, session_key, interrupt_event, text_content, media_files) \
+                        and not await voice_ack_played(voice_acked_reply):
                     _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content, event.source)
                 # TTS plays before text; generated files are removed afterwards.
                 _tts_caption_delivered = False
