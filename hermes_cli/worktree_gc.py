@@ -543,15 +543,19 @@ def _inventory_error(error: OSError) -> None:
 
 @dataclass
 class _InventoryBudget:
-    deadline: float = field(default_factory=lambda: time.monotonic() + 5)
+    seconds: float = 5
+    deadline: float = field(init=False)
     entries: int = 0
     bytes: int = 0
+
+    def __post_init__(self) -> None:
+        self.deadline = time.monotonic() + self.seconds
 
     def charge(self, size: int = 0) -> None:
         self.entries += 1
         self.bytes += size
         if self.entries > 10000 or self.bytes > 16 * 1024 * 1024 or time.monotonic() > self.deadline:
-            raise ValueError("Inventory budget exhausted (10000 entries, 16 MiB, 5 seconds); "
+            raise ValueError(f"Inventory budget exhausted (10000 entries, 16 MiB, {self.seconds:g} seconds); "
                              "retain and narrow/reconcile the store before retrying")
 
 
@@ -640,8 +644,17 @@ def _board_task_ids(conn, path: Path, records: dict[str, Checkout], budget: _Inv
         branches.update((record.branch, record.branch.removeprefix("refs/heads/")))
         # A literal newline in a path may span the prose fields joined by _board_reasons.
         references.update(max(value.split("\n"), key=len) for value in _checkout_prose_references(record))
+    # Lexical containment as Path.is_relative_to, without its per-call parent walk.
+    root_parts = [root.parts for root in roots]
     conn.create_function("hermes_checkout_path", 1,
-                         lambda value: bool(value) and any(Path(value).is_relative_to(root) for root in roots))
+                         lambda value: bool(value) and any(Path(value).parts[:len(parts)] == parts
+                                                           for parts in root_parts))
+    # One pass per row in C substring search: a per-row json_each needle join re-parses the
+    # needle list for every event and blew the read budget on a 60k-event board. A non-text
+    # value raises inside SQLite, so it fails the read closed instead of silently not matching.
+    needles = sorted(references)
+    conn.create_function("hermes_mentions_checkout", 1,
+                         lambda value: any(map(value.__contains__, needles)))
     queries = ["SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?)) "
                "OR branch_name IN (SELECT value FROM json_each(?)) OR hermes_checkout_path(workspace_path)"]
     params = [json.dumps(sorted(ids)), json.dumps(sorted(branches))]
@@ -651,19 +664,20 @@ def _board_task_ids(conn, path: Path, records: dict[str, Checkout], budget: _Inv
         ("task_events", "task_id", ("payload",), "substr(kind,1,9) != 'checkout_'"),
         ("task_runs", "task_id", ("summary", "metadata"), "1"),
     ):
-        contains = " OR ".join(f"instr(COALESCE({field},''), needle.value)>0" for field in fields)
-        queries.append(f"SELECT {key} AS id FROM {table} WHERE {guard} AND EXISTS "
-                       f"(SELECT 1 FROM json_each(?) needle WHERE {contains})")
-        params.append(json.dumps(sorted(references)))
+        contains = " OR ".join(f"hermes_mentions_checkout(COALESCE({field},''))" for field in fields)
+        queries.append(f"SELECT {key} AS id FROM {table} WHERE {guard} AND ({contains})")
     try:
         return [row["id"] for row in _bounded_rows(conn, " UNION ".join(queries), budget, params)]
     finally:
         conn.create_function("hermes_checkout_path", 1, None)
+        conn.create_function("hermes_mentions_checkout", 1, None)
 
 
 def _read_board(path: Path, records: dict[str, Checkout]) -> dict:
     """Read existing native tables only; never connect through the migration/repair path."""
-    budget = _InventoryBudget()
+    # A full scan of every prose field grows with the board; 5 s failed closed on a 30 MB board
+    # under load, so the board read gets a wider but still finite wall-clock bound.
+    budget = _InventoryBudget(seconds=30)
     storage = _board_storage_identity(path)
     with contextlib.closing(connect_tracked(path.as_uri() + "?mode=ro", tracking_path=path,
                                             connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
