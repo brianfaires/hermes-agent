@@ -654,7 +654,7 @@ def _board_task_ids(conn, path: Path, records: dict[str, Checkout], budget: _Inv
     # value raises inside SQLite, so it fails the read closed instead of silently not matching.
     needles = sorted(references)
     conn.create_function("hermes_mentions_checkout", 1,
-                         lambda value: value is not None and any(map(value.__contains__, needles)))
+                         lambda value: any(map(value.__contains__, needles)))
     queries = ["SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?)) "
                "OR branch_name IN (SELECT value FROM json_each(?)) OR hermes_checkout_path(workspace_path)"]
     params = [json.dumps(sorted(ids)), json.dumps(sorted(branches))]
@@ -664,7 +664,7 @@ def _board_task_ids(conn, path: Path, records: dict[str, Checkout], budget: _Inv
         ("task_events", "task_id", ("payload",), "substr(kind,1,9) != 'checkout_'"),
         ("task_runs", "task_id", ("summary", "metadata"), "1"),
     ):
-        contains = " OR ".join(f"hermes_mentions_checkout({field})" for field in fields)
+        contains = " OR ".join(f"hermes_mentions_checkout(COALESCE({field},''))" for field in fields)
         queries.append(f"SELECT {key} AS id FROM {table} WHERE {guard} AND ({contains})")
     try:
         return [row["id"] for row in _bounded_rows(conn, " UNION ".join(queries), budget, params)]

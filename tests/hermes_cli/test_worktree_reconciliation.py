@@ -295,6 +295,19 @@ def test_board_read_past_its_bound_fails_closed(inventory, tmp_path, monkeypatch
     assert next(t for t in value["targets"] if t["path"] == str(checkout))["action"] == "retain"
 
 
+def test_unreadable_prose_value_fails_the_board_closed(inventory, tmp_path, monkeypatch, capsys):
+    """A value the prose scan cannot read is never treated as 'mentions nothing'."""
+    _, _, checkout, conn, owner = inventory
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter(()))
+    request_retirement(inventory)
+    conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,'note',?,1)",
+                 (owner, str(checkout).encode()))
+    conn.commit()
+    value = report(inventory, tmp_path / "blob.json", capsys, expected_exit=1)
+    assert [e for e in value["errors"] if e.startswith("board-inventory")]
+    assert next(t for t in value["targets"] if t["path"] == str(checkout))["action"] == "retain"
+
+
 def test_late_owners_and_structural_links_survive_large_task_portfolio(inventory, tmp_path, monkeypatch, capsys):
     from hermes_cli.kanban_db_workspace import adopt_checkout, transfer_checkout
 
