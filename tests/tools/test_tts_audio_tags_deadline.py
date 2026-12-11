@@ -10,7 +10,11 @@ from time import monotonic
 import httpx
 import pytest
 
-from tests.tools.test_tts_audio_tags import occurrence, pilot
+from tests.tools import test_tts_audio_tags as _shared
+from tests.tools.test_tts_audio_tags import occurrence
+
+# Re-bind the shared fixture by assignment: importing it trips F811 on every test argument.
+pilot = _shared.pilot
 
 
 _REAL_TRANSPORT = httpx.AsyncHTTPTransport

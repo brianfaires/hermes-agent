@@ -134,7 +134,7 @@ def test_modes_fail_closed_before_credentials(pilot, mode):
 def test_only_exact_single_builtin_render_is_eligible(pilot, case):
     config, calls, spoken, secrets, _, _, speak = pilot
     kwargs = {}
-    if case == "missing_tags":
+    if case == "missing_tags":  # health: allow HX011 -- one parametrized case setup per branch
         del config["elevenlabs"]["audio_tags"]
     elif case == "missing_model":
         del config["elevenlabs"]["model_id"]

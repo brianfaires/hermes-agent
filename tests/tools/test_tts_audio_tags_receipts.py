@@ -6,7 +6,11 @@ from unittest.mock import patch
 
 import httpx
 
-from tests.tools.test_tts_audio_tags import occurrence, pilot, subscription_response, synthetic_credentials
+from tests.tools import test_tts_audio_tags as _shared
+from tests.tools.test_tts_audio_tags import occurrence, subscription_response, synthetic_credentials
+
+# Re-bind the shared fixture by assignment: importing it trips F811 on every test argument.
+pilot = _shared.pilot
 
 
 def _attempt(config, home, barrier, results):

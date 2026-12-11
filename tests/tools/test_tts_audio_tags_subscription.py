@@ -10,9 +10,13 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
+from tests.tools import test_tts_audio_tags as _shared
 from tests.tools.test_tts_audio_tags import (
-    occurrence, pilot, subscription_event, subscription_response, synthetic_credentials,
+    occurrence, subscription_event, subscription_response, synthetic_credentials,
 )
+
+# Re-bind the shared fixture by assignment: importing it trips F811 on every test argument.
+pilot = _shared.pilot
 
 
 @pytest.mark.parametrize("content,expected", [

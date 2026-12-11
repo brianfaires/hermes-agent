@@ -364,6 +364,6 @@ def annotate_single(script, config, *, provider, max_length, voice_override=None
             else:
                 executor.release_admission()
         return result if monotonic() < deadline else script
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional annotation always falls back to the original script
         # Optional annotation must not suppress synthesis or expose credentials/script/provider bodies.
         return script
