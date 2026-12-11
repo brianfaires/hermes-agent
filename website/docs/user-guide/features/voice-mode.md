@@ -553,6 +553,9 @@ Failed commands stay silent, and `/voice off` suppresses event speech. An autojo
 request `join` (user entry) or `restart_join` (presence reconciliation at ready) after a
 successful join. Any join (`/voice join`, autojoin or restart join) while the bound session
 is mid-turn speaks `busy` instead. Speech only plays on the source's current voice/text binding.
+When a spoken `/model` (a voice command alias) plays its model-switch phrase, that phrase is
+the whole spoken reply: the confirmation is posted as text but not read aloud. If the phrase
+does not play (no mixer, acks off, TTS failure), the confirmation is read as before.
 
 If the profile has `<HERMES_HOME>/voice/acknowledgements.yaml` (schema_version 2), it supplies
 phrases for the events it defines (`tool_call`, `busy`, `join`, ...), read once when the

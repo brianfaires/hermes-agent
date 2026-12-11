@@ -15,8 +15,9 @@ import logging
 from typing import Any, Optional
 
 from agent.i18n import t
-from gateway.platforms.event import MessageEvent
-from gateway.run_voice import play_voice_event_ack
+from gateway.platforms.base import VoiceAckReply
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_voice import capture_voice_event_acks, play_voice_event_ack
 from hermes_cli.config import atomic_config_write
 from hermes_cli.fast_all import dispatch_fast_all
 from utils import base_url_host_matches
@@ -606,9 +607,17 @@ class GatewayModelCommandsMixin:
 
     async def _handle_model_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /model command — switch model. Taken under the switch lock BEFORE the first await so
-        concurrent commands commit in issue order (see ``_model_switch_lock``)."""
+        concurrent commands commit in issue order (see ``_model_switch_lock``).
+
+        A spoken switch (voice alias → ``/model``) is acknowledged by the short ``model_switch``
+        phrase; its reply carries that ack so auto-TTS doesn't also read the provider/context/cost
+        confirmation aloud (~25 s of speech before the text posts)."""
         async with self._model_switch_lock():
-            return await self._handle_model_command_locked(event)
+            with capture_voice_event_acks() as acks:
+                reply = await self._handle_model_command_locked(event)
+        if acks and type(reply) is str and event.message_type == MessageType.VOICE:
+            return VoiceAckReply(reply, acks)
+        return reply
 
     async def _handle_model_command_locked(self, event: MessageEvent) -> Optional[str]:
         from gateway.run import _hermes_home

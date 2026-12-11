@@ -13,7 +13,8 @@ import os
 import re
 import time
 import weakref
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from difflib import SequenceMatcher
 from types import SimpleNamespace
 from typing import Dict, List, Optional
@@ -32,6 +33,7 @@ _VOICE_MODES = {"off", "voice_only", "all"}
 
 
 _event_ack_tasks: set[asyncio.Task] = set()
+_captured_event_acks: ContextVar[list | None] = ContextVar("captured_voice_event_acks", default=None)
 
 
 def play_voice_event_ack(runner, source: SessionSource, event: str, *,
@@ -41,7 +43,21 @@ def play_voice_event_ack(runner, source: SessionSource, event: str, *,
         _speak_voice_event_ack(runner, source, event, user_turn_count=user_turn_count, model=model))
     _event_ack_tasks.add(task)
     task.add_done_callback(_event_ack_tasks.discard)
+    if (captured := _captured_event_acks.get()) is not None:
+        captured.append(task)
     return task
+
+
+@contextmanager
+def capture_voice_event_acks():
+    """Collect the event-ack tasks scheduled inside the block (same task), so a command can hand
+    them to its reply (:class:`gateway.platforms.base.VoiceAckReply`)."""
+    tasks: list[asyncio.Task] = []
+    token = _captured_event_acks.set(tasks)
+    try:
+        yield tasks
+    finally:
+        _captured_event_acks.reset(token)
 
 
 def _ack_skipped(report: bool, event: str, reason: str, *args) -> bool:
