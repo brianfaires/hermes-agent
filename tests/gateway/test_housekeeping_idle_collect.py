@@ -121,8 +121,9 @@ def test_a_paged_in_heap_is_collected(clock, monkeypatch):
 
 @pytest.mark.platforms("posix")
 def test_control_socket_answers_while_the_heap_pages_in(clock, monkeypatch, tmp_path):
-    """The slow part (swap-in under reclaim, here held open past the client timeout) runs off the GIL, so a
-    ship-main ``identify`` read gets its answer mid-page-in, and the walk itself starts on a resident heap."""
+    """While the page-in runs (held open here past the client timeout, as a throttled swap-in would be), a
+    ship-main ``identify`` read still gets its answer, and the walk starts only after the page-in. The real
+    madvise path is covered in tests/hermes_cli/test_mem_trim.py."""
     from gateway.control_socket import GatewayControlServer, identify_gateway
 
     queue, now, collects = clock

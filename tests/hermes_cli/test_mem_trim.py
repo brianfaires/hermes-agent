@@ -1,5 +1,7 @@
 """Tests for the long-lived gateway heap-trim helper."""
 
+import mmap
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -235,3 +237,22 @@ def test_swap_kib_reads_vmswap(monkeypatch):
 def test_this_hosts_proc_files_parse():
     assert isinstance(mem_trim._swap_kib(), int)
     assert all(0 < start < end for start, end in mem_trim._swapped_ranges(mem_trim._read_smaps()))
+
+@pytest.mark.platforms("linux")
+def test_populate_faults_a_real_mapping_in(tmp_path):
+    """The real madvise(MADV_POPULATE_READ) path: a mapped, never-touched file becomes fully resident."""
+    path = tmp_path / "pages.bin"
+    path.write_bytes(bytes(4 << 20))
+
+    def mapping() -> tuple[int, int, int]:
+        lines = mem_trim._read_smaps().splitlines()
+        row = next(i for i, line in enumerate(lines) if line.endswith(str(path)))
+        start, end = (int(edge, 16) for edge in lines[row].split()[0].split("-"))
+        rss_kib = next(int(line.split()[1]) for line in lines[row + 1:] if line.startswith("Rss:"))
+        return start, end, rss_kib
+
+    with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ):
+        start, end, rss_kib = mapping()
+        assert rss_kib < (end - start) // 1024
+        mem_trim._populate([(start, end)], time.monotonic() + 30)
+        assert mapping()[2] == (end - start) // 1024

@@ -8,7 +8,6 @@ under ``context.memory_trim`` in ``config.yaml``.
 from __future__ import annotations
 
 import ctypes
-import errno
 import gc
 import logging
 import platform
@@ -256,12 +255,15 @@ def trim_memory_when_idle(*, reason: str) -> bool:
 # at memory.high every swap-in also pays direct reclaim, which stretched a 0.7 s pass to 10-71 s. The walk
 # therefore runs only on a resident heap: swapped mappings are paged back in first with
 # madvise(MADV_POPULATE_READ), a libc call ctypes makes with the GIL released, and the quiet period's
-# collection is skipped when the heap still does not stay in. The 1 MiB allowance (256 pages, a few reclaim
-# batches) tolerates stray swapped pages without reopening a multi-second walk.
+# collection is skipped when the heap still does not stay in; a skip is final for that quiet period (the
+# next one, or a later agent close, tries again). The 1 MiB allowance (256 pages, a few reclaim batches)
+# tolerates stray swapped pages without reopening a multi-second walk.
 _IDLE_COLLECT_MAX_SWAP_KIB = 1024
 _PAGE_IN_DEADLINE_SECONDS = 20.0  # off the GIL, but it holds the calling timer thread
-_PAGE_IN_CHUNK_BYTES = 1 << 20  # deadline granularity
-_MADV_POPULATE_READ = 22  # Linux 5.14+; older kernels answer EINVAL and the swap re-check skips
+# Small chunks: memcg over-high reclaim inside one call runs under mmap_lock, which a GIL-holding thread's
+# mmap/munmap would wait on; short calls leave most of it to the return to user space.
+_PAGE_IN_CHUNK_BYTES = 256 << 10
+_MADV_POPULATE_READ = 22  # Linux 5.14+
 _SMAPS_HEADER = re.compile(r"([0-9a-f]+)-([0-9a-f]+) (\S{4}) ")
 
 
@@ -298,21 +300,16 @@ def _swapped_ranges(smaps: str) -> list[tuple[int, int]]:
 
 
 def _populate(ranges: list[tuple[int, int]], deadline: float) -> None:
-    """Fault ``ranges`` in off the GIL. Failures (a range unmapped since smaps was read, an old kernel) are left
-    to the caller's swap re-check."""
-    try:
-        madvise = ctypes.CDLL(None, use_errno=True).madvise
-    except (OSError, AttributeError):
-        return
+    """Fault ``ranges`` in off the GIL. Per-range failures (unmapped or reprotected since smaps was read; EINVAL
+    from a pre-5.14 kernel) are left to the caller's swap re-check."""
+    madvise = ctypes.CDLL(None, use_errno=True).madvise
     madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     madvise.restype = ctypes.c_int
     for start, end in ranges:
         for chunk in range(start, end, _PAGE_IN_CHUNK_BYTES):
             if time.monotonic() >= deadline:
                 return
-            if madvise(chunk, min(_PAGE_IN_CHUNK_BYTES, end - chunk), _MADV_POPULATE_READ) and (
-                    ctypes.get_errno() == errno.EINVAL):
-                return  # no MADV_POPULATE_READ here (pre-5.14 kernel)
+            madvise(chunk, min(_PAGE_IN_CHUNK_BYTES, end - chunk), _MADV_POPULATE_READ)
 
 
 def _page_in_heap() -> tuple[bool, int | None, float]:
