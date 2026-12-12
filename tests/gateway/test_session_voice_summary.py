@@ -251,7 +251,7 @@ async def test_final_text_confirms_once_and_awaits_callbacks(summary_lane, succe
     adapter._synthesize_auto_tts.side_effect = synth
     adapter.register_post_delivery_callback('key', callback, generation=3)
     if authority:
-        adapter._extract_response_content = AsyncMock(return_value=SimpleNamespace(text_content='Answer.'))
+        adapter._extract_response_content = AsyncMock(return_value=SimpleNamespace(text_content='Answer.', media_files=[]))
         adapter._deliver_attachments = AsyncMock()
         await deliver_response(adapter, event, 'key', 'Answer.')
     else:

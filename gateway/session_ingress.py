@@ -511,13 +511,18 @@ async def deliver_response(adapter, event, session_key, response):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
     nothing to send, or at least one send that succeeded)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
+    from gateway.platforms.base_auto_tts import speak_reply
+    from gateway.platforms.base_post_delivery import turn_run_generation
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
         return True
     extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
     metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
     results = []
-    if extracted.text_content:
+    # A voice reply is spoken before its text here too, as ``_process_message_background`` does.
+    _spoken, caption_delivered = await speak_reply(
+        adapter, event, session_key, turn_run_generation(event), response, extracted, metadata, results.append)
+    if extracted.text_content and not caption_delivered:
         await adapter._send_final_text(event, session_key, extracted.text_content,
                                        metadata, ttl > 0, ttl, results.append)
     await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results),
@@ -567,6 +572,8 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             # The ledgered send releases the marker off the event it sends.
             _move_marker(event, delivery_event)
             delivery_event._turn_marker_handoff = event._turn_marker_handoff
+            # The drain handed the turn's run generation to ``event`` (the adopter); its send needs it too.
+            delivery_event._hermes_run_generation = getattr(event, '_hermes_run_generation', None)
             delivered = await deliver_response(adapter, delivery_event, session_key, response)
         except Exception as exc:
             if not accepted.done():
