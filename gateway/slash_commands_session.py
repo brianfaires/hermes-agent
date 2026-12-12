@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shlex
+from datetime import datetime
 from typing import Optional, Union
 
 from agent.i18n import t
@@ -20,6 +21,7 @@ from agent.turn_context import extract_api_content_sidecar
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_common import _csv_or_list_to_set
 from gateway.run_topics import TopicLinkedElsewhere
 from gateway.run_voice import play_voice_event_ack
 from gateway.session import SessionSource, build_session_key, is_shared_multi_user_session
@@ -34,6 +36,9 @@ logger = logging.getLogger("gateway.run")  # log-record parity with gateway/run.
 # Bound on the off-loop agent cleanup during /new; past it the reset proceeds and the teardown
 # finishes (or leaks) in its worker thread rather than blocking the event loop.
 _RESET_CLEANUP_TIMEOUT_S = 30.0
+# Thread a Discord ``/new`` opens for the fresh session (strftime, local time); matches the voice
+# session threads ("Voice - ...") the discord-auto-voice plugin opens under the same channel.
+NEW_SESSION_THREAD_NAME = "Chat - %Y-%m-%d %H:%M"
 # chat_type values whose session key is per-user (DM-like). A blank chat_type is NOT here: it could
 # be either scope, so ownership proofs require both the DM and the non-DM reading to hold.
 _DM_CHAT_TYPES = {"dm", "direct", "private"}
@@ -368,9 +373,36 @@ class GatewaySessionCommandsMixin:
             body += t("gateway.reset.paused_left", count=paused_count, discard=discard_command_for(source),
                       session_id=active_authority(self).logical_owner(_old_sid))
         reply = EphemeralReply(f"{body}{_tip_line}")
+        if (thread := await self._open_new_session_thread(event)) is not None:
+            return await self._start_new_session_in_thread(event, thread, reply.text, prompt)
         if prompt:
             return await self._run_new_session_prompt(event, reply, prompt)
         return reply
+
+    async def _open_new_session_thread(self, event: MessageEvent) -> Optional[SessionSource]:
+        """``/new`` (never ``/reset``) moves the fresh session into a new thread when the chat's channel
+        is listed in the adapter's ``new_session_thread_channels`` and the adapter can open one
+        (Discord); None keeps it in this chat. A message that just auto-created its thread is in a new one."""
+        source = event.source
+        if event.get_command() != "new" or source.auto_thread_created:
+            return None
+        opted_in = _csv_or_list_to_set(self._adapter_extra_for_source(source).get("new_session_thread_channels"))
+        if branch_thread_parent(source) not in opted_in:
+            return None
+        name = datetime.now().astimezone().strftime(NEW_SESSION_THREAD_NAME)
+        return await self._branch_open_thread(source, name, opener="create_session_thread")
+
+    async def _start_new_session_in_thread(self, event: MessageEvent, thread: SessionSource, banner: str,
+                                           prompt: str) -> EphemeralReply:
+        """Banner first in the thread, then ``/new <prompt>`` runs there as if typed in it, so its reply
+        lands in the thread; the first message there opens the thread's own fresh session."""
+        await self._send_command_ack(thread, banner, "/new")
+        if prompt:
+            turn = MessageEvent(text=prompt, message_type=MessageType.TEXT, source=thread,
+                                channel_prompt=event.channel_prompt)
+            await self._delivery_adapter_for(thread).handle_message(turn)
+        return EphemeralReply(t("gateway.reset.thread_opened",
+                                thread=format_thread_ref(thread.platform, thread.thread_id)))
 
     async def _run_new_session_prompt(self, event: MessageEvent, banner: str, prompt: str):
         """Fork: send the reset banner, then run *prompt* as the first turn of the new session. Like the
@@ -1486,18 +1518,19 @@ class GatewaySessionCommandsMixin:
         return t(key, title=branch_title, count=msg_count, parent=parent_session_id, new=new_session_id,
                  thread=format_thread_ref(source.platform, dest_source.thread_id))
 
-    async def _branch_open_thread(self, source: SessionSource, title: str) -> Optional[SessionSource]:
-        """Open the sibling thread a plain ``/branch`` clones into; the destination source, or
-        None when this chat cannot host one (in-place fallback)."""
+    async def _branch_open_thread(self, source: SessionSource, title: str,
+                                  opener: str = "create_handoff_thread") -> Optional[SessionSource]:
+        """Open the sibling thread a plain ``/branch`` clones into (``/new`` passes its own adapter
+        *opener*); the destination source, or None when this chat cannot host one (in-place fallback)."""
         parent_id = branch_thread_parent(source)
         adapter = self._delivery_adapter_for(source) if parent_id else None
-        if adapter is None:
+        create = getattr(adapter, opener, None)
+        if create is None:
             return None
         try:
-            thread_id = await adapter.create_handoff_thread(parent_id, title)
+            thread_id = await create(parent_id, title)
         except Exception:
-            logger.warning("Branch: create_handoff_thread failed on %s; branching in place",
-                           source.platform.value, exc_info=True)
+            logger.warning("%s failed on %s; staying in this chat", opener, source.platform.value, exc_info=True)
             return None
         if not thread_id:
             return None
