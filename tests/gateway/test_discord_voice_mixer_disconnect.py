@@ -10,7 +10,7 @@ optional extra), so they run wherever the Discord adapter imports.
 import asyncio
 import os
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -99,3 +99,33 @@ async def test_leave_during_playback_returns_promptly(player_cleans_up):
 
     assert not mixer.speech_active
     vc.disconnect.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_playback_ends_before_pending_voice_input_is_processed():
+    """The leave still transcribes captured speech before disconnecting; the reply must not wait
+    behind that STT."""
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.disconnect = AsyncMock()
+    mixer = vm.VoiceMixer()
+    adapter = _adapter(vc, mixer)
+    receiver = MagicMock()
+    receiver.flush_pending.return_value = [(42, b"pcm")]
+    adapter._voice_receivers[111] = receiver
+    adapter._is_allowed_user = MagicMock(return_value=True)
+    stt_may_finish = asyncio.Event()
+
+    async def _slow_stt(_guild_id, _user_id, _pcm, _captured_for):
+        await stt_may_finish.wait()
+
+    with patch.object(vm, "decode_to_pcm", return_value=_LONG_SPEECH), \
+            patch.object(adapter, "_process_voice_input", _slow_stt):
+        play = asyncio.ensure_future(adapter.play_in_voice_channel(111, "/tmp/reply.mp3"))
+        await async_wait_until(lambda: mixer.speech_active, what="speech queued on the mixer")
+        leave = asyncio.ensure_future(adapter.leave_voice_channel(111))
+        assert await asyncio.wait_for(play, timeout=5.0) is True
+        assert not leave.done()
+        stt_may_finish.set()
+        await asyncio.wait_for(leave, timeout=5.0)
+    assert 111 not in adapter._voice_mixers
