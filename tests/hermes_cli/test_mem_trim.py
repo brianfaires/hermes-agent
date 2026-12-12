@@ -199,3 +199,39 @@ def test_allocator_only_trim_does_not_suppress_a_forced_collection(monkeypatch):
     assert mem_trim.trim_memory(reason="housekeeping", collect=False) is True
     assert mem_trim.trim_memory(force=True, reason="slash worker command completion") is True
     assert calls == ["gc"]
+
+_SMAPS = """\
+55d0c0a00000-55d0c0b00000 rw-p 00000000 00:00 0                          [heap]
+Size:               1024 kB
+Rss:                 512 kB
+Swap:                256 kB
+SwapPss:             256 kB
+7f0000000000-7f0000100000 rw-p 00000000 00:00 0
+Size:               1024 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+7f0000100000-7f0000200000 ---p 00000000 00:00 0
+Swap:                 64 kB
+7f0000200000-7f0000300000 r--p 00000000 08:02 1234                       /usr/lib/libpython3.so
+Swap:                  8 kB
+VmFlags: rd mr mw me
+"""
+
+
+def test_swapped_ranges_are_the_readable_mappings_holding_swap():
+    # A mapping without swap and an unreadable guard region are never paged in.
+    assert mem_trim._swapped_ranges(_SMAPS) == [
+        (0x55D0C0A00000, 0x55D0C0B00000), (0x7F0000200000, 0x7F0000300000)]
+
+
+def test_swap_kib_reads_vmswap(monkeypatch):
+    monkeypatch.setattr(mem_trim, "_read_proc_status", lambda: "VmRSS:\t10 kB\nVmSwap:\t  39384 kB\n")
+    assert mem_trim._swap_kib() == 39384
+    monkeypatch.setattr(mem_trim, "_read_proc_status", lambda: None)
+    assert mem_trim._swap_kib() is None  # unreadable: the idle collection runs as before
+
+
+@pytest.mark.platforms("linux")
+def test_this_hosts_proc_files_parse():
+    assert isinstance(mem_trim._swap_kib(), int)
+    assert all(0 < start < end for start, end in mem_trim._swapped_ranges(mem_trim._read_smaps()))
