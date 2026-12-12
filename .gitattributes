@@ -40,6 +40,9 @@ docker/entrypoint.sh text eol=lf
 *.html  text eol=lf
 *.svg   text eol=lf
 *.ps1   text eol=crlf
+# pnpm patchedDependencies: the lock pins each patch's hash, so a CRLF checkout breaks the install.
+# Blank context lines in a unified diff are a single space.
+patches/*.patch text eol=lf -whitespace
 
 # scripts/ci/prompt_surface.py renders this snapshot with LF on every host and compares bytes.
 tests/fixtures/prompt_surface/** text eol=lf
