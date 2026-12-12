@@ -20,10 +20,15 @@ overrides:
   postcss: 8.5.29
   postcss-selector-parser: 7.1.6
   tar: 7.5.22
+  node-gyp@12.4.0>tar: 8.0.2
+  app-builder-lib@27.0.0-alpha.6>tar: 8.0.2
   source-map-js: 1.2.2
   yaml: 2.9.1
   vitest: 4.1.12
   '@vitest/mocker': 4.1.12
+
+patchedDependencies:
+  node-gyp@12.4.0: eb9517aa2bf5303537f15940338a83798d2dad409ae60a23e284a17a4bb6a24b
 
 importers:
 
@@ -5895,6 +5900,10 @@ packages:
     resolution: {integrity: sha512-MFO/QzvtAOmJbkhOaCTvbGcFN9L9b+JunIsDwaKljSOdcLMea3NJ1k9Usz/rjdfSXTq4dfzfeS7W4p4YOAAHeA==}
     engines: {node: '>=18'}
 
+  tar@8.0.2:
+    resolution: {integrity: sha512-1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==}
+    engines: {node: '>=22'}
+
   temp-file@3.4.0:
     resolution: {integrity: sha512-C5tjlC/HCtVUOi3KWVokd4vHVViOmGjtLwIh4MuzPo/nMYTV/p1urt3RnMz2IWXDdKEGJH3k5+KPxtqRsUYGtg==}
 
@@ -7164,7 +7173,7 @@ snapshots:
       debug: 4.4.3(supports-color@10.2.2)
       node-abi: 4.37.0
       node-api-version: 0.2.1
-      node-gyp: 12.4.0
+      node-gyp: 12.4.0(patch_hash=eb9517aa2bf5303537f15940338a83798d2dad409ae60a23e284a17a4bb6a24b)
       read-binary-file-arch: 1.0.6(supports-color@10.2.2)
     transitivePeerDependencies:
       - supports-color
@@ -7370,6 +7379,7 @@ snapshots:
   '@isaacs/fs-minipass@4.0.1':
     dependencies:
       minipass: 7.1.3
+    optional: true
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
@@ -9143,7 +9153,7 @@ snapshots:
       proper-lockfile: 4.1.2
       resedit: 1.7.2
       semver: 7.7.4
-      tar: 7.5.22
+      tar: 8.0.2
       temp-file: 3.4.0
       tiny-async-pool: 1.3.0
       undici: 7.30.1
@@ -9355,7 +9365,8 @@ snapshots:
 
   character-reference-invalid@2.0.1: {}
 
-  chownr@3.0.0: {}
+  chownr@3.0.0:
+    optional: true
 
   chromium-pickle-js@0.2.0: {}
 
@@ -11411,6 +11422,7 @@ snapshots:
   minizlib@3.1.0:
     dependencies:
       minipass: 7.1.3
+    optional: true
 
   mixin-deep@1.3.2:
     dependencies:
@@ -11486,7 +11498,7 @@ snapshots:
       - supports-color
     optional: true
 
-  node-gyp@12.4.0:
+  node-gyp@12.4.0(patch_hash=eb9517aa2bf5303537f15940338a83798d2dad409ae60a23e284a17a4bb6a24b):
     dependencies:
       env-paths: 2.2.1
       exponential-backoff: 3.1.3
@@ -11494,7 +11506,7 @@ snapshots:
       nopt: 9.0.0
       proc-log: 6.1.0
       semver: 7.8.5
-      tar: 7.5.22
+      tar: 8.0.2
       tinyglobby: 0.2.17
       undici: 6.29.1
       which: 6.0.1
@@ -12363,6 +12375,9 @@ snapshots:
       minipass: 7.1.3
       minizlib: 3.1.0
       yallist: 5.0.0
+    optional: true
+
+  tar@8.0.2: {}
 
   temp-file@3.4.0:
     dependencies:
@@ -12829,7 +12844,8 @@ snapshots:
 
   yallist@4.0.0: {}
 
-  yallist@5.0.0: {}
+  yallist@5.0.0:
+    optional: true
 
   yaml@2.9.1: {}
 

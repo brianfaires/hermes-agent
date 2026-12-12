@@ -223,6 +223,8 @@ let
       (repoRoot + "/package.json")
       (repoRoot + "/pnpm-lock.yaml")
       (repoRoot + "/pnpm-workspace.yaml")
+      # patchedDependencies: every install, filtered or lockfile-only, reads each patch file
+      (repoRoot + "/patches")
     ]
     ++ map (d: repoRoot + "/${d}/package.json") workspaceMemberDirs
   );
