@@ -7,7 +7,7 @@ discord.py's sender thread while children change on the asyncio loop, hence the 
 
 import logging
 import threading
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import discord
 
@@ -93,6 +93,21 @@ class VoiceMixer(discord.AudioSource):
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
         self._duck_release_left = 0
         self._closed = self._speech_active = False
+        # discord.py keeps the bot's speaking indicator lit while its player sends frames, silent or
+        # not, so an idle mixer (no bed, no speech) pauses the player and new audio resumes it.
+        self._pause_player: Optional[Callable[[], None]] = None
+        self._resume_player: Optional[Callable[[], None]] = None
+        self._player_paused = False
+
+    def bind_player(self, pause: Callable[[], None], resume: Callable[[], None]) -> None:
+        """Hand the mixer its player's pause/resume (``VoiceClient.pause``/``resume``)."""
+        with self._lock:
+            self._pause_player, self._resume_player = pause, resume
+
+    def _wake_player_locked(self) -> None:
+        if self._player_paused:
+            self._player_paused = False
+            self._resume_player()
 
     def set_ambient(self, pcm: Optional[bytes], *, gain: Optional[float] = None) -> None:
         """Install (or clear, with ``pcm=None``) the looping ambient bed."""
@@ -104,6 +119,7 @@ class VoiceMixer(discord.AudioSource):
                 return
             gain_now = self._duck_gain if self._speech_active else self._ambient_gain
             self._ambient = MixerChild(pcm, loop=True, gain=gain_now, fade_in_ms=200)
+            self._wake_player_locked()
 
     def play_speech(self, pcm: bytes, *, gain: Optional[float] = None, fade_in_ms: int = 40) -> None:
         """Layer a one-shot speech clip over the ambient bed (ducks ambient)."""
@@ -117,6 +133,7 @@ class VoiceMixer(discord.AudioSource):
             self._duck_release_left = 0
             if self._ambient is not None:
                 self._ambient.gain = self._duck_gain
+            self._wake_player_locked()
 
     @property
     def speech_active(self) -> bool:
@@ -139,7 +156,6 @@ class VoiceMixer(discord.AudioSource):
         with self._lock:
             if self._closed:
                 return SILENCE_FRAME
-            np = _require_numpy()
             acc: Optional[np.ndarray] = None
             # Speech children (drop exhausted ones; release duck when last ends)
             if self._speech:
@@ -165,7 +181,13 @@ class VoiceMixer(discord.AudioSource):
                 if amb is not None:
                     acc = amb if acc is None else acc + amb
             if acc is None:
+                # Nothing left to send: pause under the lock so a concurrent play_speech's resume
+                # always lands after it (the player thread waits while paused; no reads race).
+                if self._pause_player is not None and not self._player_paused:
+                    self._player_paused = True
+                    self._pause_player()
                 return SILENCE_FRAME
+            np = _require_numpy()
             np.clip(acc, -32768, 32767, out=acc)
             return acc.astype(np.int16).tobytes()
 

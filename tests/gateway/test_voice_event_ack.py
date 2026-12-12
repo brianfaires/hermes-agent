@@ -87,6 +87,27 @@ async def test_join_notification_rejects_foreign_adapter_or_changed_binding():
 
 
 @pytest.mark.asyncio
+async def test_startup_join_ack_waits_for_adapter_publication():
+    """Regression: a startup autojoin acks from inside connect(), before the runner publishes the
+    adapter, so nothing delivered for the chat and the restart greeting was skipped."""
+    runner = Runner()
+    adapter = runner.adapters['second']
+    published = asyncio.Event()
+
+    def delivery(source):
+        return adapter if published.is_set() else None
+
+    runner._delivery_adapter_for = delivery
+    ack = asyncio.ensure_future(
+        runner._acknowledge_voice_join(adapter, 1, source().to_dict(), restarted=True))
+    await asyncio.sleep(0)
+    assert not ack.done()
+    published.set()
+    assert await ack
+    assert runner.spoken == [('second', 'second', 1, 'restart_join', None)]
+
+
+@pytest.mark.asyncio
 async def test_scope_await_cannot_adopt_a_new_binding():
     runner = Runner()
 
