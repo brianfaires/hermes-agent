@@ -3459,8 +3459,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         def _after(error):
             if error:
                 logger.error("Voice mixer stream error (guild=%d): %s", guild_id, error)
-        if vc.is_playing():
+        if vc.is_playing() or vc.is_paused():
             vc.stop()
+        mixer.bind_player(vc.pause, vc.resume)
         vc.play(mixer, after=_after)
         self._voice_mixers[guild_id] = mixer
         logger.info("Voice mixer installed (guild=%d, ambient=%s)", guild_id, bool(ambient))
@@ -3671,6 +3672,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         vc.stop()
                         break
                     await asyncio.sleep(0.1)
+                if vc.is_paused():  # an idle mixer: vc.play would orphan its parked player thread
+                    vc.stop()
                 done = asyncio.Event()
                 loop = asyncio.get_running_loop()
 

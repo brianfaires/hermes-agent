@@ -58,6 +58,52 @@ class TestVoiceMixerCore:
         assert max(peaks) < int(32767 * 0.5)
 
 
+class _Player:
+    """discord.py's player state as the mixer sees it: paused means no reads, no frames."""
+
+    def __init__(self):
+        self.paused = False
+        self.calls = []
+
+    def pause(self):
+        self.paused = True
+        self.calls.append("pause")
+
+    def resume(self):
+        self.paused = False
+        self.calls.append("resume")
+
+
+class TestIdleMixerPausesPlayer:
+    """Regression: a continuous mixer with no ambient bed kept sending silent frames, so the bot's
+    Discord speaking indicator stayed lit while idle (seen after a startup autojoin)."""
+
+    def test_idle_mixer_pauses_once_and_speech_resumes_it(self):
+        mx, player = vm.VoiceMixer(), _Player()
+        mx.bind_player(player.pause, player.resume)
+        assert mx.read() == vm.SILENCE_FRAME
+        assert player.paused and player.calls == ["pause"]
+
+        mx.play_speech(b"\x01\x00" * (vm.FRAME_SIZE // 2) * 2, fade_in_ms=0)
+        assert not player.paused
+        frames = [mx.read() for _ in range(2)]
+        assert all(f != vm.SILENCE_FRAME for f in frames)
+        assert player.calls == ["pause", "resume"]
+
+        mx.read()  # speech drained: idle again
+        assert player.paused and player.calls == ["pause", "resume", "pause"]
+
+    def test_ambient_bed_keeps_player_running(self):
+        mx, player = vm.VoiceMixer(), _Player()
+        mx.bind_player(player.pause, player.resume)
+        mx.read()
+        mx.set_ambient(vm.synth_ambient_pcm(seconds=0.1))
+        assert not player.paused
+        for _ in range(20):
+            mx.read()
+        assert player.calls == ["pause", "resume"]
+
+
 # =====================================================================
 # Adapter integration
 # =====================================================================
