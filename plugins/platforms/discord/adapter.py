@@ -3610,6 +3610,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             listen_task = self._voice_listen_tasks.pop(guild_id, None)
             if listen_task:
                 listen_task.cancel()
+            # Close the mixer first, not only via discord.py's player cleanup at disconnect, so a
+            # reply waiting on queued speech returns now instead of after the pending STT below.
+            # It stays registered until teardown so concurrent playback no-ops on it.
+            mixer = (getattr(self, "_voice_mixers", None) or {}).get(guild_id)
+            if mixer is not None:
+                mixer.cleanup()
             guild = self._client.get_guild(guild_id) if self._client is not None else None
             captured_for = self._voice_text_channels.get(guild_id)
             for user_id, pcm_data in pending_inputs:
@@ -3658,6 +3664,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             mixer.stop_speech()
                             break
                         await asyncio.sleep(0.05)
+                    if getattr(mixer, "closed", False):
+                        logger.info("Mixer speech playback ended early: the mixer closed "
+                                    "(voice left or player stopped; guild=%d)", guild_id)
                     return True
                 logger.warning("Mixer decode failed for %s; falling back to legacy playback", audio_path)
             # Legacy one-shot path: pause receiver while playing (echo prevention).
