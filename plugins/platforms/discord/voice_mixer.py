@@ -126,6 +126,8 @@ class VoiceMixer(discord.AudioSource):
         if not pcm:
             return
         with self._lock:
+            if self._closed:  # left voice while the reply decoded: nothing will ever drain it
+                return
             self._speech.append(MixerChild(
                 pcm, gain=self._speech_gain if gain is None else float(gain), fade_in_ms=fade_in_ms,
             ))
@@ -191,11 +193,19 @@ class VoiceMixer(discord.AudioSource):
             np.clip(acc, -32768, 32767, out=acc)
             return acc.astype(np.int16).tobytes()
 
-    def cleanup(self) -> None:  # called by discord.py when playback stops
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def cleanup(self) -> None:
+        """Called by discord.py when its player stops (``vc.stop``/disconnect) and by the adapter on
+        leave. Clearing ``_speech_active`` ends any caller waiting for queued speech to drain."""
         with self._lock:
             self._closed = True
             self._ambient = None
             self._speech.clear()
+            self._speech_active = False
 
 
 def decode_to_pcm(path: str, *, timeout: float = 30.0) -> Optional[bytes]:
