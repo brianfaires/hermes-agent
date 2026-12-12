@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import logging
+import re
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -74,6 +76,10 @@ def pilot(monkeypatch, tmp_path):
         secrets.append(kwargs)
         return synthetic_credentials()
 
+    from tools import tts_audio_tags
+
+    # Deadline mechanics do not depend on the production cap; a short one keeps stall tests fast.
+    monkeypatch.setattr(tts_audio_tags, "_TIMEOUT", 2.0)
     monkeypatch.setenv("HERMES_PROFILE", "default")
     monkeypatch.delenv("HERMES_PROFILE_NAME", raising=False)
     monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: config)
@@ -85,7 +91,7 @@ def pilot(monkeypatch, tmp_path):
     monkeypatch.setattr(auth_codex, "resolve_codex_runtime_credentials", credentials)
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", transport)
 
-    def speak(text="Hello [literal] world.", **args):
+    def speak(text="Hello (literal) world.", **args):
         return json.loads(registry.dispatch("text_to_speech", {
             "text": text, "output_path": str(tmp_path / "speech.mp3"), **args}))
 
@@ -102,7 +108,7 @@ def test_registry_preserves_context_and_only_inserts_in_private_script(pilot):
     assert result["success"] is True
     assert result["provider"] == "elevenlabs"
     assert result["chunk_count"] == result["delivery_file_count"] == 1
-    assert spoken == [("[curious] Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("[curious] Hello (literal) world.", "elevenlabs", "configured-voice", None)]
     assert secrets == [{"read_only": True, "refresh_if_expiring": False}]
     assert len(calls) == 1
     assert str(calls[0].url) == "https://chatgpt.com/backend-api/codex/responses"
@@ -110,7 +116,7 @@ def test_registry_preserves_context_and_only_inserts_in_private_script(pilot):
     payload = json.loads(calls[0].content)
     assert payload["model"] == "gpt-6.1-sol"
     assert payload["input"] == [{"role": "user", "content": [
-        {"type": "input_text", "text": "Hello [literal] world."}]}]
+        {"type": "input_text", "text": "Hello (literal) world."}]}]
     assert payload["stream"] is True
     assert payload["store"] is False
     assert set(payload) == {"model", "instructions", "input", "store", "stream"}
@@ -125,7 +131,7 @@ def test_modes_fail_closed_before_credentials(pilot, mode):
     config["elevenlabs"]["audio_tags"]["mode"] = mode
     with occurrence():
         assert speak()["success"]
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
     assert calls == secrets == []
 
 
@@ -183,7 +189,7 @@ def test_trusted_provenance_required_through_registry(pilot, monkeypatch, case):
         with (delegated_child_context() if case == "child" else nullcontext()):
             assert speak()["success"]
     assert calls == secrets == []
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 @pytest.mark.parametrize("field,value", [
@@ -202,7 +208,7 @@ def test_unqualified_recipient_never_reads_credentials(pilot, field, value):
     with occurrence():
         assert speak()["success"]
     assert calls == secrets == []
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 def test_missing_recipient_is_inert(pilot):
@@ -230,7 +236,7 @@ def test_invalid_annotation_synthesizes_original_once(pilot, content):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == len(spoken) == 1
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 @pytest.mark.parametrize("status", [301, 302, 307, 400, 401, 429, 500, 503])
@@ -241,7 +247,7 @@ def test_http_errors_do_not_follow_redirects_or_retry(pilot, status):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == len(spoken) == 1
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 @pytest.mark.parametrize("kind", ["malformed", "oversized", "truncated", "transport_error", "encoded"])
@@ -261,7 +267,7 @@ def test_raw_response_failures_are_bounded(pilot, kind):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == len(spoken) == 1
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 def test_duplicate_occurrence_has_only_one_attempt_even_after_failure(pilot):
@@ -287,7 +293,7 @@ def test_synthesis_failure_never_rerenders_without_tags(pilot, monkeypatch):
     monkeypatch.setattr(tts_tool, "_synthesize_builtin", failed)
     with occurrence():
         assert speak()["success"] is False
-    assert spoken == ["[curious] Hello [literal] world."]
+    assert spoken == ["[curious] Hello (literal) world."]
     assert len(calls) == 1
 
 
@@ -305,9 +311,9 @@ def test_tagged_renderer_error_keeps_private_script_out_of_result_and_logs(pilot
     assert result["success"] is False
     assert len(calls) == len(spoken) == 1
     assert "[curious]" not in json.dumps(result)
-    assert "Hello [literal] world." not in json.dumps(result)
+    assert "Hello (literal) world." not in json.dumps(result)
     assert "[curious]" not in caplog.text
-    assert "Hello [literal] world." not in caplog.text
+    assert "Hello (literal) world." not in caplog.text
 
 
 def test_ordinary_untagged_renderer_error_is_unchanged(pilot, monkeypatch):
@@ -341,7 +347,7 @@ def test_running_loop_keeps_original_without_dispatch(pilot):
 
     asyncio.run(run())
     assert calls == secrets == []
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 def test_custom_command_renderer_is_inert(pilot, monkeypatch):
@@ -358,7 +364,7 @@ def test_custom_command_renderer_is_inert(pilot, monkeypatch):
     with occurrence():
         assert speak()["success"]
     assert calls == secrets == []
-    assert spoken == ["Hello [literal] world."]
+    assert spoken == ["Hello (literal) world."]
 
 
 @pytest.mark.parametrize("kind", ["missing", "unavailable"])
@@ -375,7 +381,7 @@ def test_unavailable_credentials_never_dispatches(pilot, monkeypatch, kind):
     with occurrence():
         assert speak()["success"]
     assert calls == []
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 @pytest.mark.parametrize("stage", ["before_admission", "after_admission", "after_credentials", "after_receipt"])
@@ -414,7 +420,7 @@ def test_expired_deadline_never_dispatches(pilot, monkeypatch, stage):
     assert calls == []
     if stage in ("before_admission", "after_admission"):
         assert secrets == []
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 @pytest.mark.parametrize("suppress_cancellation", [False, True])
@@ -439,7 +445,7 @@ def test_async_timeout_cancels_transport_and_discards_late_output(pilot, monkeyp
     assert cancelled == [True]
     assert len(calls) == 1
     assert len(spoken) == 2
-    assert all(item[0] == "Hello [literal] world." for item in spoken)
+    assert all(item[0] == "Hello (literal) world." for item in spoken)
 
 
 def test_late_success_without_cancellation_is_discarded(pilot, monkeypatch):
@@ -457,7 +463,7 @@ def test_late_success_without_cancellation_is_discarded(pilot, monkeypatch):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == 1
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 def test_saturated_admission_does_not_queue_or_consume_execution(pilot, monkeypatch, tmp_path):
@@ -511,11 +517,11 @@ def test_receipt_unavailable_fails_closed(pilot):
     with occurrence():
         assert speak()["success"]
     assert calls == []
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
 
 
 @pytest.mark.parametrize("script,offset", [
-    ("Cafe\u0301 noir [literal]", 0), ("Cafe\u0301 noir [literal]", 6),
+    ("Cafe\u0301 noir (literal)", 0), ("Cafe\u0301 noir (literal)", 6),
     ("A 👨‍👩‍👧‍👦 family", 0), ("Line\r\nnext", 6),
 ])
 def test_insertion_preserves_every_original_codepoint(pilot, script, offset):
@@ -556,12 +562,93 @@ def test_more_than_eight_cues_rejected(pilot):
 
 def test_visible_arguments_unchanged_and_only_normalized_script_sent(pilot, tmp_path):
     _, calls, spoken, _, _, _, _ = pilot
-    args = {"text": "**Hello** [literal] world.", "output_path": str(tmp_path / "normalized.mp3")}
+    args = {"text": "**Hello** (literal) world.", "output_path": str(tmp_path / "normalized.mp3")}
     before = dict(args)
     with occurrence():
         result = json.loads(registry.dispatch("text_to_speech", args))
     assert args == before
     assert result["success"]
-    assert json.loads(calls[0].content)["input"][0]["content"][0]["text"] == "Hello [literal] world."
-    assert spoken[0][0] == "[curious] Hello [literal] world."
+    assert json.loads(calls[0].content)["input"][0]["content"][0]["text"] == "Hello (literal) world."
+    assert spoken[0][0] == "[curious] Hello (literal) world."
     assert "[curious]" not in json.dumps(result)
+
+
+def outcome_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.name == "tools.tts_audio_tags"]
+
+
+def test_eligible_insertion_logs_one_outcome_line_without_payload(pilot, caplog):
+    _, calls, spoken, _, _, _, speak = pilot
+    caplog.set_level(logging.INFO, logger="tools.tts_audio_tags")
+    with occurrence():
+        assert speak()["success"]
+    assert spoken[0][0] == "[curious] Hello (literal) world."
+    assert len(calls) == 1
+    [line] = outcome_lines(caplog)
+    assert re.fullmatch(r"TTS audio tags: inserted 1 cues in \d+ ms", line)
+    assert "Hello" not in caplog.text and "curious" not in caplog.text
+    assert "synthetic-access" not in caplog.text
+
+
+@pytest.mark.parametrize("case,reason,sent", [
+    ("parse", "parse", "sent"), ("http", "response", "sent"),
+    ("credentials", "credentials", "not sent"), ("too_long", "too-long", "not sent"),
+    ("late", "timeout", "sent"),
+])
+def test_eligible_fallback_logs_one_reason_line(pilot, monkeypatch, caplog, case, reason, sent):
+    from tools import tts_audio_tags as tags
+    from hermes_cli import auth_codex
+
+    config, calls, spoken, _, _, response, speak = pilot
+    caplog.set_level(logging.INFO, logger="tools.tts_audio_tags")
+    if case == "parse":  # health: allow HX011 -- one parametrized case setup per branch
+        response["content"] = '[{"offset":1,"cue":"curious"}]'
+    elif case == "http":
+        response["status"] = 503
+    elif case == "credentials":
+        monkeypatch.setattr(auth_codex, "resolve_codex_runtime_credentials", lambda **kwargs: None)
+    elif case == "too_long":
+        config["elevenlabs"]["max_text_length"] = 30
+    else:
+        now = [100.0]
+        monkeypatch.setattr(tags, "monotonic", lambda: now[0])
+
+        def late(request):
+            now[0] = 103.0
+            return subscription_response()
+
+        response["handler"] = late
+    with occurrence():
+        assert speak()["success"]
+    assert spoken[0][0] == "Hello (literal) world."
+    assert len(calls) == (1 if sent == "sent" else 0)
+    [line] = outcome_lines(caplog)
+    assert re.fullmatch(rf"TTS audio tags: fallback \({reason}\) after \d+ ms, request {sent}", line)
+    assert "Hello" not in caplog.text and "synthetic-access" not in caplog.text
+
+
+@pytest.mark.parametrize("script", [
+    "[excited] Good morning! Here is your brief.",
+    "Good morning. Sunny here [laughs] with the brief.",
+    "The market [short pause] held steady.",
+])
+def test_author_tagged_script_is_spoken_as_written_without_dispatch(pilot, caplog, script):
+    _, calls, spoken, secrets, _, _, speak = pilot
+    caplog.set_level(logging.INFO, logger="tools.tts_audio_tags")
+    with occurrence():
+        assert speak(script)["success"]
+    assert spoken[0][0] == script
+    assert calls == secrets == []
+    [line] = outcome_lines(caplog)
+    assert re.fullmatch(r"TTS audio tags: fallback \(pre-tagged\) after \d+ ms, request not sent", line)
+
+
+def test_ineligible_calls_log_no_outcome_line(pilot, caplog):
+    config, calls, _, _, _, _, speak = pilot
+    caplog.set_level(logging.INFO, logger="tools.tts_audio_tags")
+    assert speak()["success"]  # no cron occurrence: an ordinary TTS call
+    config["elevenlabs"]["audio_tags"]["mode"] = "disabled"
+    with occurrence():
+        assert speak()["success"]
+    assert calls == []
+    assert outcome_lines(caplog) == []

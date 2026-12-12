@@ -75,7 +75,8 @@ accessor entirely; these native guarantees were inspected in source, not exercis
 against an auth store. Synchronous credential reads cannot be preempted; the
 immediate post-read deadline check prevents an expired read from dispatching.
 
-The candidate uses a fixed two-second monotonic deadline beginning before route,
+The candidate uses a fixed eight-second (originally two-second; see the outcome-logging
+correction below) monotonic deadline beginning before route,
 admission, and credential work. One nonblocking process-wide slot permits zero
 queue wait; overload neither reserves a receipt nor dispatches later. Checks
 after admission, credentials, receipt creation, and HTTP request construction
@@ -145,6 +146,30 @@ Source-candidate limits, separate from owner metadata:
   latency, ElevenLabs cue interpretation, or acoustic quality.
 - Receipt accumulation is intentional until the owner defines retention. Removing
   receipts would remove the corresponding execution's at-most-once protection.
+
+## Outcome logging, author tags and deadline (2026-12-12, t_c409acf6)
+
+The first live pilot (2026-12-12 am-brief) could not show whether cues were inserted.
+Each eligible call (gated config plus the scheduled `ded454c362a1` occurrence) now logs
+exactly one INFO line from `tools.tts_audio_tags`: `inserted N cues in M ms`, or
+`fallback (<reason>) after M ms, request sent|not sent`. Reasons: `running-loop`,
+`pre-tagged`, `too-long`, `recipient`, `timeout`, `admission`, `credentials`, `receipt`,
+`response`, `parse`, or `error:<ExceptionType>`. The line never carries the script,
+cues, response body or credentials. Ineligible TTS calls stay silent.
+
+Author-tagged scripts are skipped before admission, credentials or a receipt: eleven_v3/v4
+reads any short bracketed span as a performance tag, so a script containing one already
+carries its author's delivery, and added cues could stack on or contradict it (for example,
+a `laughs` after the author's own line). The am-brief agent now writes its own cues, so the
+inserter only acts on untagged scripts.
+
+The deadline rose from 2s to 8s. The pilot's tool call started 06:35:56.40, its receipt
+(written immediately before dispatch) at 06:35:56.55, and synthesis began at 06:36:00.15:
+annotation held the call for about 3.6s, past the 2s deadline, so that run could only
+fall back. Logged Codex `gpt-6.1-sol` calls (2026-11-23..12-10) with under 20k input and
+200 output tokens (n=452) finished in p50 3.5s, p90 6.3s; 12% finished within 2s and 96%
+within 8s. The only eligible caller is the scheduled brief, so the longer wait delays
+no live conversation. Route, model, recipient and request shape are unchanged.
 
 ## Bounded subscription correction (2026-11-24)
 
