@@ -46,7 +46,7 @@ def test_disabled_control_never_enters_real_dns(pilot, monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", unexpected_dns)
     with occurrence():
         assert speak()["success"]
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
     assert calls == secrets == lookups == []
 
 
@@ -79,7 +79,7 @@ def test_real_transport_dns_deadline_returns_original_within_budget(pilot, monke
         print(f"annotation returned after {elapsed:.3f}s; DNS finished={finished.is_set()}", flush=True)
         assert entered.is_set()
         assert result["success"]
-        assert spoken[0][0] == "Hello [literal] world."
+        assert spoken[0][0] == "Hello (literal) world."
         assert calls == []
         assert elapsed < 3.0, "2s deadline joined blocked DNS executor shutdown"
         assert not finished.is_set(), "caller waited for the resolver"
@@ -117,7 +117,7 @@ def test_expired_dns_holds_admission_and_cannot_connect_after_release(pilot, mon
         assert monotonic() - start < 2.0, "saturation must refuse immediately"
         assert len(workers) == 1
         assert secrets == [{"read_only": True, "refresh_if_expiring": False}]
-        assert all(item[0] == "Hello [literal] world." for item in spoken)
+        assert all(item[0] == "Hello (literal) world." for item in spoken)
     finally:
         release.set()
         for worker in workers:
@@ -129,11 +129,11 @@ def test_expired_dns_holds_admission_and_cannot_connect_after_release(pilot, mon
     with occurrence(execution="saturated"):
         assert speak()["success"]
     assert len(calls) == 1
-    assert spoken[-1][0] == "[curious] Hello [literal] world."
+    assert spoken[-1][0] == "[curious] Hello (literal) world."
     with occurrence():
         assert speak()["success"]
     assert len(calls) == 1
-    assert spoken[-1][0] == "Hello [literal] world."
+    assert spoken[-1][0] == "Hello (literal) world."
     assert no_connect == []
 
 
@@ -156,11 +156,11 @@ def test_immediate_dns_error_releases_admission(pilot, monkeypatch, no_connect):
     workers[0].join(timeout=5)
     assert not workers[0].is_alive()
     assert no_connect == calls == []
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", mock_transport)
     with occurrence(execution="after-dns-error"):
         assert speak()["success"]
-    assert spoken[-1][0] == "[curious] Hello [literal] world."
+    assert spoken[-1][0] == "[curious] Hello (literal) world."
     assert len(calls) == 1
 
 
@@ -188,10 +188,10 @@ def test_async_cleanup_stays_bounded_and_does_not_log_discarded_errors(pilot, mo
     assert monotonic() - start < 3.0
     assert closed == [True]
     assert len(calls) == 1
-    assert spoken[0][0] == "Hello [literal] world."
+    assert spoken[0][0] == "Hello (literal) world."
     assert "fixture-private-cleanup-error" not in caplog.text
     assert "Task was destroyed" not in caplog.text
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", mock_transport)
     with occurrence(execution="after-cleanup"):
         assert speak()["success"]
-    assert spoken[-1][0] == "[curious] Hello [literal] world."
+    assert spoken[-1][0] == "[curious] Hello (literal) world."

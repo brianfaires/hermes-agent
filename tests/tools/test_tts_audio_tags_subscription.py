@@ -20,8 +20,8 @@ pilot = _shared.pilot
 
 
 @pytest.mark.parametrize("content,expected", [
-    ('[{"offset":0,"cue":"curious"}]', "[curious] Hello [literal] world."),
-    ('{"invalid":"cue document"}', "Hello [literal] world."),
+    ('[{"offset":0,"cue":"curious"}]', "[curious] Hello (literal) world."),
+    ('{"invalid":"cue document"}', "Hello (literal) world."),
 ])
 def test_subscription_annotation_and_original_fallback(pilot, content, expected):
     _, calls, spoken, credentials, options, response, speak = pilot
@@ -53,7 +53,7 @@ def test_expired_request_preparation_cannot_dispatch(pilot, monkeypatch):
     with occurrence():
         assert speak()["success"]
     assert calls == []
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)]
 
 
 def synthetic_claims(claims):
@@ -84,7 +84,7 @@ def test_exact_subscription_wire_and_native_read_only_auth(pilot, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-unused")
     with occurrence():
-        result = speak("**Hello** [literal] world.")
+        result = speak("**Hello** (literal) world.")
     assert result["success"]
     assert len(calls) == 1
     request = calls[0]
@@ -92,7 +92,7 @@ def test_exact_subscription_wire_and_native_read_only_auth(pilot, monkeypatch):
     assert str(request.url) == "https://chatgpt.com/backend-api/codex/responses"
     assert json.loads(request.content) == {
         "model": "gpt-6.1-sol", "instructions": tags._INSTRUCTION,
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello [literal] world."}]}],
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello (literal) world."}]}],
         "store": False, "stream": True,
     }
     assert request.headers["Authorization"] == "Bearer " + credentials["api_key"]
@@ -109,7 +109,7 @@ def test_exact_subscription_wire_and_native_read_only_auth(pilot, monkeypatch):
     secret.assert_not_called()
     assert credentials == before
     assert options == [{"retries": 0, "trust_env": False}]
-    assert spoken == [("[curious] Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("[curious] Hello (literal) world.", "elevenlabs", "configured-voice", None)]
 
 
 @pytest.mark.parametrize("field,value", [
@@ -127,7 +127,7 @@ def test_only_exact_recipient_qualifies_before_auth(pilot, field, value):
     with occurrence():
         assert speak()["success"]
     assert calls == credentials == []
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)]
 
 
 @pytest.mark.parametrize("field,value", [
@@ -153,7 +153,7 @@ def test_invalid_native_credentials_never_dispatch_or_mutate(pilot, monkeypatch,
     resolve.assert_called_once_with(read_only=True, refresh_if_expiring=False)
     assert credentials == before
     assert calls == []
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)]
     assert "synthetic-access" not in caplog.text + json.dumps(result)
 
 
@@ -200,7 +200,7 @@ def test_fragmented_multiline_crlf_uses_only_completed_output_without_waiting_fo
     with occurrence():
         assert speak()["success"]
     assert len(calls) == 1
-    assert spoken == [("[curious] Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("[curious] Hello (literal) world.", "elevenlabs", "configured-voice", None)]
     assert stream.closed
     assert not stream.tail_read
 
@@ -224,7 +224,7 @@ def test_unusable_terminal_response_preserves_original(pilot, field, value, capl
         result = speak()
     assert result["success"]
     assert len(calls) == 1
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)]
     assert "synthetic-private-body" not in caplog.text + json.dumps(result)
 
 
@@ -245,7 +245,7 @@ def test_only_one_completed_assistant_text_is_accepted(pilot, field, value):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == 1
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)]
 
 
 @pytest.mark.parametrize("case", [
@@ -286,7 +286,7 @@ def test_stream_failures_are_private_and_use_original_once(pilot, case, caplog):
         assert speak()["success"]  # The same occurrence cannot retry the failed annotation.
     assert result["success"]
     assert len(calls) == 1
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)] * 2
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)] * 2
     assert stream.closed
     assert "synthetic-private-body" not in caplog.text + json.dumps(result)
     assert "synthetic-access" not in caplog.text + json.dumps(result)
@@ -302,7 +302,7 @@ def test_stalled_stream_cancels_and_ignores_late_terminal_event(pilot, late):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == 1
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)]
     assert stream.cancelled and stream.closed
 
 
@@ -322,7 +322,7 @@ def test_success_still_closes_transport(pilot, monkeypatch):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == 1
-    assert spoken[0][0] == "[curious] Hello [literal] world."
+    assert spoken[0][0] == "[curious] Hello (literal) world."
     assert closed == [True]
 
 
@@ -335,7 +335,7 @@ def test_done_marker_requires_completed_response(pilot, completed):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == 1
-    expected = "[curious] Hello [literal] world." if completed else "Hello [literal] world."
+    expected = "[curious] Hello (literal) world." if completed else "Hello (literal) world."
     assert spoken == [(expected, "elevenlabs", "configured-voice", None)]
 
 
@@ -349,7 +349,7 @@ def test_nonstandard_json_is_rejected_even_in_ignored_metadata(pilot, constant):
     with occurrence():
         assert speak()["success"]
     assert len(calls) == 1
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)]
 
 
 def test_early_terminal_closes_stream_iterators_without_unawaited_coroutines(pilot, recwarn, caplog):
@@ -360,7 +360,7 @@ def test_early_terminal_closes_stream_iterators_without_unawaited_coroutines(pil
     with occurrence():
         assert speak()["success"]
     gc.collect()
-    assert spoken[0][0] == "[curious] Hello [literal] world."
+    assert spoken[0][0] == "[curious] Hello (literal) world."
     assert stream.closed and not stream.tail_read
     assert not [warning for warning in recwarn if "never awaited" in str(warning.message)]
     assert "Task was destroyed" not in caplog.text
@@ -391,5 +391,5 @@ def test_stalled_generator_finalizer_shares_deadline_and_discards_private_error(
     assert result["success"]
     assert len(calls) == 1
     assert stream.closed and finalized == [True]
-    assert spoken == [("Hello [literal] world.", "elevenlabs", "configured-voice", None)]
+    assert spoken == [("Hello (literal) world.", "elevenlabs", "configured-voice", None)]
     assert "synthetic-private-finalizer" not in caplog.text + json.dumps(result)
