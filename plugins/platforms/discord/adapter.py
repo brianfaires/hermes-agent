@@ -1169,7 +1169,9 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 
 from plugins.platforms.discord.adapter_media import DiscordMediaMixin
-from plugins.platforms.discord.standalone_rest import api_url as _rest_url, post_paced as _post_paced
+from plugins.platforms.discord.standalone_rest import (
+    api_url as _rest_url, post_paced as _post_paced, read_response_bytes_limited as _read_response_bytes_limited)
+from plugins.platforms.discord.mention_repair import channel_origin_lookup, repair_mentions, rest_origin_lookup
 from plugins.platforms.discord.adapter_opus import load_opus_codec
 from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
@@ -3050,7 +3052,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 result = await self._send_to_forum(channel, content)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
-            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
+            self._refresh_live_gates()  # discord.mention_repair follows config.yaml edits like the gates
+            formatted = await repair_mentions(formatted, (self.config.extra or {}).get("mention_repair"), thread_id or chat_id,
+                                              channel_origin_lookup(channel, self._client), label=self.name)
+            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)  # after repair: a token is never split
             message_ids = []
             reference = self._reply_reference_for_send(reply_to, channel)
             for i, chunk in enumerate(chunks):
@@ -6769,45 +6774,6 @@ def _derive_forum_thread_name(message: str) -> str:
     return first_line[:100]
 
 
-def _standalone_close_response(resp: Any) -> None:
-    close = getattr(resp, "close", None)
-    if callable(close):
-        close()
-        return
-    release = getattr(resp, "release", None)
-    if callable(release):
-        release()
-
-
-async def _standalone_read_response_bytes_limited(
-    resp: Any, limit_bytes: int,
-) -> tuple[Optional[bytes], bool]:
-    """Read at most *limit_bytes*; returns ``(body, truncated)``. ``(None, False)`` when the object
-    has no streaming ``content.read`` coroutine (proxy/test double) — callers use ``json()``/``text()``."""
-    content = getattr(resp, "content", None)
-    read = getattr(content, "read", None)
-    if content is None or not inspect.iscoroutinefunction(read):
-        return None, False
-    try:
-        chunks: list[bytes] = []
-        total = 0
-        while total <= limit_bytes:
-            chunk = await read(limit_bytes + 1 - total)
-            if not chunk:
-                break
-            if isinstance(chunk, str):
-                chunk = chunk.encode("utf-8", "replace")
-            total += len(chunk)
-            chunks.append(chunk)
-            if total > limit_bytes:
-                _standalone_close_response(resp)
-                return b"".join(chunks)[:limit_bytes], True
-        return b"".join(chunks), False
-    except (TypeError, AttributeError):
-        # Quacked like a stream but wasn't — caller uses native json()/text().
-        return None, False
-
-
 def _standalone_response_encoding(resp: Any) -> str:
     get_encoding = getattr(resp, "get_encoding", None)
     if callable(get_encoding):
@@ -6819,14 +6785,14 @@ def _standalone_response_encoding(resp: Any) -> str:
 
 
 async def _standalone_read_text_limited(resp: Any, limit_bytes: int) -> str:
-    body, _truncated = await _standalone_read_response_bytes_limited(resp, limit_bytes)
+    body, _truncated = await _read_response_bytes_limited(resp, limit_bytes)
     if body is None:
         return await resp.text()
     return body.decode(_standalone_response_encoding(resp), "replace")
 
 
 async def _standalone_read_json_limited(resp: Any, limit_bytes: int) -> dict:
-    body, truncated = await _standalone_read_response_bytes_limited(resp, limit_bytes)
+    body, truncated = await _read_response_bytes_limited(resp, limit_bytes)
     if body is None:
         return await resp.json()
     if truncated:
@@ -6904,6 +6870,8 @@ async def _standalone_send(
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
         auth_headers = {"Authorization": f"Bot {token}"}
         json_headers = {**auth_headers, "Content-Type": "application/json"}
+        message = await repair_mentions(message, (getattr(pconfig, "extra", None) or {}).get("mention_repair"), thread_id or chat_id,
+                                        rest_origin_lookup(aiohttp, auth_headers, _sess_kw, _req_kw, _rest_url), max_len=2000)
         media_files = media_files or []
         warnings = []
         if thread_id:
@@ -7042,6 +7010,16 @@ _YAML_WEBSOCKET_LIVENESS_KEYS = (
 )
 
 
+# ``discord:`` keys the adapter reads only from ``extra`` (no env bridge): key -> required YAML type.
+_YAML_EXTRA_ONLY_KEYS = (("missed_message_backfill", dict), ("mention_repair", list))
+
+
+def _seed_extra_only_keys(discord_cfg: dict, seeded_extra: dict) -> None:
+    for key, kind in _YAML_EXTRA_ONLY_KEYS:
+        if isinstance(discord_cfg.get(key), kind):
+            seeded_extra[key] = kind(discord_cfg[key])  # shallow copy
+
+
 def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     """Translate ``config.yaml`` ``discord:`` keys into env vars (``apply_yaml_config_fn``).
     The adapter reads ``DISCORD_*`` via ``os.getenv()`` at ~50 sites, so this hook owns YAML→env;
@@ -7100,9 +7078,7 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
         if key in discord_cfg:
             seeded_extra[key] = discord_cfg[key]
             _env_default(env_key, str(discord_cfg[key]).lower())
-    backfill_cfg = discord_cfg.get("missed_message_backfill")
-    if isinstance(backfill_cfg, dict):
-        seeded_extra["missed_message_backfill"] = dict(backfill_cfg)
+    _seed_extra_only_keys(discord_cfg, seeded_extra)
     _gate("ignored_channels", "DISCORD_IGNORED_CHANNELS", from_platform_extra=False)
     _gate("allowed_channels", "DISCORD_ALLOWED_CHANNELS", from_platform_extra=False)
     _gate("no_thread_channels", "DISCORD_NO_THREAD_CHANNELS", from_platform_extra=False)

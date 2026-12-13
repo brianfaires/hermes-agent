@@ -3,15 +3,17 @@
 Without the live client there is no discord.py rate-limit bucket, so a long text sent as many
 messages (a reply whose file upload Discord refused) must honour Discord's limits itself: a 429
 waits ``retry_after`` and retries, and a bucket left at ``X-RateLimit-Remaining: 0`` waits
-``X-RateLimit-Reset-After`` before the next message (#152012).
+``X-RateLimit-Reset-After`` before the next message (#152012). Response bodies are read with a byte
+cap (:func:`read_response_bytes_limited`) so a hostile or broken proxy cannot stream without bound.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
-from typing import Any
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 _MAX_RATE_LIMIT_RETRIES = 5
@@ -57,3 +59,42 @@ async def post_paced(session: Any, url: str, read: Any, error_prefix: str, **kwa
                 continue
             return await read(resp, error_prefix)
     raise AssertionError("unreachable")
+
+
+def _close_response(resp: Any) -> None:
+    close = getattr(resp, "close", None)
+    if callable(close):
+        close()
+        return
+    release = getattr(resp, "release", None)
+    if callable(release):
+        release()
+
+
+async def read_response_bytes_limited(
+    resp: Any, limit_bytes: int,
+) -> tuple[Optional[bytes], bool]:
+    """Read at most *limit_bytes*; returns ``(body, truncated)``. ``(None, False)`` when the object
+    has no streaming ``content.read`` coroutine (proxy/test double) — callers use ``json()``/``text()``."""
+    content = getattr(resp, "content", None)
+    read = getattr(content, "read", None)
+    if content is None or not inspect.iscoroutinefunction(read):
+        return None, False
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while total <= limit_bytes:
+            chunk = await read(limit_bytes + 1 - total)
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", "replace")
+            total += len(chunk)
+            chunks.append(chunk)
+            if total > limit_bytes:
+                _close_response(resp)
+                return b"".join(chunks)[:limit_bytes], True
+        return b"".join(chunks), False
+    except (TypeError, AttributeError):
+        # Quacked like a stream but wasn't — caller uses native json()/text().
+        return None, False
