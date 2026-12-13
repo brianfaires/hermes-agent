@@ -117,12 +117,13 @@ def test_state_a_running_process_uses_is_kept(tmp_path, installs):
 
 @pytest.mark.skipif(not Path("/proc/self/maps").is_file(), reason="process scan reads Linux /proc")
 def test_state_reached_only_through_a_process_environment_is_kept(tmp_path, installs):
-    """An activated shell or a test runner between its children maps nothing from the state: it
-    reaches it through PATH / VIRTUAL_ENV only."""
+    """A test runner between its children maps nothing from the state: it reaches it through
+    PATH / VIRTUAL_ENV only."""
     for days, key in ((1, "aaaa"), (2, "bbbb")):
         _state(installs, key, tmp_path / "trees" / key, days=days)
     used = _state(installs, "cccc", tmp_path / "trees" / "cccc", days=10)
-    env = {**os.environ, "VIRTUAL_ENV": str(used / "test-environment" / "gen" / "venv")}
+    # Only an environment entry names the state, the state dir itself, followed by a colon.
+    env = {**os.environ, "PYTHONPATH": f"{used}:{tmp_path}"}
     child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
                              cwd=tmp_path, env=env, stdin=subprocess.PIPE)
     try:
@@ -173,18 +174,22 @@ def test_state_of_a_missing_checkout_is_left_to_the_orphan_collector(tmp_path, i
     assert unseen.is_dir()
 
 
-def test_git_use_of_a_tree_counts_as_recent_use(tmp_path, installs):
+@pytest.mark.parametrize("layout", ["absolute", "relative", "main"])
+def test_git_use_of_a_tree_counts_as_recent_use(tmp_path, installs, layout):
     """A worktree whose tests run from its existing state records no sync or launch; its git
     index moving (commits, adds, status refreshes) still marks it as in use."""
     for days, key in ((1, "aaaa"), (2, "bbbb")):
         _state(installs, key, tmp_path / "trees" / key, days=days)
     _state(installs, "cccc", tmp_path / "trees" / "cccc", days=10)
-    git_dir = tmp_path / "common" / "worktrees" / "cccc"
+    tree = tmp_path / "trees" / "cccc"
+    git_dir = tree / ".git" if layout == "main" else tmp_path / "trees" / "common" / "worktrees" / "cccc"
     git_dir.mkdir(parents=True)
     (git_dir / "index").write_bytes(b"")
     two_hours_ago = time.time() - 2 * 3600
     os.utime(git_dir / "index", (two_hours_ago, two_hours_ago))
-    (tmp_path / "trees" / "cccc" / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+    if layout != "main":
+        pointer = git_dir if layout == "absolute" else Path("..") / "common" / "worktrees" / "cccc"
+        (tree / ".git").write_text(f"gitdir: {pointer}\n", encoding="utf-8")
 
     assert _names(superseded_install_states(installs)) == ["bbbb"]
 

@@ -29,7 +29,8 @@ ones go; their checkout rebuilds its state on its next activation.
 
 Removal fails closed on anything a live process could hold: the install lock or the PM runtime's
 prepare lock, a dependency / PM runtime generation lease, or (Linux) a running process that
-executes from, maps a file of, names (command line, environment) or sits in the state dir. Leases
+executes from, maps a file of, names (command line, start-up environment) or sits in the state
+dir. Leases
 are kernel locks, so they expire with their holder: a lease file a dead process left behind is
 unlocked, pruned and never keeps a state. A state touched within the last hour is never
 superseded either: one being built may not hold its lock yet.
@@ -194,8 +195,9 @@ def _live_states(installs: Path) -> set[str] | None:
 
 def _states_held_by_processes(installs: Path) -> set[str] | None:
     """Names of the state dirs a running process executes from, maps a file of (a venv's
-    extension modules), names on its command line or in its environment (an activated shell, a
-    test runner between its children: ``PATH``, ``VIRTUAL_ENV``) or has as its working directory.
+    extension modules), names on its command line or in the environment it started with (a test
+    runner between its children, a shell launched with ``PATH`` / ``VIRTUAL_ENV`` into it) or has
+    as its working directory.
 
     Linux ``/proc`` only; elsewhere an empty set, and the leases alone protect. None when
     ``/proc`` is there but cannot be listed: every state then counts as held."""
@@ -203,7 +205,7 @@ def _states_held_by_processes(installs: Path) -> set[str] | None:
     if not (proc / "self" / "maps").is_file():
         return set()
     roots = sorted({str(installs), str(installs.resolve())})
-    pattern = re.compile("(?:" + "|".join(re.escape(r) for r in roots) + r")/([^/\s\x00]+)")
+    pattern = re.compile("(?:" + "|".join(re.escape(r) for r in roots) + r")/([^/\s\x00:=,]+)")
     try:
         pids = [entry.name for entry in os.scandir(proc) if entry.name.isdigit()]
     except OSError:
