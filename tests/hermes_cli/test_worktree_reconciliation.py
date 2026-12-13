@@ -515,3 +515,37 @@ def test_relevant_session_inventory_still_fails_closed(inventory, tmp_path, monk
     expected = "no such column" if failure == "schema" else "Inventory budget exhausted"
     assert any("consumer-inventory" in error and expected in error for error in value["errors"])
     assert all(t["action"] == "retain" for t in value["targets"])
+
+
+def test_consumer_budget_counts_stored_records_not_path_job_pairs(inventory, tmp_path, monkeypatch):
+    """A growing candidate root must not exhaust the consumer inventory. 400 paths x 50 jobs is 20000
+    comparisons, but only 50 stored job records and one session row are read."""
+    from tests.fixtures.storage_seed import seed_session
+
+    trees = inventory[1]
+    paths = []
+    for i in range(400):
+        (trees / f"wide-{i}").mkdir()
+        paths.append(str(trees / f"wide-{i}"))
+    home = Path(os.environ["HERMES_HOME"])
+    with open_persistence(profile_scope(home=home)) as store:
+        seed_session(store, "wide-session", "cli", cwd=paths[0])
+    jobs = [{"id": f"job-{i}", "enabled": True, "workdir": str(tmp_path / "elsewhere" / str(i))} for i in range(49)]
+    jobs.append({"id": "bound", "enabled": True, "workdir": str(Path(paths[-1]) / "pkg")})
+    (home / "cron").mkdir(exist_ok=True)
+    (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": jobs}))
+    budgets = []
+    real_budget = worktree_gc._InventoryBudget
+
+    def tracked(*args, **kwargs):
+        budgets.append(real_budget(*args, **kwargs))
+        return budgets[-1]
+
+    monkeypatch.setattr(worktree_gc, "_InventoryBudget", tracked)
+    # Raises on exhausted entries or the 5 s deadline (was ~7 s here with per-call Path.is_relative_to).
+    hits = worktree_gc._stored_consumers(paths)
+    assert any(r.startswith("session-binding:") for r in hits[paths[0]])
+    assert any(r.startswith("job-binding:") for r in hits[paths[-1]])
+    assert any(r.startswith("session-job-binding:") for r in hits[paths[-1]])
+    assert all(hits[p] == [] for p in paths[1:-1])
+    assert budgets[0].entries < 1000
