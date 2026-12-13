@@ -854,7 +854,7 @@ class TestDefaultInteractionDispatch:
 
         resolve_calls = []
 
-        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None, answered_by=None):
             resolve_calls.append((session_key, choice, resolve_all))
             return 1
 
@@ -883,7 +883,7 @@ class TestDefaultInteractionDispatch:
         adapter = self._make_adapter()
         resolve_calls = []
 
-        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None, answered_by=None):
             resolve_calls.append((session_key, choice, resolve_all))
             return 1
 
@@ -975,7 +975,7 @@ class TestProfileNamespaceApprovalAuthz:
 
         resolve_calls = []
 
-        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None, answered_by=None):
             resolve_calls.append((session_key, choice, resolve_all))
             return 1
 
@@ -1003,7 +1003,7 @@ class TestProfileNamespaceApprovalAuthz:
 
         resolve_calls = []
 
-        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None, answered_by=None):
             resolve_calls.append((session_key, choice, resolve_all))
             return 1
 
@@ -1031,7 +1031,7 @@ class TestProfileNamespaceApprovalAuthz:
 
         resolve_calls = []
 
-        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None, answered_by=None):
             resolve_calls.append((session_key, choice, resolve_all))
             return 1
 

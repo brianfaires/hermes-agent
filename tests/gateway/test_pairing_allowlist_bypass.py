@@ -457,7 +457,8 @@ async def test_matrix_pairing_revoke_denies_live_message_and_approval_without_re
 
     before_prompt, before_resolve = await react("$before", "$reaction-before")
     assert before_prompt.resolved is True
-    before_resolve.assert_called_once_with("session-$before", "once", request_id="req-$before")
+    before_resolve.assert_called_once_with(
+        "session-$before", "once", request_id="req-$before", answered_by=user_id)
 
     assert store.revoke("matrix", user_id) is True
     assert store.is_approved("matrix", user_id) is False
