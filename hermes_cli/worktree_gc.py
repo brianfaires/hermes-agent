@@ -690,7 +690,7 @@ def _read_board(path: Path, records: dict[str, Checkout]) -> dict:
                       "worker_pid", "claim_lock", "current_run_id"},
             "task_comments": {"id", "task_id", "body"},
             "task_events": {"id", "task_id", "kind", "payload"},
-            "task_runs": {"id", "task_id", "status", "ended_at", "worker_pid", "summary", "metadata"},
+            "task_runs": {"id", "task_id", "status", "outcome", "ended_at", "worker_pid", "summary", "metadata"},
         }
         schema = _bounded_rows(conn, "SELECT type,name,tbl_name,sql FROM sqlite_schema "
                                "WHERE tbl_name IN (SELECT value FROM json_each(?)) ORDER BY type,name",
@@ -768,6 +768,24 @@ def _superseded(board: dict, task: dict, mark: _DispositionMark | None) -> bool:
     return max(times) <= mark.created_at if same_board else max(times) < mark.created_at
 
 
+_ENDED_RUN_STATUSES = frozenset({
+    "done", "completed", "blocked", "crashed", "timed_out", "failed", "released",
+    "reclaimed", "review", "review_requested", "scheduled", "gave_up", "cancelled",
+    "spawn_failed", "todo", "rate_limited",
+})
+
+
+def _run_ended(run: dict) -> bool:
+    """An ended run with a known terminal shape; anything else holds (fail closed).
+
+    ``request_changes`` stamps the closed review run with the task's landing status
+    (``ready`` or ``todo``), so its outcome, not its status, says the run ended.
+    """
+    if run["ended_at"] is None:
+        return False
+    return run["status"] in _ENDED_RUN_STATUSES or run["outcome"] == "changes_requested"
+
+
 def _live_run_reasons(task: dict, runs: list[dict], label: str) -> list[str]:
     reasons = []
     if any(task.get(key) for key in ("worker_pid", "claim_lock", "current_run_id")):
@@ -775,11 +793,7 @@ def _live_run_reasons(task: dict, runs: list[dict], label: str) -> list[str]:
     for run in runs:
         if run["task_id"] != task["id"]:
             continue
-        if run["ended_at"] is None or run["status"] not in {
-            "done", "completed", "blocked", "crashed", "timed_out", "failed", "released",
-            "reclaimed", "review", "review_requested", "scheduled", "gave_up", "cancelled",
-            "spawn_failed", "todo", "rate_limited",
-        }:
+        if not _run_ended(run):
             reasons.append(f"active-or-unknown-run:{label}")
         if run.get("worker_pid") and psutil.pid_exists(int(run["worker_pid"])):
             reasons.append(f"recorded-worker-live-or-reused:{label}")

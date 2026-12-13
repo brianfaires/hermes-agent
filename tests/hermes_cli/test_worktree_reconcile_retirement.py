@@ -234,6 +234,35 @@ def test_a_rate_limited_run_that_ended_does_not_hold_the_checkout(inventory, tmp
     assert target["action"] == ("retain" if held else "trash-checkout"), target["reasons"]
 
 
+@pytest.mark.parametrize("reopened,held", [(False, False), (True, True)])
+def test_a_review_that_requested_changes_does_not_hold_the_checkout(
+    inventory, tmp_path, monkeypatch, capsys, reopened, held,
+):
+    """Live repro: ``request_changes`` closes the review run with the task's landing status
+    (``ready``), so a finished card whose history carries a changes-requested review kept its
+    checkout forever. An ended review run releases it; the same row left open still holds."""
+    _repo, _trees, checkout, conn, owner = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    assert kb.assign_task(conn, owner, "builder")
+    implementation = kb.claim_task(conn, owner, claimer="builder:1")
+    assert implementation is not None
+    assert kb.request_review(conn, owner, summary="ready", reviewer="reviewer",
+                             expected_run_id=implementation.current_run_id)
+    review = kb.claim_review_task(conn, owner, claimer="reviewer:1")
+    assert review is not None
+    assert kb.request_changes(conn, owner, reason="Add a regression",
+                              expected_run_id=review.current_run_id) == (True, "builder")
+    changes = next(r for r in kb.list_runs(conn, owner) if r.outcome == "changes_requested")
+    assert (changes.status, changes.ended_at is not None) == ("ready", True)
+    request_retirement(inventory)
+    if reopened:
+        conn.execute("UPDATE task_runs SET ended_at = NULL WHERE id = ?", (changes.id,))
+        conn.commit()
+    target = target_for(saved_report(inventory, tmp_path / f"changes-{reopened}.json", capsys), checkout)
+    assert any(r.startswith("active-or-unknown-run:") for r in target["reasons"]) == held
+    assert target["action"] == ("retain" if held else "trash-checkout"), target["reasons"]
+
+
 @pytest.mark.parametrize("source,bound", [("kanban", False), ("subagent", False), ("cli", True)])
 def test_ended_worker_sessions_do_not_bind_the_checkout(inventory, tmp_path, monkeypatch, capsys, source, bound):
     from persistence_assembly import open_persistence, profile_scope
