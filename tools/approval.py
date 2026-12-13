@@ -149,12 +149,14 @@ def unregister_gateway_notify(session_key: str) -> None:
 def resolve_gateway_approval(session_key: str, choice: str,
                              resolve_all: bool = False,
                              reason: Optional[str] = None,
-                             request_id: Optional[str] = None) -> int:
+                             request_id: Optional[str] = None,
+                             answered_by: Any = None) -> int:
     """Unblock waiting agent thread(s) from the gateway's /approve or /deny handler.
 
     *resolve_all* resolves every pending approval (``/approve all``); otherwise the oldest
     (FIFO) or the one matching *request_id*. *reason* is the ``/deny <reason>`` free text,
-    relayed to the agent in the BLOCKED message. Returns the number resolved.
+    relayed to the agent in the BLOCKED message. *answered_by* is the answerer's chat id when
+    the caller checked it (recorded on the entry for audit). Returns the number resolved.
     """
     # Canonicalize where the answer is stored, not only in ``grant``: coalesced followers
     # (``choice == "once"`` covers only the leader) and the protected-write and elicitation
@@ -184,6 +186,8 @@ def resolve_gateway_approval(session_key: str, choice: str,
             entry.result = choice
             if reason:
                 entry.reason = reason
+            if answered_by is not None and str(answered_by).strip():
+                entry.answered_by = str(answered_by)
             entry.event.set()
     return len(targets)
 
@@ -227,13 +231,15 @@ def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Opt
         target = _entry_for_request(session_key, request_id)
         if target is not None and choice != "deny" and target.card_deny_only:
             return 0
+        if target is not None and choice != "deny" and actor_id is None and target.authority.get("human_only"):
+            return 0  # a human-only prompt (locked-skill edit) is approved only by a checked answerer
         if target is not None and actor_id is not None:
             from gateway.approval_actor import may_answer
             from gateway.approval_actor import approval_commands
             if not may_answer(target.authority, actor_id, admin_ids, extra, approval_commands(choice),
                               admitted=admitted):
                 return 0
-        return resolve_gateway_approval(session_key, choice, request_id=request_id)
+        return resolve_gateway_approval(session_key, choice, request_id=request_id, answered_by=actor_id)
 
 
 def withdraw_gateway_approval(session_key: str, request_id: str, cause: str) -> bool:
