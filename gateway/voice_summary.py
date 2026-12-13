@@ -91,6 +91,18 @@ async def summary_command(runner, event, args: str) -> str:
     return f'Spoken summaries: {"on" if enabled else "off"} (session-only).'
 
 
+def summary_replaces_auto_tts(runner, session_key, session_id=None) -> bool:
+    """With spoken summaries on, the summary is a reply's only audio: every automatic full read
+    (runner voice reply, adapter voice-note reply, streaming TTS) stands down for the conversation.
+    ``session_id`` defaults to the route's current one. An explicit read-aloud request arrives as
+    the agent's own text_to_speech media and is not gated."""
+    store = getattr(runner, 'session_store', None)
+    if store is None or not session_key:
+        return False
+    session_id = session_id or store.peek_session_id(session_key)
+    return bool(session_id) and store.voice_summary_enabled(session_key, session_id) is True
+
+
 @dataclass
 class SummaryTurn:
     """Identity captured before turn work; a best-effort attempt belongs to this turn alone."""
