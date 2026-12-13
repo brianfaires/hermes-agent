@@ -479,6 +479,9 @@ DEFAULT_CONFIG = {
         # removed first. Live, young and Kanban trees are never counted or touched. 0 = off.
         "max_total_gb": 0,
         "install_state_retention_days": 14,  # installs/<key> of a missing checkout, unused this long, goes; 0 = never
+        # installs/<key> of existing checkouts: besides the live install, keep this many most recently
+        # used idle ones; older idle ones go (trashed where gio exists) and rebuild on next use. 0 = off.
+        "install_state_keep_recent": 2,
     },
     # Filesystem checkpoints: snapshot the working directory once per turn (on the first
     # write_file/patch call); restore with /rollback. Opt-in via `hermes chat --checkpoints` or
