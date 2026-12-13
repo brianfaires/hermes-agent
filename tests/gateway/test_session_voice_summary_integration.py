@@ -862,7 +862,8 @@ def _build_integration_lane(tmp_path, monkeypatch, diagnostics):
     import run_agent
 
     trace = []
-    state = SimpleNamespace(calls=[], turns=[], gate=None, model_started=threading.Event(), reply='Same answer.')
+    state = SimpleNamespace(calls=[], turns=[], gate=None, model_started=threading.Event(), reply='Same answer.',
+                            compressed_into=None)
     diagnostics.state = state
     adapter = SyntheticTransport(trace, tmp_path)
     adapter.diagnostics = diagnostics
@@ -887,6 +888,8 @@ def _build_integration_lane(tmp_path, monkeypatch, diagnostics):
             state.model_started.set()
             if state.gate is not None:
                 assert state.gate.wait(15), 'synthetic model gate timed out'
+            if state.compressed_into:  # compression moves the agent onto a child session
+                self.session_id = state.compressed_into
             async def callback():
                 diagnostics.record('phase=owned-callback')
                 trace.append(('callback', user_message))
@@ -1089,3 +1092,33 @@ async def test_summary_stands_in_for_streaming_tts(integration_lane, monkeypatch
     finally:
         execution_result.reset(token)
     assert opened == ([] if summaries else [lane.source.chat_id])
+
+
+@pytest.mark.asyncio
+@preserve_failure
+async def test_reply_no_summary_speaks_keeps_its_full_read(integration_lane, monkeypatch):
+    """Compression moving the conversation to a new session id mid-turn drops that turn's summary,
+    which is bound to the id it started under; the reply then keeps its full read rather than going
+    silent under voice mode ``all``."""
+    lane = integration_lane
+    lane.state.compressed_into = 'compressed-child'
+    lane.runner._voice_mode[lane.runner._voice_key_for_source(lane.source)] = 'all'
+    lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, True)
+    full_reads = []
+
+    def text_to_speech_tool(text, output_path=None, **kwargs):
+        full_reads.append(text)
+        Path(output_path).write_bytes(b'synthetic-not-audio')
+        return json.dumps({'success': True, 'file_path': output_path})
+
+    monkeypatch.setattr('tools.tts_tool.text_to_speech_tool', text_to_speech_tool)
+    captured = {}
+    token = execution_result.set(captured)
+    try:
+        event = MessageEvent(text='synthetic request', source=lane.source, message_id='compressed-inbound')
+        await asyncio.wait_for(lane.adapter._process_message_background(event, lane.entry.session_key), 30)
+    finally:
+        execution_result.reset(token)
+    assert lane.runner.session_store.peek_session_id(lane.entry.session_key) == 'compressed-child'
+    assert full_reads == [lane.state.reply]
+    assert len(lane.adapter.audio) == 1 and not lane.adapter.synthesis

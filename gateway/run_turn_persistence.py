@@ -800,14 +800,19 @@ class GatewayTurnPersistenceMixin:
 
         adapter = self._delivery_adapter_for(source)
         # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio
-        # or this reply's spoken summary is its audio (a failed or interrupted turn arms none).
+        # or this reply's spoken summary is its audio: a streamed final's summary already ran; a sent
+        # final's runs when armed (a failed or interrupted turn arms none).
         _streaming_tts_done = adapter is not None and bool(
             getattr(adapter, "_streaming_tts_turn_completed", lambda *_a, **_k: False)(session_key, run_generation)
         )
-        if not _streaming_tts_done and self._should_send_voice_reply(
+        if agent_result.get("already_sent"):
+            _summary_audio = getattr(summary_turn, "attempted", False) is True
+        else:
+            _summary_audio = not (agent_result.get("failed") or agent_result.get("interrupted")) \
+                and summary_replaces_auto_tts(self, summary_turn)
+        if not _streaming_tts_done and not _summary_audio and self._should_send_voice_reply(
             event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),
-        ) and (agent_result.get("failed") or agent_result.get("interrupted")
-               or not summary_replaces_auto_tts(self, summary_turn)):
+        ):
             await self._send_voice_reply(event, response)
 
         # Streamed responses still need MEDIA: files delivered (chunks carry the tags verbatim). Never
