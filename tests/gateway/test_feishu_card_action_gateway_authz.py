@@ -9,7 +9,7 @@ import asyncio
 import importlib.util
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -176,7 +176,7 @@ class TestNoFeishuAllowlist:
                 1, "once", "Alice", open_id="ou_x", chat_id="oc_group", user_id="u_tenant",
             )
 
-        resolve.assert_called_once_with("sess-1", "once", request_id="req-1")
+        resolve.assert_called_once_with("sess-1", "once", request_id="req-1", answered_by=ANY)
 
     @pytest.mark.asyncio
     async def test_non_approval_card_action_still_routes(self):
@@ -263,7 +263,7 @@ class TestFeishuAllowlistMatchesEveryOperatorId:
         with patch("tools.approval.resolve_gateway_approval", return_value=1) as resolve:
             await adapter._resolve_approval(1, "once", "Alice", open_id="ou_x", chat_id="oc_group", **click_ids)
 
-        resolve.assert_called_once_with("sess-1", "once", request_id="req-1")
+        resolve.assert_called_once_with("sess-1", "once", request_id="req-1", answered_by=ANY)
 
     @pytest.mark.asyncio
     async def test_update_prompt_recheck_matches_tenant_user_id(self, tmp_path, monkeypatch):
@@ -360,7 +360,7 @@ class TestCachedChatTypeResolution:
         with patch("tools.approval.resolve_gateway_approval", return_value=1) as settle:
             if admitted:
                 asyncio.run(submit.call_args.args[0])
-                settle.assert_called_once_with("sess-1", "once", request_id="req-1")
+                settle.assert_called_once_with("sess-1", "once", request_id="req-1", answered_by=ANY)
             else:
                 settle.assert_not_called()
         assert (1 in adapter._approval_state) is not admitted
