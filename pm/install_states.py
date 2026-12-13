@@ -24,13 +24,15 @@ its state. One unused for longer is rebuilt by ``hermes pm repair`` / the next a
 **Superseded states.** Checkouts that still exist pile up too: every tree a worktree campaign
 leaves behind keeps its own full environment. Besides the live install (the checkout this process
 runs from) only the ``worktrees.install_state_keep_recent`` most recently used idle states are
-kept; older idle ones go, and their checkout rebuilds its state on its next activation.
+kept -- used meaning synced, launched, or the tree's git index or HEAD written -- and older idle
+ones go; their checkout rebuilds its state on its next activation.
 
-Removal fails closed on anything a live process could hold: the install lock, a dependency / PM
-runtime generation lease, or (Linux) a running process that executes from, maps a file of, names
-or sits in the state dir. Leases are kernel locks, so they expire with their holder: a lease file
-a dead process left behind is unlocked, pruned and never keeps a state. A state touched within
-the last hour is never superseded either: one being built may not hold its lock yet.
+Removal fails closed on anything a live process could hold: the install lock or the PM runtime's
+prepare lock, a dependency / PM runtime generation lease, or (Linux) a running process that
+executes from, maps a file of, names (command line, environment) or sits in the state dir. Leases
+are kernel locks, so they expire with their holder: a lease file a dead process left behind is
+unlocked, pruned and never keeps a state. A state touched within the last hour is never
+superseded either: one being built may not hold its lock yet.
 
 Removal moves the state to the trash with ``gio trash`` where gio exists, so a wrong call can be
 undone and the space comes back when the trash is emptied; elsewhere the state is deleted.
@@ -81,10 +83,41 @@ def _last_used(state: Path) -> float:
     return max(mtimes)
 
 
+def _checkout(state: Path) -> Path | None:
+    """The checkout *state* records (``inputs/.project-root``), when it still exists."""
+    try:
+        root = (state / "inputs" / ".project-root").read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        return None
+    return Path(root) if root and Path(root).is_dir() else None
+
+
+def _git_activity(checkout: Path) -> float:
+    """When git last wrote the checkout's index or HEAD (a commit, an add, a status refresh, a
+    switch): use of the tree that no dependency sync or launch records, such as a test run."""
+    dot_git = checkout / ".git"
+    git_dir = dot_git
+    with contextlib.suppress(OSError, ValueError):
+        if dot_git.is_file():  # a linked worktree: "gitdir: <common>/worktrees/<name>"
+            text = dot_git.read_text(encoding="utf-8-sig").strip()
+            git_dir = (checkout / text.removeprefix("gitdir:").strip()).resolve()
+    mtimes = [0.0]
+    for name in ("index", "HEAD"):
+        with contextlib.suppress(OSError):
+            mtimes.append((git_dir / name).stat().st_mtime)
+    return max(mtimes)
+
+
+def _recency(state: Path) -> float:
+    """What ranks an existing checkout's state: its last sync or launch, or git use of the tree."""
+    checkout = _checkout(state)
+    return max(_last_used(state), _git_activity(checkout) if checkout else 0.0)
+
+
 def _recently_touched(state: Path) -> bool:
     """Used, or one of its top-level entries changed, within the idle grace. Not the dir itself
     or its locks: taking the install lock creates them, and a part-way removal moves the dir."""
-    mtimes = [_last_used(state)]
+    mtimes = [_recency(state)]
     with contextlib.suppress(OSError):
         for path in state.iterdir():
             if path.name not in _LOCK_ENTRIES:
@@ -161,7 +194,8 @@ def _live_states(installs: Path) -> set[str] | None:
 
 def _states_held_by_processes(installs: Path) -> set[str] | None:
     """Names of the state dirs a running process executes from, maps a file of (a venv's
-    extension modules), names on its command line or has as its working directory.
+    extension modules), names on its command line or in its environment (an activated shell, a
+    test runner between its children: ``PATH``, ``VIRTUAL_ENV``) or has as its working directory.
 
     Linux ``/proc`` only; elsewhere an empty set, and the leases alone protect. None when
     ``/proc`` is there but cannot be listed: every state then counts as held."""
@@ -180,7 +214,7 @@ def _states_held_by_processes(installs: Path) -> set[str] | None:
         for link in ("exe", "cwd"):
             with contextlib.suppress(OSError):
                 texts.append(os.readlink(proc / pid / link))
-        for name in ("cmdline", "maps"):
+        for name in ("cmdline", "environ", "maps"):
             with contextlib.suppress(OSError):
                 texts.append((proc / pid / name).read_bytes().decode("utf-8", "replace").replace("\0", " "))
         for text in texts:
@@ -192,9 +226,11 @@ def superseded_install_states(installs: Path, *, exclude: Iterable[Path] = ()) -
     """Idle state dirs beyond the live one and the ``install_state_keep_recent`` (default 2)
     most recently used others; *exclude* (the orphans a pass removes first) is left out.
 
-    Read-only. A state a live process holds or that was touched within the idle grace is never
-    listed and never counts toward the ones kept; one whose install lock or lease is held is
-    skipped at removal (probing a lease prunes its dead files, so listing does not)."""
+    Only states of checkouts that still exist: one whose checkout is missing is the orphan
+    collector's, which keeps it while it may sit behind a mount boundary. Read-only. A state a
+    live process holds or that was touched within the idle grace is never listed and never counts
+    toward the ones kept; one whose install lock or lease is held is skipped at removal (probing
+    a lease prunes its dead files, so listing does not)."""
     if not installs.is_dir():
         return []
     keep = _keep_recent(installs.parent)
@@ -207,23 +243,29 @@ def superseded_install_states(installs: Path, *, exclude: Iterable[Path] = ()) -
     skip = live | by_processes | {Path(p).name for p in exclude}
     idle = [state for state in installs.iterdir()
             if state.name not in skip and state.is_dir() and not state.is_symlink()
-            and not _recently_touched(state)]
-    idle.sort(key=_last_used, reverse=True)
+            and _checkout(state) is not None and not _recently_touched(state)]
+    idle.sort(key=_recency, reverse=True)
     return sorted(idle[keep:])
 
 
 @contextlib.contextmanager
 def _install_lock(state: Path):
-    """Hold the state's install lock (``runtime_lock``'s) without waiting: yields False while
-    another process holds it, or when it cannot even be opened."""
+    """Hold the state's install lock (``runtime_lock``'s) and, where it has a PM runtime, that
+    runtime's prepare lock (PM runtime leases are taken under it, not the install lock) without
+    waiting: yields False while another process holds either, or one cannot even be opened."""
     from hermes_cli.runtime_state import install_lock_paths
     from pm.filesystem import moved_lock
 
+    locks = [install_lock_paths(state)]
+    if (state / "pm-runtime").is_dir():  # pm.runtime._prepare_lock
+        locks.append((state / "pm-runtime" / ".prepare.lock", state / "locks" / "prepare.lock"))
     with contextlib.ExitStack() as stack:
-        try:
-            held = stack.enter_context(moved_lock(*install_lock_paths(state), timeout=0))
-        except OSError:
-            held = False
+        held = True
+        for old, new in locks:
+            try:
+                held = held and stack.enter_context(moved_lock(old, new, timeout=0))
+            except OSError:
+                held = False
         yield held
 
 
@@ -297,18 +339,24 @@ def _trash(state: Path, command: list[str]) -> bool:
     return (now.st_dev, now.st_ino) != (before.st_dev, before.st_ino)
 
 
+def _held_by_a_process(state: Path) -> bool:
+    held = _states_held_by_processes(state.parent)
+    return held is None or state.name in held
+
+
 def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool]) -> list[Path]:
     """Remove each unheld candidate that is still eligible; returns what was removed.
 
     Each candidate is re-checked under its install lock right before removal: removing a large
     state takes long enough for another state to be synced or launched (lease taken and
-    released) since the candidates were listed, and that use must keep it."""
+    released), or a test run started on it, since the candidates were listed, and that use must
+    keep it."""
     trash = _trash_command()
     removed: list[Path] = []
     for state in candidates:
         emptied = trashed = False
         with _install_lock(state) as locked:
-            if not locked or not still_eligible(state) or _leased(state):
+            if not locked or not still_eligible(state) or _leased(state) or _held_by_a_process(state):
                 logger.debug("install state %s is held or back in use; skipped", state.name)
                 continue
             if trash:
@@ -352,9 +400,9 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
 
 def collect_superseded_install_states(installs: Path) -> list[Path]:
     """Remove the superseded state dirs (:func:`superseded_install_states`); returns them.
-    One synced or launched since it was listed is kept."""
-    listed = {state: _last_used(state) for state in superseded_install_states(installs)}
-    return _collect(sorted(listed), lambda state: state.is_dir() and _last_used(state) <= listed[state])
+    One synced, launched or used through git since it was listed is kept."""
+    listed = {state: _recency(state) for state in superseded_install_states(installs)}
+    return _collect(sorted(listed), lambda state: state.is_dir() and _recency(state) <= listed[state])
 
 
 def collect_install_states(installs: Path) -> list[Path]:

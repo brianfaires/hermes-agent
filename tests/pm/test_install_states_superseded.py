@@ -115,6 +115,80 @@ def test_state_a_running_process_uses_is_kept(tmp_path, installs):
     assert collect_superseded_install_states(installs) == [used]
 
 
+@pytest.mark.skipif(not Path("/proc/self/maps").is_file(), reason="process scan reads Linux /proc")
+def test_state_reached_only_through_a_process_environment_is_kept(tmp_path, installs):
+    """An activated shell or a test runner between its children maps nothing from the state: it
+    reaches it through PATH / VIRTUAL_ENV only."""
+    for days, key in ((1, "aaaa"), (2, "bbbb")):
+        _state(installs, key, tmp_path / "trees" / key, days=days)
+    used = _state(installs, "cccc", tmp_path / "trees" / "cccc", days=10)
+    env = {**os.environ, "VIRTUAL_ENV": str(used / "test-environment" / "gen" / "venv")}
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                             cwd=tmp_path, env=env, stdin=subprocess.PIPE)
+    try:
+        assert collect_superseded_install_states(installs) == [] and used.is_dir()
+    finally:
+        child.communicate(b"")
+    assert collect_superseded_install_states(installs) == [used]
+
+
+def test_process_starting_on_a_listed_state_keeps_it(tmp_path, installs, monkeypatch):
+    for days, key in ((1, "aaaa"), (2, "bbbb")):
+        _state(installs, key, tmp_path / "trees" / key, days=days)
+    started = _state(installs, "cccc", tmp_path / "trees" / "cccc", days=10)
+    idle = _state(installs, "dddd", tmp_path / "trees" / "dddd", days=11)
+    listed = superseded_install_states(installs)
+    assert listed == [started, idle]
+    monkeypatch.setattr(install_states, "superseded_install_states", lambda installs: listed)
+    monkeypatch.setattr(install_states, "_states_held_by_processes", lambda installs: {"cccc"})
+    assert collect_superseded_install_states(installs) == [idle]
+    assert started.is_dir()
+
+
+def test_held_pm_runtime_prepare_lock_keeps_a_state(tmp_path, installs):
+    """PM runtime leases are taken under the runtime's prepare lock, not the install lock."""
+    for days, key in ((1, "aaaa"), (2, "bbbb")):
+        _state(installs, key, tmp_path / "trees" / key, days=days)
+    preparing = _state(installs, "cccc", tmp_path / "trees" / "cccc", days=10)
+    (preparing / "pm-runtime").mkdir()
+    fd = os.open(preparing / "pm-runtime" / ".prepare.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    assert lock_fd(fd, wait=False)
+    _age(preparing, 10)
+    try:
+        assert collect_superseded_install_states(installs) == [] and preparing.is_dir()
+    finally:
+        os.close(fd)
+    assert collect_superseded_install_states(installs) == [preparing]
+
+
+def test_state_of_a_missing_checkout_is_left_to_the_orphan_collector(tmp_path, installs):
+    """A checkout this process cannot see may sit behind a mount boundary: the orphan collector
+    keeps its state for the retention period, so the superseded one must not take it sooner."""
+    for days, key in ((1, "aaaa"), (2, "bbbb")):
+        _state(installs, key, tmp_path / "trees" / key, days=days)
+    unseen = _state(installs, "cccc", tmp_path / "unmounted" / "checkout", days=5)
+    shutil.rmtree(tmp_path / "unmounted")
+    _age(unseen, 5)
+    assert collect_install_states(installs) == []
+    assert unseen.is_dir()
+
+
+def test_git_use_of_a_tree_counts_as_recent_use(tmp_path, installs):
+    """A worktree whose tests run from its existing state records no sync or launch; its git
+    index moving (commits, adds, status refreshes) still marks it as in use."""
+    for days, key in ((1, "aaaa"), (2, "bbbb")):
+        _state(installs, key, tmp_path / "trees" / key, days=days)
+    _state(installs, "cccc", tmp_path / "trees" / "cccc", days=10)
+    git_dir = tmp_path / "common" / "worktrees" / "cccc"
+    git_dir.mkdir(parents=True)
+    (git_dir / "index").write_bytes(b"")
+    two_hours_ago = time.time() - 2 * 3600
+    os.utime(git_dir / "index", (two_hours_ago, two_hours_ago))
+    (tmp_path / "trees" / "cccc" / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+
+    assert _names(superseded_install_states(installs)) == ["bbbb"]
+
+
 def test_state_synced_after_listing_is_kept(tmp_path, installs, monkeypatch):
     for days, key in ((1, "aaaa"), (2, "bbbb")):
         _state(installs, key, tmp_path / "trees" / key, days=days)
