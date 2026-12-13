@@ -1005,8 +1005,26 @@ def _process_consumers(paths: list[str]) -> dict[str, list[str]]:
 
 
 
-def _job_consumes(jobs: list[dict], path: str, chats, budget: _InventoryBudget) -> bool:
+def _parts(location) -> tuple[str, ...]:
+    """Lexical components for prefix matching; equivalent to Path.is_relative_to but computed once.
+
+    Path.is_relative_to walks .parents on every call, which made path x record matching
+    dominate the inventory's time budget on wide candidate roots.
+    """
+    return tuple(os.path.normcase(part) for part in Path(location).parts)
+
+
+def _within(location: tuple[str, ...], path: tuple[str, ...]) -> bool:
+    return location[:len(path)] == path
+
+
+def _active_jobs(jobs: list, budget: _InventoryBudget) -> list[tuple[tuple[str, ...] | None, str | None]]:
+    """Read each stored job record once; the budget counts records read, not path comparisons.
+
+    Returns (workdir parts, local chat id) for runnable jobs only.
+    """
     from cron.jobs import is_job_runnable, is_terminal_job
+    active = []
     for job in jobs:
         budget.charge()
         if not isinstance(job, dict):
@@ -1015,11 +1033,16 @@ def _job_consumes(jobs: list[dict], path: str, chats, budget: _InventoryBudget) 
             continue
         origin = job.get("origin") or {}
         workdir = job.get("workdir")
-        if ((workdir and Path(workdir).is_relative_to(path))
-                or (str(origin.get("platform", "")).lower() == "local"
-                    and str(origin.get("chat_id", "")) in chats)):
-            return True
-    return False
+        local = str(origin.get("platform", "")).lower() == "local"
+        active.append((_parts(workdir) if workdir else None,
+                       str(origin.get("chat_id", "")) if local else None))
+    return active
+
+
+def _job_consumes(jobs, path: tuple[str, ...], chats) -> bool:
+    """In-memory match over already-read runnable jobs (see _active_jobs)."""
+    return any((workdir is not None and _within(workdir, path)) or (chat is not None and chat in chats)
+               for workdir, chat in jobs)
 
 def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, jobs: list[dict]) -> dict[str, list[str]]:
     # Share the native maintenance predicates, but bypass empty-on-error compatibility helpers.
@@ -1051,30 +1074,35 @@ def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, job
             "SELECT state, record_json FROM resumable_subagents WHERE pinned=1 "
             "AND state IN ('resumable','superseded','running','claimed') "
             "AND (expires_at IS NULL OR expires_at > ?) LIMIT 10001", budget, (time.time(),))
+        # Resolve each delegate's locations once (one repository discovery per baseline root),
+        # then match every path in memory: budget charges follow records read, not paths x records.
+        delegate_locations = []
+        for row in delegates:
+            document = json.loads(row["record_json"])
+            if not isinstance(document, dict):
+                raise ValueError(f"Unknown delegate record: {db}")
+            locations = list(document.get("pin_paths") or ())
+            if row["state"] in {"running", "claimed"}:
+                locations.extend([document.get("cwd"), document.get("start_cwd"),
+                                  (document.get("worktree") or {}).get("path")])
+                # A running child can create a checkout after its baseline was taken.
+                # Unknown repository discovery retains rather than using empty-on-error helpers.
+                baselines = dict(document.get("repo_baselines") or {})
+                start = document.get("start_cwd") or document.get("cwd")
+                if start and document.get("worktrees_at_start"):
+                    baselines[start] = document["worktrees_at_start"]
+                for root, baseline in baselines.items():
+                    budget.charge()
+                    locations.extend(p for p in registered_checkouts(Path(root)) if p not in baseline)
+            delegate_locations.append([_parts(p) for p in locations if p])
         for path in paths:
-            budget.charge()
+            parts = _parts(path)
             if path in bound:
                 hits[path].append(f"session-binding:{db}")
-            if _job_consumes(jobs, path, () if path in served else chats[path], budget):
+            if _job_consumes(jobs, parts, () if path in served else chats[path]):
                 hits[path].append(f"session-job-binding:{db}")
-            for row in delegates:
-                document = json.loads(row["record_json"])
-                if not isinstance(document, dict):
-                    raise ValueError(f"Unknown delegate record: {db}")
-                locations = list(document.get("pin_paths") or ())
-                if row["state"] in {"running", "claimed"}:
-                    locations.extend([document.get("cwd"), document.get("start_cwd"),
-                                      (document.get("worktree") or {}).get("path")])
-                    # A running child can create a checkout after its baseline was taken.
-                    # Unknown repository discovery retains rather than using empty-on-error helpers.
-                    baselines = dict(document.get("repo_baselines") or {})
-                    start = document.get("start_cwd") or document.get("cwd")
-                    if start and document.get("worktrees_at_start"):
-                        baselines[start] = document["worktrees_at_start"]
-                    for root, baseline in baselines.items():
-                        budget.charge()
-                        locations.extend(p for p in registered_checkouts(Path(root)) if p not in baseline)
-                if any(p and Path(p).is_relative_to(path) for p in locations):
+            for locations in delegate_locations:
+                if any(_within(p, parts) for p in locations):
                     hits[path].append(f"delegate-binding:{db}")
     return hits
 
@@ -1103,6 +1131,8 @@ def _install_metadata(home: Path, budget: _InventoryBudget):
 def _stored_consumers(paths: list[str]) -> dict[str, list[str]]:
     """Bounded authoritative session/delegate bindings and install/launcher metadata."""
     from hermes_constants import get_default_hermes_root, get_hermes_home
+    # Load the job predicates before the deadline starts: it bounds store reads, not cold imports.
+    import cron.jobs
     budget = _InventoryBudget()
     homes = {get_default_hermes_root(), get_hermes_home()}
     profiles = get_default_hermes_root() / "profiles"
@@ -1124,8 +1154,9 @@ def _stored_consumers(paths: list[str]) -> dict[str, list[str]]:
             jobs = value.get("jobs") if isinstance(value, dict) else value
             if not isinstance(jobs, list):
                 raise ValueError(f"Unknown scheduled-job store: {jobs_file}")
+            jobs = _active_jobs(jobs, budget)
         for path in paths:
-            if _job_consumes(jobs, path, (), budget):
+            if _job_consumes(jobs, _parts(path), ()):
                 hits[path].append(f"job-binding:{jobs_file}")
         db = home / "state.db"
         if _path_present(db):
