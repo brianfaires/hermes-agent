@@ -1106,7 +1106,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     def _run_agent_start_streaming_tts(
         self, source: SessionSource, message_type: Optional[str],
         _status_thread_metadata: Optional[dict[str, Any]], streaming_tts_consumer_holder: list,
-        session_key: Optional[str] = None, session_id: Optional[str] = None,
     ) -> None:
         """Start the streaming-TTS consumer for a voice-input turn on an auto-TTS chat.
 
@@ -1118,7 +1117,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _stts_adapter = self._delivery_adapter_for(source)
         _is_voice_input = str(getattr(message_type, "value", message_type) or "").lower() == "voice"
         if (_stts_adapter is None or not _is_voice_input or not _stts_adapter._should_auto_tts_for_chat(source.chat_id)
-                or summary_replaces_auto_tts(self, session_key, session_id)):
+                or summary_replaces_auto_tts(self, current_summary_turn())):
             return
         try:
             from gateway.streaming_tts_consumer import StreamingTTSConsumer
@@ -2139,7 +2138,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if not (scheduled_heartbeat or turn_ctx.mute_notification_reply):
             self._run_agent_start_streaming_tts(
                 source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
-                session_key=session_key, session_id=session_id,
             )
 
         # Progress sender drains BOTH tool-progress lines and thinking bubbles (needs_progress_queue).

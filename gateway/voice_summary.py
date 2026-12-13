@@ -91,18 +91,6 @@ async def summary_command(runner, event, args: str) -> str:
     return f'Spoken summaries: {"on" if enabled else "off"} (session-only).'
 
 
-def summary_replaces_auto_tts(runner, session_key, session_id=None) -> bool:
-    """With spoken summaries on, the summary is a reply's only audio: every automatic full read
-    (runner voice reply, adapter voice-note reply, streaming TTS) stands down for the conversation.
-    ``session_id`` defaults to the route's current one. An explicit read-aloud request arrives as
-    the agent's own text_to_speech media and is not gated."""
-    store = getattr(runner, 'session_store', None)
-    if store is None or not session_key:
-        return False
-    session_id = session_id or store.peek_session_id(session_key)
-    return bool(session_id) and store.voice_summary_enabled(session_key, session_id) is True
-
-
 @dataclass
 class SummaryTurn:
     """Identity captured before turn work; a best-effort attempt belongs to this turn alone."""
@@ -117,6 +105,15 @@ class SummaryTurn:
         return (not self.silent and bool(self.session_key and self.session_id) and self.generation is not None
                 and runner._is_session_run_current(self.session_key, self.generation) is True
                 and runner.session_store.voice_summary_enabled(self.session_key, self.session_id) is True)
+
+
+def summary_replaces_auto_tts(runner, turn) -> bool:
+    """A reply whose spoken summary will run speaks only the summary: every automatic full read
+    (runner voice reply, adapter voice-note reply, streaming TTS) stands down. Keyed on the turn's own
+    identity, so a reply no summary speaks (slash-command reply, failed turn, a conversation that
+    changed mid-turn) keeps its full read. An explicit read-aloud request arrives as the agent's own
+    text_to_speech media and is not gated."""
+    return isinstance(turn, SummaryTurn) and turn.current(runner)
 
 
 @dataclass
@@ -233,9 +230,18 @@ def arm_final_summary(runner, event, turn) -> None:
         pending.popitem(last=False)
 
 
-def take_final_summary(runner, event, session_key):
+def _final_summaries(runner, event, session_key):
     pending = getattr(runner, '_pending_voice_summaries', None)
-    if not isinstance(pending, OrderedDict):
-        return None
     inbound = event.ledger_message_id or event.message_id
-    return pending.pop((session_key, str(inbound)), None)
+    return (pending, (session_key, str(inbound))) if isinstance(pending, OrderedDict) else ({}, None)
+
+
+def armed_final_summary(runner, event, session_key):
+    """The turn armed for this reply's final, left in place for ``take_final_summary``."""
+    pending, key = _final_summaries(runner, event, session_key)
+    return pending.get(key)
+
+
+def take_final_summary(runner, event, session_key):
+    pending, key = _final_summaries(runner, event, session_key)
+    return pending.pop(key, None)

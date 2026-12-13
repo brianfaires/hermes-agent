@@ -1066,26 +1066,26 @@ async def test_summary_is_the_only_audio_under_voice_mode_all(integration_lane, 
 @pytest.mark.parametrize('summaries', [True, False])
 @preserve_failure
 async def test_summary_stands_in_for_streaming_tts(integration_lane, monkeypatch, summaries):
-    """Voice input on an auto-TTS chat streams the full read while it generates, unless a spoken
-    summary is on for the conversation."""
+    """Voice input on an auto-TTS chat opens a streaming full read as the turn starts, unless the
+    turn's spoken summary will speak for it."""
     lane = integration_lane
     lane.runner._toggle_adapter_auto_tts_set(lane.adapter, lane.source.chat_id, True, enable=True)
     lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, summaries)
-    started = []
+    opened = []
 
     class Consumer:
-        active = True
+        active = False  # recorded, then left to the whole-file fallback
 
         def __init__(self, **kwargs):
-            started.append(kwargs['chat_id'])
-
-        def start(self):
-            return None
+            opened.append(kwargs['chat_id'])
 
     monkeypatch.setattr('gateway.streaming_tts_consumer.StreamingTTSConsumer', Consumer)
-    holder = [None]
-    lane.runner._run_agent_start_streaming_tts(
-        lane.source, MessageType.VOICE, None, holder,
-        session_key=lane.entry.session_key, session_id=lane.entry.session_id)
-    assert started == ([] if summaries else [lane.source.chat_id])
-    assert (holder[0] is None) is summaries
+    captured = {}
+    token = execution_result.set(captured)
+    try:
+        event = MessageEvent(text='synthetic request', source=lane.source, message_id='stream-inbound',
+                             message_type=MessageType.VOICE)
+        await asyncio.wait_for(lane.adapter._process_message_background(event, lane.entry.session_key), 30)
+    finally:
+        execution_result.reset(token)
+    assert opened == ([] if summaries else [lane.source.chat_id])

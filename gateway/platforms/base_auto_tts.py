@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from gateway.voice_summary import summary_replaces_auto_tts
+from gateway.voice_summary import armed_final_summary, summary_replaces_auto_tts
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +67,10 @@ async def speak_reply(adapter, event, session_key: str, generation: Optional[int
     from gateway.platforms.base import voice_ack_played  # base imports this module
     text_content = extracted.text_content
     paths, requested_path = [], None
+    runner = adapter.gateway_runner
     if adapter._wants_auto_tts(event, session_key, generation, text_content, extracted.media_files) \
-            and not summary_replaces_auto_tts(adapter.gateway_runner, session_key) \
-            and not await voice_ack_played(response):
+            and not await voice_ack_played(response) \
+            and not summary_replaces_auto_tts(runner, armed_final_summary(runner, event, session_key)):
         paths, requested_path = await adapter._synthesize_auto_tts(text_content, event.source)
     caption_delivered = False
     for index, path in enumerate(paths):
