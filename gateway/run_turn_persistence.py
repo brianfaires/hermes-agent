@@ -807,8 +807,9 @@ class GatewayTurnPersistenceMixin:
         )
         if agent_result.get("already_sent"):
             _summary_audio = getattr(summary_turn, "attempted", False) is True
-        else:
-            _summary_audio = not (agent_result.get("failed") or agent_result.get("interrupted")) \
+        else:  # arm_final_summary needs the inbound id; a failed or interrupted turn arms none
+            _summary_audio = bool(event.ledger_message_id or event.message_id) \
+                and not (agent_result.get("failed") or agent_result.get("interrupted")) \
                 and summary_replaces_auto_tts(self, summary_turn)
         if not _streaming_tts_done and not _summary_audio and self._should_send_voice_reply(
             event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),

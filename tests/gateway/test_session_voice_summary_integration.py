@@ -1095,13 +1095,15 @@ async def test_summary_stands_in_for_streaming_tts(integration_lane, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['compressed', 'no_inbound_id'])
 @preserve_failure
-async def test_reply_no_summary_speaks_keeps_its_full_read(integration_lane, monkeypatch):
-    """Compression moving the conversation to a new session id mid-turn drops that turn's summary,
-    which is bound to the id it started under; the reply then keeps its full read rather than going
-    silent under voice mode ``all``."""
+async def test_reply_no_summary_speaks_keeps_its_full_read(integration_lane, monkeypatch, case):
+    """Under voice mode ``all`` with summaries on, a reply whose summary will not run keeps its full
+    read rather than going silent: compression moved the conversation to a new session id mid-turn
+    (the summary is bound to the id it started under), or the reply has no inbound id to arm under
+    (/retry, platform interactions)."""
     lane = integration_lane
-    lane.state.compressed_into = 'compressed-child'
+    lane.state.compressed_into = 'compressed-child' if case == 'compressed' else None
     lane.runner._voice_mode[lane.runner._voice_key_for_source(lane.source)] = 'all'
     lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, True)
     full_reads = []
@@ -1115,10 +1117,12 @@ async def test_reply_no_summary_speaks_keeps_its_full_read(integration_lane, mon
     captured = {}
     token = execution_result.set(captured)
     try:
-        event = MessageEvent(text='synthetic request', source=lane.source, message_id='compressed-inbound')
+        event = MessageEvent(text='synthetic request', source=lane.source,
+                             message_id='compressed-inbound' if case == 'compressed' else None)
         await asyncio.wait_for(lane.adapter._process_message_background(event, lane.entry.session_key), 30)
     finally:
         execution_result.reset(token)
-    assert lane.runner.session_store.peek_session_id(lane.entry.session_key) == 'compressed-child'
+    if case == 'compressed':
+        assert lane.runner.session_store.peek_session_id(lane.entry.session_key) == 'compressed-child'
     assert full_reads == [lane.state.reply]
     assert len(lane.adapter.audio) == 1 and not lane.adapter.synthesis
