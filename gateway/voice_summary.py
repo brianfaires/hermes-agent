@@ -20,13 +20,14 @@ listener must do or decide: every ask, decision, deadline and blocker, including
 late in the message. Then stop.
 
 Drop detail, reasoning, background, history, examples, status that needs no action, and anything
-said only for information. Do not walk through items one by one. Omit card IDs, commit hashes,
-file paths and code. Use plain, direct sentences: no hedging, pleasantries or recap.
+said only for information. Do not walk through items one by one. Omit card IDs, commit hashes and
+file paths; do not read code aloud, but state any rule it enforces. Use plain, direct sentences:
+no filler hedges, pleasantries or recap, but keep stated uncertainty (likely, unverified, inferred).
 
 Every claim must come from the source. Keep negations, conditions, amounts and who each ask
-belongs to; never turn a recommendation into a done fact or invent a status. Keep explicit
-fictional or hypothetical framing. If the message asks nothing of the listener, give only the
-bottom line.
+belongs to; never turn a recommendation into a done fact or infer an unstated status, review
+type, test result or readiness. Keep explicit fictional or hypothetical framing. If there are no
+asks, decisions, deadlines or blockers, give only the bottom line.
 
 Return only the spoken summary, without headings, markup or commentary."""
 
