@@ -7,6 +7,7 @@ runtime carrier, session storage, result capture and final ledger are production
 import asyncio
 import contextvars
 import functools
+import json
 import os
 import sys
 import threading
@@ -25,7 +26,7 @@ import pytest_asyncio
 
 from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig, StreamingConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session_results import execution_result
 from gateway.voice_summary import current_summary_turn
 
@@ -861,7 +862,8 @@ def _build_integration_lane(tmp_path, monkeypatch, diagnostics):
     import run_agent
 
     trace = []
-    state = SimpleNamespace(calls=[], turns=[], gate=None, model_started=threading.Event(), reply='Same answer.')
+    state = SimpleNamespace(calls=[], turns=[], gate=None, model_started=threading.Event(), reply='Same answer.',
+                            compressed_into=None)
     diagnostics.state = state
     adapter = SyntheticTransport(trace, tmp_path)
     adapter.diagnostics = diagnostics
@@ -886,6 +888,8 @@ def _build_integration_lane(tmp_path, monkeypatch, diagnostics):
             state.model_started.set()
             if state.gate is not None:
                 assert state.gate.wait(15), 'synthetic model gate timed out'
+            if state.compressed_into:  # compression moves the agent onto a child session
+                self.session_id = state.compressed_into
             async def callback():
                 diagnostics.record('phase=owned-callback')
                 trace.append(('callback', user_message))
@@ -1012,3 +1016,113 @@ async def test_n_normal_local_worker(integration_lane, enabled, success):
         assert lane.adapter.synthesis[0] == ('A rewritten spoken summary.', lane.source)
         assert not list(lane.folder.glob('*.ogg'))
     assert not getattr(lane.runner, '_pending_voice_summaries', {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('summaries', [True, False])
+@pytest.mark.parametrize('message_type', ['text', 'voice'])
+@preserve_failure
+async def test_summary_is_the_only_audio_under_voice_mode_all(integration_lane, monkeypatch, summaries, message_type):
+    """Chat voice mode ``all`` reads every reply aloud. With spoken summaries on, the summary is the
+    reply's only audio (runner voice reply for text input, adapter voice-note reply for voice input);
+    with them off, the full read is unchanged."""
+    lane = integration_lane
+    chat_id = lane.source.chat_id
+    lane.runner._voice_mode[lane.runner._voice_key_for_source(lane.source)] = 'all'
+    lane.runner._toggle_adapter_auto_tts_set(lane.adapter, chat_id, True, enable=True)
+    lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, summaries)
+    full_reads = []
+
+    def text_to_speech_tool(text, output_path=None, **kwargs):
+        full_reads.append(text)
+        lane.trace.append(('full_read', text))
+        Path(output_path).write_bytes(b'synthetic-not-audio')
+        return json.dumps({'success': True, 'file_path': output_path})
+
+    monkeypatch.setattr('tools.tts_tool.text_to_speech_tool', text_to_speech_tool)
+    captured = {}
+    token = execution_result.set(captured)
+    try:
+        event = MessageEvent(text='synthetic request', source=lane.source, message_id='all-mode-inbound',
+                             message_type=MessageType.VOICE if message_type == 'voice' else MessageType.TEXT)
+        await asyncio.wait_for(lane.adapter._process_message_background(event, lane.entry.session_key), 30)
+    finally:
+        execution_result.reset(token)
+    phases = [kind for kind, _ in lane.trace]
+    if summaries:
+        assert phases == ['model', 'text', 'summary_model', 'synthesis', 'audio', 'audio', 'callback']
+        assert [text for text, _ in lane.adapter.synthesis] == ['A rewritten spoken summary.']
+        assert not full_reads
+    else:
+        assert 'summary_model' not in phases
+        if message_type == 'text':  # the runner speaks the full reply before its text
+            assert full_reads == [lane.state.reply] and not lane.adapter.synthesis
+            assert phases == ['model', 'full_read', 'audio', 'text', 'callback']
+        else:  # the adapter speaks a voice note's reply, its text riding as the caption
+            assert [text for text, _ in lane.adapter.synthesis] == [lane.state.reply] and not full_reads
+            assert lane.adapter.audio[0][1] == lane.state.reply
+            return
+    assert not getattr(lane.runner, '_pending_voice_summaries', {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('summaries', [True, False])
+@preserve_failure
+async def test_summary_stands_in_for_streaming_tts(integration_lane, monkeypatch, summaries):
+    """Voice input on an auto-TTS chat opens a streaming full read as the turn starts, unless the
+    turn's spoken summary will speak for it."""
+    lane = integration_lane
+    lane.runner._toggle_adapter_auto_tts_set(lane.adapter, lane.source.chat_id, True, enable=True)
+    lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, summaries)
+    opened = []
+
+    class Consumer:
+        active = False  # recorded, then left to the whole-file fallback
+
+        def __init__(self, **kwargs):
+            opened.append(kwargs['chat_id'])
+
+    monkeypatch.setattr('gateway.streaming_tts_consumer.StreamingTTSConsumer', Consumer)
+    captured = {}
+    token = execution_result.set(captured)
+    try:
+        event = MessageEvent(text='synthetic request', source=lane.source, message_id='stream-inbound',
+                             message_type=MessageType.VOICE)
+        await asyncio.wait_for(lane.adapter._process_message_background(event, lane.entry.session_key), 30)
+    finally:
+        execution_result.reset(token)
+    assert opened == ([] if summaries else [lane.source.chat_id])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['compressed', 'no_inbound_id'])
+@preserve_failure
+async def test_reply_no_summary_speaks_keeps_its_full_read(integration_lane, monkeypatch, case):
+    """Under voice mode ``all`` with summaries on, a reply whose summary will not run keeps its full
+    read rather than going silent: compression moved the conversation to a new session id mid-turn
+    (the summary is bound to the id it started under), or the reply has no inbound id to arm under
+    (/retry, platform interactions)."""
+    lane = integration_lane
+    lane.state.compressed_into = 'compressed-child' if case == 'compressed' else None
+    lane.runner._voice_mode[lane.runner._voice_key_for_source(lane.source)] = 'all'
+    lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, True)
+    full_reads = []
+
+    def text_to_speech_tool(text, output_path=None, **kwargs):
+        full_reads.append(text)
+        Path(output_path).write_bytes(b'synthetic-not-audio')
+        return json.dumps({'success': True, 'file_path': output_path})
+
+    monkeypatch.setattr('tools.tts_tool.text_to_speech_tool', text_to_speech_tool)
+    captured = {}
+    token = execution_result.set(captured)
+    try:
+        event = MessageEvent(text='synthetic request', source=lane.source,
+                             message_id='compressed-inbound' if case == 'compressed' else None)
+        await asyncio.wait_for(lane.adapter._process_message_background(event, lane.entry.session_key), 30)
+    finally:
+        execution_result.reset(token)
+    if case == 'compressed':
+        assert lane.runner.session_store.peek_session_id(lane.entry.session_key) == 'compressed-child'
+    assert full_reads == [lane.state.reply]
+    assert len(lane.adapter.audio) == 1 and not lane.adapter.synthesis

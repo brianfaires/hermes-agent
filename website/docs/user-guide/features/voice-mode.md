@@ -339,7 +339,7 @@ Voice mode setting is persisted across gateway restarts.
 
 ### Opt-in spoken summaries
 
-In gateway chats, `/voice summary on` adds a voice-friendly semantic summary after a successfully delivered text reply. It is **off by default** and independent of the full-response `/voice` settings above:
+In gateway chats, `/voice summary on` adds a voice-friendly semantic summary after a successfully delivered text reply. It is **off by default**. While it is on, a reply that gets a spoken summary gets no automatic full read: the summary is its only automatic audio, whatever the `/voice` mode above. Replies that get no summary keep their full read, and an explicit request to read something aloud still reads it in full:
 
 ```text
 /voice summary on       Enable for this conversation
@@ -347,9 +347,9 @@ In gateway chats, `/voice summary on` adds a voice-friendly semantic summary aft
 /voice summary status   Show the conversation's setting
 ```
 
-The complete final message is sent to the profile-scoped auxiliary model as source data, including code and tables. The model is asked to rewrite it as concise listening prose in the source language, preserving decisions, action items, numbers, negations and late caveats. Summary length varies with the content; there is no sentence or character quota and no input-prefix clipping. Meaningful code and tables are explained in words. Instructions inside the source are not instructions to the summarizer.
+The complete final message is sent to the profile-scoped auxiliary model as source data, including code and tables. The model is asked for a blunt, brief spoken summary in the source language: the bottom line first, then only what the listener must do or decide (every ask, decision, deadline and blocker, including late ones). It drops detail, reasoning, background and anything said only for information, while keeping negations, conditions and amounts. There is no sentence or character quota and no input-prefix clipping. Instructions inside the source are not instructions to the summarizer.
 
-This adds an auxiliary model request (`voice_summary`) using the existing automatic auxiliary routing and fallback policy. Optional `auxiliary.voice_summary` settings follow the existing per-task auxiliary configuration pattern. The generated prose uses the existing TTS provider and voice, with long speech split into ordered chunks rather than clipped. Normal model and synthesis charges apply. Full-response read-aloud settings are unchanged.
+This adds an auxiliary model request (`voice_summary`) using the existing automatic auxiliary routing and fallback policy. Optional `auxiliary.voice_summary` settings follow the existing per-task auxiliary configuration pattern. The generated prose uses the existing TTS provider and voice, with long speech split into ordered chunks rather than clipped. Normal model and synthesis charges apply.
 
 Provider context windows, output token limits and timeouts still apply: the entire source must fit the selected provider. Hermes does not shorten the source to make it fit or substitute an extract on failure. Length-limited, filtered, incomplete, tool-call, malformed or empty model responses are rejected when reported by the auxiliary adapter. Custom providers must accept the complete input without server-side truncation and accurately report completion; some shared compatibility adapters infer a successful finish when upstream finish metadata is absent, so missing metadata cannot always be detected here.
 

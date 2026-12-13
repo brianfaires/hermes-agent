@@ -40,6 +40,7 @@ from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn
 from gateway.turn_context import TurnContext
 from gateway.voice_summary import (
     SummaryScope, begin_summary_turn, certain_stream, current_summary_turn, speak_summary, summary_scope,
+    summary_replaces_auto_tts,
 )
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
@@ -1110,16 +1111,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         Created on the gateway loop thread (not run_sync's executor); an inactive consumer leaves
         the holder None so the whole-file fallback path runs."""
-        # Skip when streaming TTS already delivered audio for this turn (#60671).
-        # This avoids a cross-scope NameError: the outer interrupt / finalisation paths reference the
-        # consumer via ``streaming_tts_consumer_holder[0]``. Gates: voice input, auto-TTS enabled for this
-        # chat, adapter supports streaming, and a usable streaming TTS provider configured. See #60671.
+        # Gates (#60671): voice input, auto-TTS enabled for this chat, no spoken summary standing in
+        # for the full read, adapter supports streaming, and a usable streaming TTS provider. The outer
+        # interrupt / finalisation paths reference the consumer via ``streaming_tts_consumer_holder[0]``.
         _stts_adapter = self._delivery_adapter_for(source)
-        _is_voice_input = (
-            message_type is not None
-            and str(getattr(message_type, "value", message_type)).lower() == "voice"
-        )
-        if _stts_adapter is None or not _is_voice_input or not _stts_adapter._should_auto_tts_for_chat(source.chat_id):
+        _is_voice_input = str(getattr(message_type, "value", message_type) or "").lower() == "voice"
+        if (_stts_adapter is None or not _is_voice_input or not _stts_adapter._should_auto_tts_for_chat(source.chat_id)
+                or summary_replaces_auto_tts(self, current_summary_turn())):
             return
         try:
             from gateway.streaming_tts_consumer import StreamingTTSConsumer

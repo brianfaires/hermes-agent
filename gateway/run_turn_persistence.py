@@ -31,7 +31,7 @@ from gateway.session import (
 from gateway.session_detached import detached_route_of
 from gateway.session_transcript import TranscriptReadError
 from gateway.turn_context import TurnContext
-from gateway.voice_summary import arm_final_summary, current_summary_turn
+from gateway.voice_summary import arm_final_summary, current_summary_turn, summary_replaces_auto_tts
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
@@ -799,11 +799,19 @@ class GatewayTurnPersistenceMixin:
             response = ""
 
         adapter = self._delivery_adapter_for(source)
-        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
+        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio
+        # or this reply's spoken summary is its audio: a streamed final's summary already ran; a sent
+        # final's runs when armed (a failed or interrupted turn arms none).
         _streaming_tts_done = adapter is not None and bool(
             getattr(adapter, "_streaming_tts_turn_completed", lambda *_a, **_k: False)(session_key, run_generation)
         )
-        if not _streaming_tts_done and self._should_send_voice_reply(
+        if agent_result.get("already_sent"):
+            _summary_audio = getattr(summary_turn, "attempted", False) is True
+        else:  # arm_final_summary needs the inbound id; a failed or interrupted turn arms none
+            _summary_audio = bool(event.ledger_message_id or event.message_id) \
+                and not (agent_result.get("failed") or agent_result.get("interrupted")) \
+                and summary_replaces_auto_tts(self, summary_turn)
+        if not _streaming_tts_done and not _summary_audio and self._should_send_voice_reply(
             event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),
         ):
             await self._send_voice_reply(event, response)
