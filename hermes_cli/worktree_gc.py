@@ -1044,7 +1044,7 @@ def _job_consumes(jobs, path: tuple[str, ...], chats) -> bool:
     return any((workdir is not None and _within(workdir, path)) or (chat is not None and chat in chats)
                for workdir, chat in jobs)
 
-def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, jobs: list[dict]) -> dict[str, list[str]]:
+def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, jobs: list) -> dict[str, list[str]]:
     # Share the native maintenance predicates, but bypass empty-on-error compatibility helpers.
     # The explicitly named profile DB is read-only: no ambient profile, migration or secret hydration.
     from persistence.sqlite.housekeeping.maintenance import read_tree_sessions
