@@ -116,7 +116,7 @@ def test_incomplete_rules_are_ignored(caplog):
 def test_repairs_in_a_sunny_started_inbox_thread_and_logs_no_body(caplog):
     lookup = _lookup(SUNNY_THREAD)
     with caplog.at_level(logging.INFO, logger="plugins.platforms.discord.mention_repair"):
-        out = asyncio.run(repair_mentions("@Sunny secret-body-words", RULES, THREAD, lookup))
+        out = asyncio.run(repair_mentions("@Sunny secret-body-words", lambda: RULES, THREAD, lookup))
     assert out == f"{TOKEN} secret-body-words"
     assert THREAD in caplog.text and "rewrote 1 plain @Sunny" in caplog.text
     assert "secret-body-words" not in caplog.text
@@ -131,7 +131,7 @@ def test_repairs_in_a_sunny_started_inbox_thread_and_logs_no_body(caplog):
 ])
 def test_other_destinations_are_left_unchanged(origin, reason, caplog):
     with caplog.at_level(logging.INFO, logger="plugins.platforms.discord.mention_repair"):
-        out = asyncio.run(repair_mentions("@Sunny hi", RULES, THREAD, _lookup(origin)))
+        out = asyncio.run(repair_mentions("@Sunny hi", lambda: RULES, THREAD, _lookup(origin)))
     assert out == "@Sunny hi"
     assert reason in caplog.text
 
@@ -139,32 +139,40 @@ def test_other_destinations_are_left_unchanged(origin, reason, caplog):
 def test_origin_is_cached_but_a_failed_lookup_is_retried():
     ok = _lookup(SUNNY_THREAD)
     for _ in range(2):
-        asyncio.run(repair_mentions("@Sunny", RULES, THREAD, ok))
+        asyncio.run(repair_mentions("@Sunny", lambda: RULES, THREAD, ok))
     assert ok.await_count == 1
     failing = _lookup(None)
     for _ in range(2):
-        asyncio.run(repair_mentions("@Sunny", RULES, "42", failing))
+        asyncio.run(repair_mentions("@Sunny", lambda: RULES, "42", failing))
     assert failing.await_count == 2
 
 
 def test_no_lookup_without_a_rule_or_a_plain_tag():
     lookup = _lookup(SUNNY_THREAD)
-    assert asyncio.run(repair_mentions("@Sunny", None, THREAD, lookup)) == "@Sunny"
-    assert asyncio.run(repair_mentions("no tag here", RULES, THREAD, lookup)) == "no tag here"
-    assert asyncio.run(repair_mentions(f"{TOKEN} hi @Sunny", RULES, THREAD, lookup)) == f"{TOKEN} hi @Sunny"
+    assert asyncio.run(repair_mentions("@Sunny", lambda: None, THREAD, lookup)) == "@Sunny"
+    assert asyncio.run(repair_mentions("no tag here", lambda: RULES, THREAD, lookup)) == "no tag here"
+    assert asyncio.run(repair_mentions(f"{TOKEN} hi @Sunny", lambda: RULES, THREAD, lookup)) == f"{TOKEN} hi @Sunny"
     lookup.assert_not_awaited()
 
 
 def test_a_helper_bug_fails_open(caplog):
     lookup = AsyncMock(side_effect=RuntimeError("boom"))
     with caplog.at_level(logging.WARNING):
-        assert asyncio.run(repair_mentions("@Sunny hi", RULES, THREAD, lookup)) == "@Sunny hi"
+        assert asyncio.run(repair_mentions("@Sunny hi", lambda: RULES, THREAD, lookup)) == "@Sunny hi"
+    assert "sending the text unchanged" in caplog.text
+
+
+def test_a_failing_config_read_fails_open(caplog):
+    def broken_reload():
+        raise OSError("config.yaml unreadable")
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(repair_mentions("@Sunny hi", broken_reload, THREAD, _lookup(SUNNY_THREAD))) == "@Sunny hi"
     assert "sending the text unchanged" in caplog.text
 
 
 def test_max_len_refuses_a_repair_that_would_overflow_a_chunk():
     text = "x" * 1990 + " @Sunny"
-    assert asyncio.run(repair_mentions(text, RULES, THREAD, _lookup(SUNNY_THREAD), max_len=2000)) == text
+    assert asyncio.run(repair_mentions(text, lambda: RULES, THREAD, _lookup(SUNNY_THREAD), max_len=2000)) == text
 
 
 # --- live adapter send() ----------------------------------------------------------------------

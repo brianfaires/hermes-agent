@@ -630,9 +630,9 @@ A message is rewritten only when all of these hold:
 
 - it has no `<@USER_ID>` / `<@!USER_ID>` for that user yet;
 - `@Alias` stands alone (`@Sunny`, `@Sunny's` and `@Sunny,` match; `@Sunnyside`, `@sunny-bot`, `a@sunny`, URLs and an escaped `\@Sunny` don't) and sits outside code blocks, inline code, `>` quote lines and a `>>>` block quote;
-- the destination is a thread whose parent is in `parent_channels` and whose starter message was posted by one of `thread_starters`. Hermes reads the thread and its starter once and caches the answer; if Discord can't be asked, the text goes out unchanged and the next send asks again.
+- the destination is a thread in a text channel whose parent is in `parent_channels` and whose starter message (the channel message the thread was opened from) was posted by one of `thread_starters`. Forum posts are out of scope. Hermes reads the thread and its starter once and caches the answer; if Discord can't be asked, the text goes out unchanged and the next send asks again.
 
-Every matching tag in the message is rewritten before the reply is split into 2,000-character chunks, so a token is never cut in half. It applies to the bot's replies and to `send_message`, cron delivery and `hermes send`. Edits are not rewritten. Each repair logs one INFO line with the thread id and the tag count, never the message text; a lookup that rules a thread out logs why. Edits to this key apply to the next message without a restart, so removing the key turns the feature off.
+For the bot's own replies, every matching tag is rewritten before the reply is split into 2,000-character chunks. `send_message`, cron delivery and `hermes send` split first and repair each chunk on its own: a chunk that already carries the token is left alone, a repair that would push a chunk past 2,000 characters is skipped, and media captions and replies sent as a file are not repaired. Edits are not rewritten. Each repair logs one INFO line with the thread id and the tag count, never the message text; a lookup that rules a thread out logs why. Edits to this key apply to the next message without a restart, so removing the key turns the feature off.
 
 #### `group_sessions_per_user`
 

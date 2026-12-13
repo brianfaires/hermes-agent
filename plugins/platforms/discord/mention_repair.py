@@ -15,7 +15,9 @@ Rules (all must hold, else the text is unchanged):
   lookup leaves the text unchanged (fail closed) and is retried on the next send.
 
 A bug in the repair itself sends the original text (fail open). Log lines carry ids, counts and
-lengths, never the message body.
+lengths, never the message body. The live adapter repairs a whole reply before chunking; the REST
+sender (``send_message``, cron, ``hermes send``) receives text already split by
+``gateway/outbound`` and repairs each chunk, refusing a repair that would overflow it.
 """
 from __future__ import annotations
 
@@ -181,14 +183,16 @@ async def _repair(text: str, rules: tuple[MentionRepairRule, ...], destination_i
     return text
 
 
-async def repair_mentions(text: str, raw_rules: Any, destination_id: Any, lookup: ThreadOriginLookup,
+async def repair_mentions(text: str, read_rules: Callable[[], Any], destination_id: Any, lookup: ThreadOriginLookup,
                           *, label: str = "Discord", max_len: Optional[int] = None) -> str:
     """``text`` with configured plain tags repaired for ``destination_id`` (see the module doc).
-    ``max_len`` refuses a repair that would push an already-split chunk past Discord's limit."""
-    if not raw_rules or not text or not destination_id:
+    ``read_rules`` returns the raw ``mention_repair`` config; it runs inside the fail-open guard, so
+    a config reload that raises sends the text unchanged. ``max_len`` refuses a repair that would
+    push an already-split chunk past Discord's limit."""
+    if not text or not destination_id:
         return text
     try:
-        rules = parse_rules(raw_rules)
+        rules = parse_rules(read_rules())
         return await _repair(text, rules, str(destination_id), lookup, label, max_len) if rules else text
     except Exception:
         logger.warning("[%s] mention_repair failed; sending the text unchanged", label, exc_info=True)

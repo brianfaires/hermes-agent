@@ -3052,10 +3052,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 result = await self._send_to_forum(channel, content)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
-            self._refresh_live_gates()  # discord.mention_repair follows config.yaml edits like the gates
-            formatted = await repair_mentions(formatted, (self.config.extra or {}).get("mention_repair"), thread_id or chat_id,
+            formatted = await repair_mentions(formatted, lambda: self._live_extra("mention_repair"),
+                                              getattr(channel, "id", None) or thread_id or chat_id,
                                               channel_origin_lookup(channel, self._client), label=self.name)
-            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)  # after repair: a token is never split
+            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)  # repair first: whole-message view
             message_ids = []
             reference = self._reply_reference_for_send(reply_to, channel)
             for i, chunk in enumerate(chunks):
@@ -6870,7 +6870,7 @@ async def _standalone_send(
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
         auth_headers = {"Authorization": f"Bot {token}"}
         json_headers = {**auth_headers, "Content-Type": "application/json"}
-        message = await repair_mentions(message, (getattr(pconfig, "extra", None) or {}).get("mention_repair"), thread_id or chat_id,
+        message = await repair_mentions(message, lambda: (getattr(pconfig, "extra", None) or {}).get("mention_repair"), thread_id or chat_id,
                                         rest_origin_lookup(aiohttp, auth_headers, _sess_kw, _req_kw, _rest_url), max_len=2000)
         media_files = media_files or []
         warnings = []
@@ -7011,13 +7011,14 @@ _YAML_WEBSOCKET_LIVENESS_KEYS = (
 
 
 # ``discord:`` keys the adapter reads only from ``extra`` (no env bridge): key -> required YAML type.
-_YAML_EXTRA_ONLY_KEYS = (("missed_message_backfill", dict), ("mention_repair", list))
+_YAML_EXTRA_ONLY_KEYS = (("missed_message_backfill", dict), ("mention_repair", (list, dict)))
 
 
 def _seed_extra_only_keys(discord_cfg: dict, seeded_extra: dict) -> None:
     for key, kind in _YAML_EXTRA_ONLY_KEYS:
-        if isinstance(discord_cfg.get(key), kind):
-            seeded_extra[key] = kind(discord_cfg[key])  # shallow copy
+        value = discord_cfg.get(key)
+        if isinstance(value, kind):
+            seeded_extra[key] = type(value)(value)  # shallow copy
 
 
 def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
