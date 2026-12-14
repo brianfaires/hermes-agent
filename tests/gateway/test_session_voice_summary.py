@@ -118,6 +118,69 @@ async def test_summary_command_never_changes_full_voice_mode(tmp_path):
     assert not store.voice_summary_enabled(entry.session_key, entry.session_id)
 
 
+def _voice_runner(tmp_path, store):
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner.adapters = {}
+    runner._voice_mode = {}
+    runner._VOICE_MODE_PATH = tmp_path / 'gateway_voice_mode.json'
+    runner.session_store = store
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_voice_off_is_one_off_switch_for_voice_and_summaries(tmp_path):
+    """/voice off clears the session's summary opt-in too, and a later /voice tts does not revive
+    it: off means off until /voice summary on is sent again."""
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource, SessionStore
+
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id='synthetic', user_id='user')
+    entry = store.get_or_create_session(source)
+    key, sid = entry.session_key, entry.session_id
+    runner = _voice_runner(tmp_path, store)
+
+    async def voice(arg):
+        return await runner._handle_voice_command(MessageEvent(text='/voice ' + arg, source=source))
+
+    await voice('tts')
+    await voice('summary on')
+    assert store.voice_summary_enabled(key, sid)
+
+    reply = await voice('off')
+    assert set(runner._voice_mode.values()) == {'off'}
+    assert not store.voice_summary_enabled(key, sid)
+    assert 'summaries are off' in reply
+    assert store.peek_session_id(key) == sid  # cleared in place, not by rotating the conversation
+
+    await voice('tts')
+    assert set(runner._voice_mode.values()) == {'all'}
+    assert not store.voice_summary_enabled(key, sid)
+    assert await voice('summary status') == 'Spoken summaries: off (session-only).'
+
+    await voice('summary on')
+    assert store.voice_summary_enabled(key, sid)
+
+
+@pytest.mark.asyncio
+async def test_voice_off_without_a_session_creates_none(tmp_path):
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource, SessionStore
+
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id='fresh', user_id='user')
+    runner = _voice_runner(tmp_path, store)
+
+    await runner._handle_voice_command(MessageEvent(text='/voice off', source=source))
+
+    assert set(runner._voice_mode.values()) == {'off'}
+    assert store.peek_session_id(runner._session_key_for_source(source)) is None
+
+
 @pytest.mark.asyncio
 async def test_summary_delivery_continues_chunks_cleans_paths_and_deduplicates(tmp_path):
     from types import SimpleNamespace

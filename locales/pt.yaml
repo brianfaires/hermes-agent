@@ -592,7 +592,7 @@ gateway:
     save_failed: "_(não foi possível guardar na configuração: {error})_"
   voice:
     enabled_voice_only: "Modo de voz ativado.\nResponderei com voz quando enviares mensagens de voz.\nUsa /voice tts para receber respostas de voz em todas as mensagens."
-    disabled_text: "Modo de voz desativado. Respostas apenas em texto."
+    disabled_text: "Modo de voz desativado. Respostas apenas em texto. Os resumos falados também estão desativados."
     tts_enabled: "Auto-TTS ativado.\nTodas as respostas incluirão uma mensagem de voz."
     status_mode: "Modo de voz: {label}"
     status_channel: "Canal de voz: #{channel}"
