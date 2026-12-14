@@ -17,6 +17,7 @@ from gateway.platforms._shared import bridge_owns_env, mark_live_gate_baseline, 
 _LIVE_GATE_EXTRA_KEYS = (
     "allow_from", "allowed_users", "allowed_roles", "allowed_channels", "ignored_channels",
     "no_thread_channels", "free_response_channels", "allow_all_users", "allow_bots",
+    "mention_repair",  # not a gate: send() reads it through _live_extra (one reload version per adapter)
 )
 
 
@@ -76,6 +77,11 @@ class DiscordLiveGatesMixin:
         self._allowed_role_ids = self._get_allowed_roles()
         resolved = set((getattr(self, "_username_to_id", None) or {}).values())
         self._username_resolved_ids = resolved & self._allowed_user_ids
+
+    def _live_extra(self, key: str) -> Any:
+        """``config.extra[key]`` as of the owning profile's current config.yaml (keys listed above)."""
+        self._refresh_live_gates()
+        return (getattr(getattr(self, "config", None), "extra", None) or {}).get(key)
 
     def _current_gate_sets(self) -> tuple[set, set]:
         """``(user_ids, role_ids)`` as of now, for component views built before an edit."""
