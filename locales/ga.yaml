@@ -592,7 +592,7 @@ gateway:
     save_failed: "_(níorbh fhéidir sábháil sa chumraíocht: {error})_"
   voice:
     enabled_voice_only: "Mód gutha cumasaithe.\nFreagróidh mé le guth nuair a sheolann tú teachtaireachtaí gutha.\nÚsáid /voice tts chun freagraí gutha a fháil do gach teachtaireacht."
-    disabled_text: "Mód gutha díchumasaithe. Freagraí téacs amháin."
+    disabled_text: "Mód gutha díchumasaithe. Freagraí téacs amháin. Tá achoimrí labhartha múchta freisin."
     tts_enabled: "Auto-TTS cumasaithe.\nBeidh teachtaireacht gutha mar chuid de gach freagra."
     status_mode: "Mód gutha: {label}"
     status_channel: "Cainéal gutha: #{channel}"

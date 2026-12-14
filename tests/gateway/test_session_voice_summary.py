@@ -118,6 +118,144 @@ async def test_summary_command_never_changes_full_voice_mode(tmp_path):
     assert not store.voice_summary_enabled(entry.session_key, entry.session_id)
 
 
+def _voice_runner(tmp_path, store):
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner.adapters = {}
+    runner._voice_mode = {}
+    runner._VOICE_MODE_PATH = tmp_path / 'gateway_voice_mode.json'
+    runner.session_store = store
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_voice_off_is_one_off_switch_for_voice_and_summaries(tmp_path):
+    """/voice off clears the session's summary opt-in too, and a later /voice tts does not revive
+    it: off means off until /voice summary on is sent again."""
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource, SessionStore
+
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id='synthetic', user_id='user')
+    entry = store.get_or_create_session(source)
+    key, sid = entry.session_key, entry.session_id
+    runner = _voice_runner(tmp_path, store)
+
+    async def voice(arg):
+        return await runner._handle_voice_command(MessageEvent(text='/voice ' + arg, source=source))
+
+    await voice('tts')
+    await voice('summary on')
+    assert store.voice_summary_enabled(key, sid)
+
+    reply = await voice('off')
+    assert set(runner._voice_mode.values()) == {'off'}
+    assert not store.voice_summary_enabled(key, sid)
+    assert 'summaries are off' in reply
+    assert store.peek_session_id(key) == sid  # cleared in place, not by rotating the conversation
+
+    await voice('tts')
+    assert set(runner._voice_mode.values()) == {'all'}
+    assert not store.voice_summary_enabled(key, sid)
+    assert await voice('summary status') == 'Spoken summaries: off (session-only).'
+
+    await voice('summary on')
+    assert store.voice_summary_enabled(key, sid)
+
+
+@pytest.mark.asyncio
+async def test_voice_off_without_a_session_creates_none(tmp_path):
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource, SessionStore
+
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id='fresh', user_id='user')
+    runner = _voice_runner(tmp_path, store)
+
+    await runner._handle_voice_command(MessageEvent(text='/voice off', source=source))
+
+    assert set(runner._voice_mode.values()) == {'off'}
+    assert store.peek_session_id(runner._session_key_for_source(source)) is None
+
+
+def _summary_session(tmp_path, platform_name='TELEGRAM', chat_id='synthetic'):
+    """A session with spoken summaries on, and a runner whose voice mode is 'all' for it."""
+    from gateway.config import GatewayConfig, Platform
+    from gateway.session import SessionSource, SessionStore
+
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    source = SessionSource(platform=getattr(Platform, platform_name), chat_id=chat_id, user_id='user')
+    entry = store.get_or_create_session(source)
+    store.set_voice_summary(entry.session_key, entry.session_id, True)
+    runner = _voice_runner(tmp_path, store)
+    runner._voice_mode[runner._voice_key_for_source(source)] = 'all'
+    return runner, store, source, entry.session_key, entry.session_id
+
+
+@pytest.mark.asyncio
+async def test_bare_voice_toggling_off_clears_summaries_but_toggling_on_keeps_them(tmp_path):
+    from gateway.platforms.event import MessageEvent
+
+    runner, store, source, key, sid = _summary_session(tmp_path)
+
+    await runner._handle_voice_command(MessageEvent(text='/voice', source=source))
+    assert set(runner._voice_mode.values()) == {'off'}
+    assert not store.voice_summary_enabled(key, sid)
+
+    store.set_voice_summary(key, sid, True)  # summaries on while voice is off: toggling on keeps them
+    await runner._handle_voice_command(MessageEvent(text='/voice', source=source))
+    assert set(runner._voice_mode.values()) == {'voice_only'}
+    assert store.voice_summary_enabled(key, sid)
+
+
+def _voice_channel_adapter():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    return SimpleNamespace(
+        is_in_voice_channel=lambda guild_id: True, leave_voice_channel=AsyncMock(),
+        _voice_input_callback=None, _on_voice_disconnect=None, _voice_mode_getter=None,
+        _auto_tts_disabled_chats=set(), _auto_tts_enabled_chats=set())
+
+
+@pytest.mark.asyncio
+async def test_voice_leave_clears_summaries(tmp_path):
+    from types import SimpleNamespace
+    from gateway.platforms.event import MessageEvent
+
+    runner, store, source, key, sid = _summary_session(tmp_path, 'DISCORD', '123')
+    adapter = _voice_channel_adapter()
+    runner._delivery_adapter_for = lambda _source: adapter
+    event = MessageEvent(text='/voice leave', source=source,
+                         raw_message=SimpleNamespace(guild_id=111))
+
+    await runner._handle_voice_command(event)
+
+    adapter.leave_voice_channel.assert_awaited_once_with(111)
+    assert set(runner._voice_mode.values()) == {'off'}
+    assert not store.voice_summary_enabled(key, sid)
+    assert store.peek_session_id(key) == sid
+
+
+def test_voice_channel_timeout_clears_the_joined_conversations_summaries(tmp_path):
+    """The adapter's inactivity timeout reports only the text channel id; the join-time wiring
+    carries the conversation, so the summaries it clears are that conversation's, and a timeout
+    reported for another channel clears nothing."""
+    runner, store, source, key, sid = _summary_session(tmp_path, 'DISCORD', '123')
+    adapter = _voice_channel_adapter()
+    runner._wire_voice_session(adapter, source)
+
+    adapter._on_voice_disconnect('456')
+    assert store.voice_summary_enabled(key, sid)
+
+    adapter._on_voice_disconnect('123')
+    assert not store.voice_summary_enabled(key, sid)
+    assert store.peek_session_id(key) == sid
+
+
 @pytest.mark.asyncio
 async def test_summary_delivery_continues_chunks_cleans_paths_and_deduplicates(tmp_path):
     from types import SimpleNamespace

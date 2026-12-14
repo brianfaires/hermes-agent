@@ -26,7 +26,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_voice import play_voice_event_ack
 from gateway.session import AsyncSessionStore
 from gateway.session_transcript import TranscriptReadError
-from gateway.voice_summary import summary_command
+from gateway.voice_summary import end_summaries, summary_command
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
 from gateway.slash_commands_model import GatewayModelCommandsMixin
 from gateway.slash_commands_session import GatewaySessionCommandsMixin
@@ -720,6 +720,8 @@ class GatewaySlashCommandsMixin(
             self._save_voice_modes()
             from gateway.session_config import local_voice_transition
             local_voice_transition(event.source, mode)
+            if mode == "off":
+                end_summaries(self, event.source)
             if not adapter:
                 return
             if mode == "off":

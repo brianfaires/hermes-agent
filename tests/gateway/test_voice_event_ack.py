@@ -184,7 +184,7 @@ async def test_auto_join_adopts_voice_session_over_persisted_voice_off():
     assert runner._voice_mode['second:discord:10'] == 'all' and runner.saved == 1
     assert '10' not in adapter._auto_tts_disabled_chats and '10' in adapter._auto_tts_enabled_chats
     assert adapter._voice_input_callback.keywords == {'adapter': adapter}
-    assert adapter._on_voice_disconnect.keywords == {'adapter': adapter}
+    assert adapter._on_voice_disconnect.keywords['adapter'] is adapter
     assert adapter._voice_mode_getter('10') == 'all'
 
 

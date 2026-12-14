@@ -94,6 +94,16 @@ async def summary_command(runner, event, args: str) -> str:
     return f'Spoken summaries: {"on" if enabled else "off"} (session-only).'
 
 
+def end_summaries(runner, source) -> None:
+    """Turning voice off is the one off switch (``/voice off``, bare ``/voice`` toggling off,
+    ``/voice leave``, voice-channel timeout): it also clears the summary opt-in, at the same
+    session-only scope ``/voice summary off`` writes, so a later ``/voice on|tts`` starts without
+    summaries. Peeks rather than creating: a chat with no session has no opt-in to clear."""
+    key = runner._session_key_for_source(source)
+    if sid := runner.session_store.peek_session_id(key):
+        runner.session_store.set_voice_summary(key, sid, False)
+
+
 @dataclass
 class SummaryTurn:
     """Identity captured before turn work; a best-effort attempt belongs to this turn alone."""
