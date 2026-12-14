@@ -95,7 +95,8 @@ async def summary_command(runner, event, args: str) -> str:
 
 
 def end_summaries(runner, source) -> None:
-    """``/voice off`` is the one off switch: it also clears the summary opt-in, at the same
+    """Turning voice off is the one off switch (``/voice off``, bare ``/voice`` toggling off,
+    ``/voice leave``, voice-channel timeout): it also clears the summary opt-in, at the same
     session-only scope ``/voice summary off`` writes, so a later ``/voice on|tts`` starts without
     summaries. Peeks rather than creating: a chat with no session has no opt-in to clear."""
     key = runner._session_key_for_source(source)

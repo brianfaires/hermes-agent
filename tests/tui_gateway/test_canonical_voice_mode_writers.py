@@ -55,8 +55,12 @@ class _Runner:
     def __init__(self, sessions):
         self._voice_mode = {}
         self.session_authority = SimpleNamespace(sessions=sessions)
+        self.session_store = SimpleNamespace(peek_session_id=lambda key: None)  # no summary opt-ins
 
     def _voice_key_for_source(self, source):
+        return source.chat_id
+
+    def _session_key_for_source(self, source):
         return source.chat_id
 
     def _delivery_adapter_for(self, source):

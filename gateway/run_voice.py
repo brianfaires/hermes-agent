@@ -24,6 +24,7 @@ from gateway.config import Platform
 from gateway.platforms.base import build_auto_tts_output_path
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
+from gateway.voice_summary import end_summaries
 
 logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
 
@@ -196,7 +197,7 @@ class GatewayVoiceMixin:
         voice_profile = self._adapter_profile_for_source(source)
         if hasattr(adapter, "_on_voice_disconnect"):
             adapter._on_voice_disconnect = functools.partial(
-                self._handle_voice_timeout_cleanup, adapter=adapter)
+                self._handle_voice_timeout_cleanup, adapter=adapter, source=source)
         if hasattr(adapter, "_voice_mode_getter"):
             adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
                 self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")
@@ -399,6 +400,7 @@ class GatewayVoiceMixin:
         # Always clean up state even if leave raised an exception
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "off")
+        end_summaries(self, event.source)
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = None
         return t("gateway.voice.channel_left")
@@ -416,14 +418,19 @@ class GatewayVoiceMixin:
         return next((gid for gid, channel in bound.items()
                      if str(channel) == str(source.chat_id) and adapter.voice_mixer_active(gid)), None)
 
-    def _handle_voice_timeout_cleanup(self, chat_id: str, *, adapter=None) -> None:
+    def _handle_voice_timeout_cleanup(self, chat_id: str, *, adapter=None, source=None) -> None:
         """Adapter callback on voice-channel timeout: clear runner-side voice_mode state.
-        ``adapter`` (bound at join) is that profile's bot, not always ``self.adapters[DISCORD]``."""
+        ``adapter`` (bound at join) is that profile's bot, not always ``self.adapters[DISCORD]``.
+        ``source`` is the joining conversation; its spoken summaries end with the call, as on
+        ``/voice off``. The adapter holds one callback, so a later join elsewhere rebinds it: only
+        the chat that timed out is cleared."""
         if adapter is None:
             adapter = self.adapters.get(Platform.DISCORD)
         key = self._voice_key(Platform.DISCORD, chat_id,
                               profile=getattr(adapter, "_owner_profile", None))
         self._apply_voice_mode(adapter, key, chat_id, "off")
+        if source is not None and str(source.chat_id) == str(chat_id):
+            end_summaries(self, source)
 
     def _is_duplicate_voice_transcript(self, binding: tuple, user_id: int, transcript: str) -> bool:
         """Suppress repeated STT outputs for one recent utterance (voice capture can emit it twice a

@@ -720,6 +720,8 @@ class GatewaySlashCommandsMixin(
             self._save_voice_modes()
             from gateway.session_config import local_voice_transition
             local_voice_transition(event.source, mode)
+            if mode == "off":
+                end_summaries(self, event.source)
             if not adapter:
                 return
             if mode == "off":
@@ -730,8 +732,6 @@ class GatewaySlashCommandsMixin(
         if args in _VOICE_MODE_BY_ARG:
             mode, reply_key = _VOICE_MODE_BY_ARG[args]
             _set_mode(mode)
-            if mode == "off":
-                end_summaries(self, event.source)
             return t(reply_key)
         if args in {"channel", "join"}:
             return await self._handle_voice_channel_join(event)

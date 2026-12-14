@@ -347,7 +347,7 @@ In gateway chats, `/voice summary on` adds a voice-friendly semantic summary aft
 /voice summary status   Show the conversation's setting
 ```
 
-`/voice off` also turns spoken summaries off for the conversation, so a later `/voice on` or `/voice tts` starts without them until `/voice summary on` is sent again.
+Turning voice off also turns spoken summaries off for the conversation: `/voice off`, a bare `/voice` that toggles voice off, `/voice leave`, and the voice-channel inactivity timeout all do it, so a later `/voice on` or `/voice tts` starts without them until `/voice summary on` is sent again.
 
 The complete final message is sent to the profile-scoped auxiliary model as source data, including code and tables. The model is asked for a blunt, brief spoken summary in the source language: the bottom line first, then only what the listener must do or decide (every ask, decision, deadline and blocker, including late ones). It drops detail, reasoning, background and anything said only for information, while keeping negations, conditions and amounts. There is no sentence or character quota and no input-prefix clipping. Instructions inside the source are not instructions to the summarizer.
 
