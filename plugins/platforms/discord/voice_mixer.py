@@ -124,9 +124,17 @@ class SpeechStream:
             return self._finished or self._aborted or self._mixer._closed
 
     def remaining_seconds(self) -> float:
-        """Queued audio not yet played (0 while underrun)."""
+        """Queued audio not yet played, including a held sub-frame tail."""
         with self._mixer._lock:
             return self._queued / (BYTES_PER_MS * 1000)
+
+    @property
+    def starved(self) -> bool:
+        """True while open and playing silence: less than one frame is queued. A clip that is
+        not a whole number of frames leaves a partial tail queued, so ``remaining_seconds()``
+        stays above 0 while :meth:`read_frame` already sends silence; this is the real test."""
+        with self._mixer._lock:
+            return not self._closed and self._queued < FRAME_SIZE
 
     def _take_locked(self, size: int) -> bytes:
         parts = []

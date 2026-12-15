@@ -3389,7 +3389,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     continue
                 if stream.done:
                     return None
-                if stream.remaining_seconds() > 0:
+                if not stream.starved:  # a held sub-frame tail still plays as silence
                     silent_since = None
                 elif silent_since is None:
                     silent_since = time.monotonic()

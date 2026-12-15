@@ -69,6 +69,18 @@ class TestSpeechStream:
         mixer.read()
         assert stream.done and not mixer.speech_active
 
+    def test_a_held_sub_frame_tail_reads_as_starved(self):
+        mixer = vm.VoiceMixer()
+        stream = mixer.open_speech_stream(_clip(100, 1.5), fade_in_ms=0)
+        assert not stream.starved
+        _drain(mixer, 1)
+        # Half a frame is held for the next clip: silence plays, so the stream is starved
+        # even though remaining_seconds() is still above 0.
+        assert mixer.read() == vm.SILENCE_FRAME
+        assert stream.remaining_seconds() > 0 and stream.starved
+        stream.close()
+        assert not stream.starved
+
     def test_stop_speech_and_leaving_end_the_stream(self):
         mixer = vm.VoiceMixer()
         stream = mixer.open_speech_stream(_clip(100, 3))
@@ -223,7 +235,8 @@ class TestPlayTtsClips:
         assert result.success and closed == [True]
 
     @pytest.mark.asyncio
-    async def test_a_stalled_clip_ends_the_reply_instead_of_holding_silence(self):
+    @pytest.mark.parametrize("frames", [1, 1.5])  # 1.5: real decoded clips leave a sub-frame tail
+    async def test_a_stalled_clip_ends_the_reply_instead_of_holding_silence(self, frames):
         adapter = _make_adapter()
         adapter.STREAMED_TTS_STALL_SECONDS = 0.2
         mixer = _in_call(adapter)
@@ -235,9 +248,11 @@ class TestPlayTtsClips:
             yield "b"
 
         player = _Player(mixer)
-        with patch.object(vm, "decode_to_pcm", return_value=_clip(100, 1)):
-            result = await asyncio.wait_for(adapter.play_tts_clips("555", clips()), timeout=5)
-        await player.stop()
+        try:
+            with patch.object(vm, "decode_to_pcm", return_value=_clip(100, frames)):
+                result = await asyncio.wait_for(adapter.play_tts_clips("555", clips()), timeout=5)
+        finally:
+            await player.stop()
         assert result.success and not mixer.speech_active
 
     @pytest.mark.asyncio
