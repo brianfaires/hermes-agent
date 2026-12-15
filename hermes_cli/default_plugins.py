@@ -468,16 +468,57 @@ def _is_settled_for(root: Path, entries: list) -> bool:
     return saved_hash is not None and saved_id == _identity() and saved_hash == _defaults_hash(entries)
 
 
+def _home_verified_path() -> Path:
+    """This home's note that its OWN live catalog cache was checked against the shared settled marker.
+
+    The settled marker lives in the dependency root and carries the cache signature of whichever home
+    ran the installer pass, but every profile home keeps its own ``cache/plugin-catalog.json`` (each
+    refreshes on its own TTL, so their mtimes always differ). Without this note every other profile
+    missed the fast path and re-parsed the whole catalog on each CLI start (5-8 s per ``hermes`` call)."""
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home()) / "cache" / "default-plugins.verified"
+
+
+def _home_verified_for(rec: dict, live_sig: str) -> bool:
+    """True when this home already proved, for this settled record, that its cache at *live_sig*
+    yields the same default set (see :func:`_note_home_verified`)."""
+    try:
+        data = json.loads(_home_verified_path().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(data, dict) and data.get("live_cache_sig") == live_sig
+            and data.get("identity") == rec["identity"] and data.get("defaults_hash") == rec["defaults_hash"])
+
+
+def _note_home_verified(identity: str, defaults_hash: str, live_sig: Optional[str]) -> None:
+    """Remember that this home's cache at *live_sig* matched the settled record. Best effort: a failed
+    write only costs the slow check again next start."""
+    if live_sig is None:
+        return
+    try:
+        from utils import atomic_write_text
+        path = _home_verified_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, json.dumps({"identity": identity, "defaults_hash": defaults_hash,
+                                            "live_cache_sig": live_sig}), tmp_prefix=f"{path.name}.tmp-")
+    except OSError:
+        logger.debug("default plugins: could not write %s", _home_verified_path(), exc_info=True)
+
+
 def _fast_settled_hit(root: Path, allowed_homes: list[Path]) -> bool:
     """True when the settled marker proves the install identity, fresh live catalog cache, and every
-    allowed home's recorded defaults are unchanged — avoiding parsing all in-tree catalog YAML files."""
+    allowed home's recorded defaults are unchanged — avoiding parsing all in-tree catalog YAML files.
+    The cache is this home's: it matches when it is the one the settled pass saw, or when this home
+    already checked it against this settled record (:func:`_home_verified_for`)."""
     if default_entries is not _UNPATCHED_DEFAULT_ENTRIES:
         return False
     rec = _read_settled_record(_state(root, "settled"))
-    if rec["defaults_hash"] is None or rec["live_cache_sig"] is None or rec["defaults"] is None:
+    if rec["defaults_hash"] is None or rec["defaults"] is None:
         return False
     live_sig = _live_cache_signature()
-    if live_sig is None or live_sig != rec["live_cache_sig"] or rec["identity"] != _identity():
+    if live_sig is None or rec["identity"] != _identity():
+        return False
+    if live_sig != rec["live_cache_sig"] and not _home_verified_for(rec, live_sig):
         return False
     expected = rec["defaults"]
     return not expected or all(all(name in _recorded(home) for name in expected) for home in allowed_homes)
@@ -608,12 +649,16 @@ def step_install_default_plugins() -> dict:
                 return {"ok": True}
             saved_id, saved_hash = _read_settled(_state(root, "settled"))
             if saved_hash is not None and saved_id == _identity():
+                # Signature first: a cache replaced while it is read is then noted under the older
+                # signature, which never matches again, so the next start simply checks once more.
+                live_sig = _live_cache_signature()
                 cached_entries = _cached_default_entries()
                 if (
                     cached_entries is not None
                     and saved_hash == _defaults_hash(cached_entries)
                     and _all_recorded(allowed_homes, cached_entries)
                 ):
+                    _note_home_verified(saved_id, saved_hash, live_sig)
                     return {"ok": True}
         return {"ok": True, "spawned": spawn_install(), "owed": True}
     except (OSError, ValueError) as exc:  # unreadable profiles dir, failed spawn: still owed, retried next boot
