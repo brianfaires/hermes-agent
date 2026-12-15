@@ -75,6 +75,85 @@ class MixerChild:
         return samples
 
 
+class SpeechStream:
+    """A speech child that grows while it plays: a reply synthesized sentence by sentence appends
+    each clip as it lands, and the clips play back to back with no gap. While open and waiting
+    on the next clip it reads as silence, so the reply stays one utterance: ``speech_active``
+    holds, the bed stays ducked and no event ack slips in between sentences (#304). Every
+    method except :meth:`read_frame` takes the mixer lock; the mixer calls ``read_frame`` with
+    it already held."""
+
+    _COMPACT_BYTES = 1 << 20  # drop the consumed prefix past 1 MiB (~5 s) so the buffer stays small
+
+    def __init__(self, mixer: VoiceMixer, *, gain: float, fade_in_ms: int = 0):
+        self._mixer, self.gain = mixer, float(gain)
+        self._buf = bytearray()
+        self._pos = self._fade_done = 0
+        self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
+        self._closed = self._aborted = self._finished = False
+
+    def append(self, pcm: bytes) -> bool:
+        """Queue ``pcm`` after what is already queued; False once the stream was stopped,
+        aborted or its mixer closed (the caller stops producing)."""
+        with self._mixer._lock:
+            if self._aborted or self._closed or self._mixer._closed:
+                return False
+            self._buf += pcm
+            self._mixer._wake_player_locked()
+            return True
+
+    def close(self) -> None:
+        """No more clips: play out what is queued, then end."""
+        with self._mixer._lock:
+            self._closed = True
+
+    def abort(self) -> None:
+        """Drop everything not yet played and end now (idempotent)."""
+        with self._mixer._lock:
+            self._mixer._drop_stream_locked(self)
+
+    @property
+    def stopped(self) -> bool:
+        """True once aborted, stopped by the mixer or its mixer closed: nothing more will play."""
+        with self._mixer._lock:
+            return self._aborted or self._mixer._closed
+
+    @property
+    def done(self) -> bool:
+        """True once everything appended has played (after :meth:`close`) or the stream stopped."""
+        with self._mixer._lock:
+            return self._finished or self._aborted or self._mixer._closed
+
+    def remaining_seconds(self) -> float:
+        with self._mixer._lock:
+            return max(0, len(self._buf) - self._pos) / (BYTES_PER_MS * 1000)
+
+    def read_frame(self) -> Optional[np.ndarray]:
+        """Next 20 ms frame; silence while open and underrun; None once closed and drained."""
+        if self._finished or self._aborted:
+            return None
+        np = _require_numpy()
+        available = len(self._buf) - self._pos
+        if available <= 0 or (available < FRAME_SIZE and not self._closed):
+            if self._closed:
+                self._finished = True
+                return None
+            return np.zeros(FRAME_SIZE // SAMPLE_WIDTH, dtype=np.float32)
+        chunk = bytes(self._buf[self._pos:self._pos + FRAME_SIZE])
+        self._pos += len(chunk)
+        if len(chunk) < FRAME_SIZE:  # closed: the last partial frame, padded
+            chunk += b"\x00" * (FRAME_SIZE - len(chunk))
+        if self._pos >= self._COMPACT_BYTES:
+            del self._buf[:self._pos]
+            self._pos = 0
+        samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+        gain = self.gain
+        if self.fade_frames and self._fade_done < self.fade_frames:
+            self._fade_done += 1
+            gain *= self._fade_done / self.fade_frames
+        return samples * gain if gain != 1.0 else samples
+
+
 class VoiceMixer(discord.AudioSource):
     """Continuous ``discord.AudioSource`` mixing N children: :meth:`set_ambient` installs the
     looping idle bed, :meth:`play_speech` layers a one-shot clip over it (ducking the bed).
@@ -87,7 +166,7 @@ class VoiceMixer(discord.AudioSource):
                  duck_release_ms: int = 400):
         self._lock = threading.Lock()
         self._ambient: Optional[MixerChild] = None
-        self._speech: list[MixerChild] = []
+        self._speech: list[MixerChild | SpeechStream] = []
         self._ambient_gain, self._duck_gain, self._speech_gain = float(ambient_gain), float(duck_gain), float(speech_gain)
         # When speech ends, ramp the ambient back up over this many frames instead of jumping.
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
@@ -142,9 +221,36 @@ class VoiceMixer(discord.AudioSource):
         with self._lock:
             return self._speech_active
 
+    def open_speech_stream(self, pcm: bytes, *, gain: Optional[float] = None, fade_in_ms: int = 40) -> Optional[SpeechStream]:
+        """Start a growable speech child with ``pcm`` as its first clip (see :class:`SpeechStream`);
+        None when the mixer already closed."""
+        with self._lock:
+            if self._closed or not pcm:
+                return None
+            stream = SpeechStream(self, gain=self._speech_gain if gain is None else float(gain),
+                                  fade_in_ms=fade_in_ms)
+            stream._buf += pcm
+            self._speech.append(stream)
+            self._speech_active = True
+            self._duck_release_left = 0
+            if self._ambient is not None:
+                self._ambient.gain = self._duck_gain
+            self._wake_player_locked()
+            return stream
+
+    def _drop_stream_locked(self, stream: SpeechStream) -> None:
+        stream._aborted = True
+        if stream in self._speech:
+            self._speech.remove(stream)
+            if not self._speech and self._speech_active:
+                self._begin_duck_release_locked()
+
     def stop_speech(self) -> None:
         """Drop any in-flight speech immediately and release the duck."""
         with self._lock:
+            for child in self._speech:
+                if isinstance(child, SpeechStream):
+                    child._aborted = True
             self._speech.clear()
             self._begin_duck_release_locked()
 
@@ -161,7 +267,7 @@ class VoiceMixer(discord.AudioSource):
             acc: Optional[np.ndarray] = None
             # Speech children (drop exhausted ones; release duck when last ends)
             if self._speech:
-                still_live: list[MixerChild] = []
+                still_live: list[MixerChild | SpeechStream] = []
                 for child in self._speech:
                     frame = child.read_frame()
                     if frame is None:
@@ -204,6 +310,9 @@ class VoiceMixer(discord.AudioSource):
         with self._lock:
             self._closed = True
             self._ambient = None
+            for child in self._speech:
+                if isinstance(child, SpeechStream):
+                    child._aborted = True
             self._speech.clear()
             self._speech_active = False
 

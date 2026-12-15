@@ -1,0 +1,227 @@
+"""Discord voice-call mixer speech stream: a reply's sentence clips play back to back in order,
+an underrun between clips stays one utterance (so no event ack slips between sentences, #304), and
+stop, leaving the call or a cancelled caller end it. Companion to
+``test_discord_streamed_voice_reply.py`` (the speak path, which needs no numpy).
+"""
+
+import asyncio
+import os
+import sys
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from tests.waiting import async_wait_until
+
+# numpy ships only in the optional "audio-io"/"voice" extras; the mixer math needs it.
+np = pytest.importorskip("numpy")
+
+_DISCORD_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "plugins", "platforms", "discord",
+)
+if _DISCORD_DIR not in sys.path:
+    sys.path.insert(0, _DISCORD_DIR)
+
+import voice_mixer as vm
+
+from gateway.config import Platform, PlatformConfig
+
+
+def _clip(value: int, frames: float) -> bytes:
+    """Constant-valued 48k stereo s16 PCM, ``frames`` mixer frames long (fractions allowed)."""
+    samples = int(vm.SAMPLES_PER_FRAME * vm.CHANNELS * frames)
+    return np.full(samples, value, dtype=np.int16).tobytes()
+
+
+def _drain(mixer, frames: int) -> np.ndarray:
+    return np.concatenate([np.frombuffer(mixer.read(), dtype=np.int16) for _ in range(frames)])
+
+
+# ── mixer speech stream ────────────────────────────────────────────────────────────────────────
+
+class TestSpeechStream:
+    def test_clips_play_back_to_back_in_order_without_gaps(self):
+        mixer = vm.VoiceMixer()
+        stream = mixer.open_speech_stream(_clip(100, 2.5), fade_in_ms=0)
+        assert stream.append(_clip(200, 1.5)) and stream.append(_clip(300, 1.0))
+        stream.close()
+        out = _drain(mixer, 6)
+        played = out[out != 0]
+        # Frame-straddling clip boundaries join with no silence and no reordering.
+        expected = np.concatenate([np.full(len(_clip(v, f)) // 2, v, dtype=np.int16)
+                                   for v, f in ((100, 2.5), (200, 1.5), (300, 1.0))])
+        assert np.array_equal(played, expected)
+        assert np.array_equal(out[:len(expected)], expected)
+        assert stream.done and not mixer.speech_active
+
+    def test_underrun_holds_one_utterance_until_the_next_clip(self):
+        mixer = vm.VoiceMixer()
+        stream = mixer.open_speech_stream(_clip(100, 1), fade_in_ms=0)
+        assert np.all(_drain(mixer, 1) == 100)
+        # Next clip still synthesizing: silence, but the reply is still speaking.
+        for _ in range(5):
+            assert mixer.read() == vm.SILENCE_FRAME
+            assert mixer.speech_active and not stream.done
+        assert stream.append(_clip(200, 1))
+        assert np.all(_drain(mixer, 1) == 200)
+        stream.close()
+        mixer.read()
+        assert stream.done and not mixer.speech_active
+
+    def test_stop_speech_and_leaving_end_the_stream(self):
+        mixer = vm.VoiceMixer()
+        stream = mixer.open_speech_stream(_clip(100, 3))
+        mixer.stop_speech()
+        assert stream.stopped and stream.done and not stream.append(_clip(1, 1))
+        assert not mixer.speech_active
+
+        mixer = vm.VoiceMixer()
+        stream = mixer.open_speech_stream(_clip(100, 3))
+        mixer.cleanup()
+        assert stream.done and not stream.append(_clip(1, 1))
+        assert mixer.open_speech_stream(_clip(1, 1)) is None
+
+    def test_abort_drops_the_unplayed_rest(self):
+        mixer = vm.VoiceMixer()
+        stream = mixer.open_speech_stream(_clip(100, 5), fade_in_ms=0)
+        mixer.read()
+        stream.abort()
+        assert not mixer.speech_active and mixer.read() == vm.SILENCE_FRAME
+
+
+# ── Discord adapter ────────────────────────────────────────────────────────────────────────────
+
+def _make_adapter(fx_cfg=None):
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    adapter = object.__new__(DiscordAdapter)
+    adapter.platform = Platform.DISCORD
+    adapter.config = PlatformConfig(enabled=True, extra={})
+    adapter._client = MagicMock()
+    adapter._voice_clients, adapter._voice_text_channels, adapter._voice_mixers = {}, {}, {}
+    adapter._voice_timeout_tasks, adapter._voice_receivers = {}, {}
+    adapter._voice_fx_cfg = fx_cfg if fx_cfg is not None else {
+        "enabled": True, "speech_gain": 1.0, "ack_enabled": True, "event_acks_enabled": True}
+    adapter._reset_voice_timeout = MagicMock()
+    adapter._cancel_voice_timeout = MagicMock()
+    return adapter
+
+
+def _in_call(adapter, gid=111, chat="555"):
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    adapter._voice_clients[gid] = vc
+    adapter._voice_text_channels[gid] = int(chat)
+    mixer = vm.VoiceMixer()
+    adapter._voice_mixers[gid] = mixer
+    return mixer
+
+
+class _Player:
+    """discord.py's sender thread, as an asyncio task: one mixer frame per tick."""
+
+    def __init__(self, mixer):
+        self.mixer, self.frames, self.running = mixer, [], True
+        self.task = asyncio.ensure_future(self._run())
+
+    async def _run(self):
+        while self.running:
+            frame = self.mixer.read()
+            if frame != vm.SILENCE_FRAME:
+                self.frames.append(np.frombuffer(frame, dtype=np.int16))
+            await asyncio.sleep(0)
+
+    async def stop(self):
+        self.running = False
+        await self.task
+
+    def played(self):
+        out = np.concatenate(self.frames) if self.frames else np.array([], dtype=np.int16)
+        return out[out != 0]
+
+
+class TestPlayTtsClips:
+    @pytest.mark.asyncio
+    async def test_plays_clips_in_order_as_they_arrive(self):
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        pcm = {"a": _clip(100, 3), "b": _clip(200, 2), "c": _clip(300, 2)}
+        player = _Player(mixer)
+
+        async def clips():
+            for name in "abc":
+                yield name
+                for _ in range(20):  # the next clip is still synthesizing
+                    await asyncio.sleep(0)
+
+        with patch.object(vm, "decode_to_pcm", side_effect=pcm.__getitem__):
+            result = await adapter.play_tts_clips("555", clips())
+        await player.stop()
+        assert result.success
+        expected = np.concatenate([np.frombuffer(pcm[n], dtype=np.int16) for n in "abc"])
+        played, faded = player.played(), 2 * vm.SAMPLES_PER_FRAME * vm.CHANNELS  # 40 ms fade-in
+        assert len(played) == len(expected)
+        assert np.array_equal(played[faded:], expected[faded:])
+        adapter._reset_voice_timeout.assert_called_once_with(111)
+
+    @pytest.mark.asyncio
+    async def test_cancel_drops_the_unplayed_rest(self):
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        never = asyncio.Event()
+
+        async def clips():
+            yield "a"
+            await never.wait()
+
+        with patch.object(vm, "decode_to_pcm", return_value=_clip(100, 50)):
+            task = asyncio.ensure_future(adapter.play_tts_clips("555", clips()))
+            await async_wait_until(lambda: mixer.speech_active, what="first clip queued")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not mixer.speech_active and mixer.read() == vm.SILENCE_FRAME
+
+    @pytest.mark.asyncio
+    async def test_leaving_the_call_ends_the_reply(self):
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        left = asyncio.Event()
+
+        async def clips():
+            yield "a"
+            await left.wait()
+            yield "b"
+
+        with patch.object(vm, "decode_to_pcm", return_value=_clip(100, 50)):
+            task = asyncio.ensure_future(adapter.play_tts_clips("555", clips()))
+            await async_wait_until(lambda: mixer.speech_active, what="first clip queued")
+            mixer.cleanup()
+            left.set()
+            result = await asyncio.wait_for(task, timeout=5)
+        assert result.success  # the first clip played
+
+    @pytest.mark.asyncio
+    async def test_no_event_ack_between_sentences(self):
+        """#304: an event phrase never layers over live speech, and a reply waiting on its next
+        clip is still live speech."""
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        gate = asyncio.Event()
+
+        async def clips():
+            yield "a"
+            await gate.wait()
+            yield "b"
+
+        with patch.object(vm, "decode_to_pcm", return_value=_clip(100, 1)):
+            task = asyncio.ensure_future(adapter.play_tts_clips("555", clips()))
+            await async_wait_until(lambda: mixer.speech_active, what="first clip queued")
+            _drain(mixer, 3)  # first clip played out; second not here yet
+            with patch("tools.tts_tool.text_to_speech_tool") as tts:
+                assert await adapter.play_ack_in_voice(111, "Cancelled.", event="cancellation") is False
+            tts.assert_not_called()
+            gate.set()
+            player = _Player(mixer)
+            assert (await asyncio.wait_for(task, timeout=5)).success
+            await player.stop()

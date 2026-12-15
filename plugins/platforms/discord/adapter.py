@@ -27,7 +27,7 @@ import time
 import traceback
 from collections import defaultdict
 from contextlib import nullcontext, suppress
-from typing import Callable, Dict, List, Optional, Any, Tuple
+from typing import AsyncIterator, Callable, Dict, List, Optional, Any, Tuple
 from urllib.parse import quote, urljoin
 
 from agent.async_utils import (consume_detached_task_result as _consume_background_task_result)
@@ -3355,6 +3355,71 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return SendResult(success=success)
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
 
+    def _streaming_voice_guild(self, chat_id: str) -> Optional[int]:
+        """Guild whose connected call is bound to ``chat_id`` and plays through a mixer, else None."""
+        mixers = getattr(self, "_voice_mixers", None) or {}
+        for gid, text_ch_id in self._voice_text_channels.items():
+            if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid) and mixers.get(gid) is not None:
+                return gid
+        return None
+
+    def streams_tts_for_chat(self, chat_id: str) -> bool:
+        """True when a reply for ``chat_id`` can start speaking on its first clip
+        (:meth:`play_tts_clips`): the chat's call is connected and mixed."""
+        return self._streaming_voice_guild(chat_id) is not None
+
+    async def play_tts_clips(self, chat_id: str, clips: AsyncIterator[str]) -> SendResult:
+        """Speak a reply whose audio arrives as ordered clip files: the first plays as soon as it
+        decodes and each later one queues gaplessly behind it on one mixer speech stream. Returns
+        once everything queued has played. The clip files stay the caller's to delete.
+
+        Leaving the call (the mixer closes) or a mixer ``stop_speech`` ends it early; a cancelled
+        caller drops the unplayed rest. ``success`` means at least one clip played."""
+        gid = self._streaming_voice_guild(chat_id)
+        mixer = (getattr(self, "_voice_mixers", None) or {}).get(gid) if gid is not None else None
+        if mixer is None:
+            return SendResult(success=False, error="not in a mixed voice call")
+        decode_to_pcm = _voice_mixer_module().decode_to_pcm
+        speech_gain = float(self._voice_fx_cfg.get("speech_gain", 1.0))
+        stream, played = None, 0
+        self._cancel_voice_timeout(gid)
+        try:
+            async for path in clips:
+                pcm = await asyncio.to_thread(decode_to_pcm, path)
+                if not pcm:
+                    logger.warning("[%s] Streamed TTS clip did not decode; ending the reply after %d clips",
+                                   self.name, played)
+                    break
+                if stream is None:
+                    if self._voice_mixers.get(gid) is not mixer:
+                        break  # the call changed while the first clip synthesized
+                    stream = mixer.open_speech_stream(self._lead_silence_bytes() + pcm, gain=speech_gain)
+                    if stream is None:
+                        break
+                    logger.info("[%s] Playing TTS in voice channel (guild=%d, streamed)", self.name, gid)
+                elif not stream.append(pcm):
+                    break  # stopped or left the call: nothing more will play
+                played += 1
+            if stream is not None:
+                stream.close()
+                # Same bound as a whole-file reply: the configured floor or what is left plus padding.
+                limit = max(float(self._playback_timeout_limit()),
+                            stream.remaining_seconds() + float(self.PLAYBACK_TIMEOUT_PADDING))
+                wait_start = time.monotonic()
+                while not stream.done:
+                    if time.monotonic() - wait_start > limit:
+                        logger.warning("Streamed speech playback timed out after %.1fs", limit)
+                        stream.abort()
+                        break
+                    await asyncio.sleep(0.05)
+                if getattr(mixer, "closed", False):
+                    logger.info("Streamed speech ended early: the mixer closed (voice left or player stopped; "
+                                "guild=%d)", gid)
+            return SendResult(success=played > 0)
+        finally:
+            if stream is not None and not stream.done:
+                stream.abort()  # cancelled mid-reply: drop the unplayed rest
+            self._reset_voice_timeout(gid)
 
     # --- Voice channel methods (join / leave / play) ---
 
