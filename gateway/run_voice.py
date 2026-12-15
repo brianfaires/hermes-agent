@@ -660,7 +660,9 @@ class GatewayVoiceMixin:
     async def _deliver_voice_reply(self, event: MessageEvent, audio_paths: list[str]) -> None:
         """Play the files in the connected voice channel, else send them as voice messages."""
         adapter = self._delivery_adapter_for(event.source)
-        guild_id = self._get_guild_id(event)
+        # An internal turn (background delegation result, process notice) has no Discord message to
+        # read a guild from; the chat's live voice-call binding supplies it so the reply is heard.
+        guild_id = self._get_guild_id(event) or self._voice_ack_guild_for(event.source)
         play = getattr(adapter, "play_in_voice_channel", None)
         is_in_vc = getattr(adapter, "is_in_voice_channel", None)
         if guild_id and callable(play) and callable(is_in_vc) and is_in_vc(guild_id):
