@@ -897,12 +897,14 @@ discord:
       - "Let me look into that."
       - "One moment."
       - "Checking on that now."
+    progress_lines_enabled: true  # speak short mid-turn commentary ("Checking the logs.")
 ```
 
 Notes:
 - Set `voice_channel_inactivity_timeout_seconds: 0` if you want the bot to remain in the voice channel until an explicit `/voice leave` or manual disconnect. The default preserves the historical 300-second idle auto-leave.
 - `voice_playback_timeout_seconds` is a floor, not a hard cap for long TTS. Hermes probes the generated audio duration and waits for `duration + 30s` when that is longer than the configured floor.
 - The acknowledgement fires at most once per turn, only when the bot is in a voice channel and the mixer is active. It uses your configured TTS provider.
+- With the mixer active, short mid-turn commentary the agent writes while it works ("Checking the logs.") is also spoken in the call, on the same provider and voice; one line stands in for the generic acknowledgement. Lines play one at a time in the order written, never over other speech, and wait while someone in the call is talking (a line in progress stops if someone starts). Lines not yet spoken are dropped when the reply starts or the turn is interrupted. Commentary over 160 characters, and lines past six in one turn, stay text-only. The text still posts to the chat as before. Set `progress_lines_enabled: false` to keep commentary text-only.
 - With the mixer active, a spoken reply to voice input starts playing once its first sentence is synthesized instead of after the whole reply. The rest is synthesized a clip of a few sentences at a time on the same provider and voice, and the clips play back to back without gaps. A one-sentence reply is synthesized whole as before. This sends a few more TTS requests per reply for the same number of characters.
 - `ambient_path` accepts any file `ffmpeg` can decode; it's looped seamlessly. Leave it empty to use the built-in synthesised pad (no asset needed).
 - All settings live in `config.yaml` (not `.env`) — they're behavioral, not secrets.

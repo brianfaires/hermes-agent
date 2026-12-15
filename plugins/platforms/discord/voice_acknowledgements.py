@@ -33,6 +33,7 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
                                  # voice socket's warm-up doesn't clip the first word
         "ack_enabled": True,     # speak a short phrase before tool calls
         "ack_phrases": None,     # None = the caller's localized defaults
+        "progress_lines_enabled": True,  # speak short mid-turn commentary in the call
     }
     defaults.update({key: None for keys in _CONFIG_KEYS.values() for key in keys})
     defaults.update(event_acks_enabled=False, session_resume_user_turn_threshold=2)

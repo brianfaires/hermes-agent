@@ -1017,6 +1017,38 @@ class GatewayTurnProgressMixin:
         except Exception as err:
             logger.debug("voice ack schedule failed: %s", err)
 
+    def voice_progress_callback(self, text: str) -> None:
+        """Interim commentary in a turn bound to a mixed Discord call: speak it as a short progress
+        line (gateway/voice_progress.py). A line stands in for the generic one-time tool-call ack;
+        the commentary's text delivery is unchanged."""
+        ctx = self._ctx
+        guild = ctx._voice_ack_guild[0]
+        if guild is None or not ctx._run_still_current() or self._agent_interrupted():
+            return
+        adapter = self._runner._delivery_adapter_for(ctx.source)
+        enabled = getattr(adapter, "voice_progress_enabled", None)
+        if not callable(enabled) or not enabled(guild):
+            return  # lines off or no mixer: the generic ack still plays
+        from gateway.voice_progress import MAX_LINES_PER_TURN, progress_line, speak_progress_line
+        line = progress_line(adapter, text)
+        spoken = ctx._voice_progress_spoken
+        if not line or spoken[0] >= MAX_LINES_PER_TURN:
+            return
+        spoken[0] += 1
+        ctx._voice_ack_fired[0] = True
+        result_holder = getattr(ctx, "result_holder", None)
+
+        def still_current() -> bool:
+            return bool(ctx._run_still_current()) and not self._agent_interrupted()
+
+        def turn_working() -> bool:  # False once the agent produced its answer
+            return not result_holder or result_holder[0] is None
+        try:
+            self._schedule(speak_progress_line(adapter, ctx.source, guild, line, still_current, turn_working),
+                           "voice progress scheduling error", loop=ctx._voice_ack_loop)
+        except Exception as err:
+            logger.debug("voice progress schedule failed: %s", err)
+
     # Slack-native task cards ride agent.tool_start_callback / tool_complete_callback so start and
     # completion correlate by the REAL tool-call id; name-correlated progress_callback text events
     # would duplicate cards and mispair concurrent calls.
