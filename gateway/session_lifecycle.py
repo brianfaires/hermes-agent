@@ -162,13 +162,24 @@ class SessionLifecycleMixin:
         return "suspended" if entry.suspended else None
 
     def _update_entry(self, session_key: str, mutate) -> bool:
-        """Apply ``mutate(entry)`` under ``_lock`` and full-save; False when the entry is missing
-        or *mutate* returned False (nothing to persist)."""
+        """Apply ``mutate(entry)`` under ``_lock`` and persist it; False when the entry is missing
+        or *mutate* returned False (nothing to persist). A mutation that keeps the route's
+        session_id (metadata, flags, cwd) persists through the single-row upsert, as the per-turn
+        bookkeeping does: a full rewrite re-serializes the whole index and fsyncs the multi-MB
+        sessions.json mirror, about 1.5 s at 6.5k routes, and the session-reset-policy plugin's
+        clock stamp runs on every inbound message, on the event loop. A session_id change is a
+        structural transition and keeps the full rewrite."""
         with self._lock:
             entry = self._entry_locked(session_key)
-            if entry is None or mutate(entry) is False:
+            if entry is None:
                 return False
-            self._save()
+            session_id = entry.session_id
+            if mutate(entry) is False:
+                return False
+            if entry.session_id != session_id:
+                self._save()
+            else:
+                self._save_entry(session_key, entry_data=entry.to_dict(), lock_held=True)
             return True
 
     def _update_all_entries_locked(self, mutate) -> int:
