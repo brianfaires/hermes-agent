@@ -605,3 +605,15 @@ class TestInterimCallbackWiring:
         consumer, interim_cb, spoken = self._interim_cb(monkeypatch, None)
         interim_cb("Checking the logs.", already_streamed=False)
         assert spoken == [] and consumer.commentary == ["Checking the logs."]
+
+    def test_a_voice_failure_never_drops_the_text(self, monkeypatch):
+        from gateway.run_turn_runner import TurnRunner
+
+        consumer, interim_cb, _spoken = self._interim_cb(monkeypatch, 77)
+
+        def _boom(self, text):
+            raise RuntimeError("voice path broke")
+
+        monkeypatch.setattr(TurnRunner, "voice_progress_callback", _boom)
+        interim_cb("Checking the logs.", already_streamed=False)
+        assert consumer.commentary == ["Checking the logs."]
