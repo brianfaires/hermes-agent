@@ -61,6 +61,7 @@ async def synthesize_auto_tts(adapter, text_content: str, source, output_path_fo
 # Clips synthesized at once: the one playing next plus one ahead. Each clip plays for several times
 # its synthesis time, so two keep the queue ahead without pressing the provider's concurrency cap.
 _CLIP_SYNTH_CONCURRENCY = 2
+_CLIP_RETRY_PAUSE_SECONDS = 0.75
 # Clip syntheses still running after their reply ended (cancelled, stopped, failed): held until they
 # finish so their files are removed, never cancelled mid-request (the worker thread would orphan them).
 _ORPHANED_CLIPS: set = set()
@@ -103,21 +104,26 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
         return None
     if len(clips) < 2:
         return None  # one clip is the whole-file request
-    gate, stopped = asyncio.Semaphore(_CLIP_SYNTH_CONCURRENCY), False
+    # ``halt`` stops clips that have not started: set once the reply ends for any reason (played
+    # out, a clip failed, the adapter stopped pulling, the caller was cancelled).
+    gate, halt = asyncio.Semaphore(_CLIP_SYNTH_CONCURRENCY), asyncio.Event()
 
     async def synthesize_clip(text: str) -> tuple[Optional[str], list[str]]:
-        """One retry: a refused request (e.g. the provider's concurrency cap) must not cut a
-        reply short. Failed requests are not billed."""
+        """One retry after a short pause: a refused request (e.g. the provider's concurrency cap,
+        which frees as soon as another request finishes) must not cut a reply short. Never raises;
+        failed requests are not billed."""
         async with gate:  # FIFO: clips start in reply order
             requested, paths = None, []
             for attempt in (1, 2):
-                if stopped:
+                if attempt == 2:
+                    await asyncio.sleep(_CLIP_RETRY_PAUSE_SECONDS)
+                if halt.is_set():
                     break
-                if requested is not None:
-                    with contextlib.suppress(OSError):
-                        os.remove(requested)
-                requested = build_auto_tts_output_path(adapter.platform)
                 try:
+                    if requested is not None:
+                        with contextlib.suppress(OSError):
+                            os.remove(requested)
+                    requested = build_auto_tts_output_path(adapter.platform)
                     async with _profile_scope(adapter, source):
                         paths = await asyncio.to_thread(_synthesize, text, requested)
                 except Exception as clip_err:
@@ -130,20 +136,27 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
     tasks = [asyncio.ensure_future(synthesize_clip(text)) for text in clips]
 
     async def clip_paths():
-        for index, task in enumerate(tasks):
-            _requested, paths = await asyncio.shield(task)
-            if not paths:
-                logger.warning("[%s] Streamed TTS clip %d/%d produced no audio; the reply ends there",
-                               adapter.name, index + 1, len(tasks))
-                return
-            for path in paths:
-                yield path
+        try:
+            for index, task in enumerate(tasks):
+                _requested, paths = await asyncio.shield(task)
+                if not paths:
+                    logger.warning("[%s] Streamed TTS clip %d/%d produced no audio; the reply ends there",
+                                   adapter.name, index + 1, len(tasks))
+                    return
+                for path in paths:
+                    yield path
+        finally:
+            halt.set()
 
     try:
         if not (await asyncio.shield(tasks[0]))[1]:
             return None  # nothing audible: the whole-file path tries the reply once more
         first_ready = time.monotonic() - started
-        result = await play(source.chat_id, clip_paths())
+        try:
+            result = await play(source.chat_id, clip_paths())
+        except Exception as play_err:  # never fail the text reply; never replay audio that may have played
+            logger.warning("[%s] Streamed TTS playback failed: %s", adapter.name, play_err, exc_info=True)
+            return False
         if not getattr(result, "success", False):
             return None
         record_delivery(result)
@@ -151,7 +164,7 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
                     adapter.name, len(clips), first_ready, sum(map(len, clips)))
         return True
     finally:
-        stopped = True
+        halt.set()
         for task in tasks:
             if task.done():
                 _discard_clip_files(task)

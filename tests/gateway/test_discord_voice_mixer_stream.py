@@ -73,7 +73,7 @@ class TestSpeechStream:
         mixer = vm.VoiceMixer()
         stream = mixer.open_speech_stream(_clip(100, 3))
         mixer.stop_speech()
-        assert stream.stopped and stream.done and not stream.append(_clip(1, 1))
+        assert stream.done and not stream.append(_clip(1, 1))
         assert not mixer.speech_active
 
         mixer = vm.VoiceMixer()
@@ -200,6 +200,66 @@ class TestPlayTtsClips:
             left.set()
             result = await asyncio.wait_for(task, timeout=5)
         assert result.success  # the first clip played
+
+    @pytest.mark.asyncio
+    async def test_leaving_while_the_next_clip_synthesizes_returns_without_waiting_for_it(self):
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        never, closed = asyncio.Event(), []
+
+        async def clips():
+            try:
+                yield "a"
+                await never.wait()  # a provider request that never answers
+                yield "b"
+            finally:
+                closed.append(True)
+
+        with patch.object(vm, "decode_to_pcm", return_value=_clip(100, 50)):
+            task = asyncio.ensure_future(adapter.play_tts_clips("555", clips()))
+            await async_wait_until(lambda: mixer.speech_active, what="first clip queued")
+            mixer.cleanup()
+            result = await asyncio.wait_for(task, timeout=5)
+        assert result.success and closed == [True]
+
+    @pytest.mark.asyncio
+    async def test_a_stalled_clip_ends_the_reply_instead_of_holding_silence(self):
+        adapter = _make_adapter()
+        adapter.STREAMED_TTS_STALL_SECONDS = 0.2
+        mixer = _in_call(adapter)
+        never = asyncio.Event()
+
+        async def clips():
+            yield "a"
+            await never.wait()
+            yield "b"
+
+        player = _Player(mixer)
+        with patch.object(vm, "decode_to_pcm", return_value=_clip(100, 1)):
+            result = await asyncio.wait_for(adapter.play_tts_clips("555", clips()), timeout=5)
+        await player.stop()
+        assert result.success and not mixer.speech_active
+
+    @pytest.mark.asyncio
+    async def test_an_undecodable_clip_stops_the_source_at_once(self):
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        pulled, closed = [], []
+
+        async def clips():
+            try:
+                for name in ("a", "bad", "c"):
+                    pulled.append(name)
+                    yield name
+            finally:
+                closed.append(True)
+
+        player = _Player(mixer)
+        pcm = {"a": _clip(100, 2), "bad": None}
+        with patch.object(vm, "decode_to_pcm", side_effect=pcm.get):
+            result = await asyncio.wait_for(adapter.play_tts_clips("555", clips()), timeout=5)
+        await player.stop()
+        assert result.success and pulled == ["a", "bad"] and closed == [True]
 
     @pytest.mark.asyncio
     async def test_no_event_ack_between_sentences(self):

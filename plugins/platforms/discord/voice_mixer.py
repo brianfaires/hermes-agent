@@ -7,6 +7,7 @@ discord.py's sender thread while children change on the asyncio loop, hence the 
 
 import logging
 import threading
+from collections import deque
 from typing import TYPE_CHECKING, Callable, List, Optional
 
 import discord
@@ -81,16 +82,18 @@ class SpeechStream:
     on the next clip it reads as silence, so the reply stays one utterance: ``speech_active``
     holds, the bed stays ducked and no event ack slips in between sentences (#304). Every
     method except :meth:`read_frame` takes the mixer lock; the mixer calls ``read_frame`` with
-    it already held."""
-
-    _COMPACT_BYTES = 1 << 20  # drop the consumed prefix past 1 MiB (~5 s) so the buffer stays small
+    it already held. Clips queue as-is, so a lock hold copies one frame, never the backlog."""
 
     def __init__(self, mixer: VoiceMixer, *, gain: float, fade_in_ms: int = 0):
         self._mixer, self.gain = mixer, float(gain)
-        self._buf = bytearray()
-        self._pos = self._fade_done = 0
+        self._clips: deque[bytes] = deque()
+        self._head = self._queued = self._fade_done = 0  # offset into _clips[0]; unplayed bytes
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._closed = self._aborted = self._finished = False
+
+    def _push_locked(self, pcm: bytes) -> None:
+        self._clips.append(bytes(pcm))
+        self._queued += len(pcm)
 
     def append(self, pcm: bytes) -> bool:
         """Queue ``pcm`` after what is already queued; False once the stream was stopped,
@@ -98,8 +101,9 @@ class SpeechStream:
         with self._mixer._lock:
             if self._aborted or self._closed or self._mixer._closed:
                 return False
-            self._buf += pcm
-            self._mixer._wake_player_locked()
+            if pcm:
+                self._push_locked(pcm)
+                self._mixer._wake_player_locked()
             return True
 
     def close(self) -> None:
@@ -113,39 +117,46 @@ class SpeechStream:
             self._mixer._drop_stream_locked(self)
 
     @property
-    def stopped(self) -> bool:
-        """True once aborted, stopped by the mixer or its mixer closed: nothing more will play."""
-        with self._mixer._lock:
-            return self._aborted or self._mixer._closed
-
-    @property
     def done(self) -> bool:
-        """True once everything appended has played (after :meth:`close`) or the stream stopped."""
+        """True once everything appended has played (after :meth:`close`), the stream was
+        aborted or stopped, or its mixer closed: nothing more will play."""
         with self._mixer._lock:
             return self._finished or self._aborted or self._mixer._closed
 
     def remaining_seconds(self) -> float:
+        """Queued audio not yet played (0 while underrun)."""
         with self._mixer._lock:
-            return max(0, len(self._buf) - self._pos) / (BYTES_PER_MS * 1000)
+            return self._queued / (BYTES_PER_MS * 1000)
+
+    def _take_locked(self, size: int) -> bytes:
+        parts = []
+        while size > 0 and self._clips:
+            clip = self._clips[0]
+            part = clip[self._head:self._head + size]
+            parts.append(part)
+            size -= len(part)
+            self._head += len(part)
+            if self._head >= len(clip):
+                self._clips.popleft()
+                self._head = 0
+        out = b"".join(parts)
+        self._queued -= len(out)
+        return out
 
     def read_frame(self) -> Optional[np.ndarray]:
         """Next 20 ms frame; silence while open and underrun; None once closed and drained."""
         if self._finished or self._aborted:
             return None
         np = _require_numpy()
-        available = len(self._buf) - self._pos
-        if available <= 0 or (available < FRAME_SIZE and not self._closed):
+        if self._queued <= 0 or (self._queued < FRAME_SIZE and not self._closed):
             if self._closed:
                 self._finished = True
                 return None
+            # Underrun: hold a partial tail (it joins the next clip seamlessly) and send silence.
             return np.zeros(FRAME_SIZE // SAMPLE_WIDTH, dtype=np.float32)
-        chunk = bytes(self._buf[self._pos:self._pos + FRAME_SIZE])
-        self._pos += len(chunk)
+        chunk = self._take_locked(FRAME_SIZE)
         if len(chunk) < FRAME_SIZE:  # closed: the last partial frame, padded
             chunk += b"\x00" * (FRAME_SIZE - len(chunk))
-        if self._pos >= self._COMPACT_BYTES:
-            del self._buf[:self._pos]
-            self._pos = 0
         samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
         gain = self.gain
         if self.fade_frames and self._fade_done < self.fade_frames:
@@ -229,7 +240,7 @@ class VoiceMixer(discord.AudioSource):
                 return None
             stream = SpeechStream(self, gain=self._speech_gain if gain is None else float(gain),
                                   fade_in_ms=fade_in_ms)
-            stream._buf += pcm
+            stream._push_locked(pcm)
             self._speech.append(stream)
             self._speech_active = True
             self._duck_release_left = 0

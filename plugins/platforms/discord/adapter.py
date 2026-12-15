@@ -3368,23 +3368,67 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         (:meth:`play_tts_clips`): the chat's call is connected and mixed."""
         return self._streaming_voice_guild(chat_id) is not None
 
+    # How long a started reply may sit silent on a stalled clip synthesis before it ends there.
+    STREAMED_TTS_STALL_SECONDS = 12.0
+
+    async def _next_streamed_clip(self, clips: AsyncIterator[str], stream: Any) -> Optional[str]:
+        """The next clip path, or None: no more clips, the stream ended (call left, ``stop_speech``)
+        or it sat silent ``STREAMED_TTS_STALL_SECONDS`` waiting on a stalled synthesis. Watches the
+        stream while it waits, so leaving the call never waits out a slow provider request."""
+        async def pull():
+            return await anext(clips, None)
+
+        nxt = asyncio.ensure_future(pull())
+        silent_since = None
+        try:
+            while True:
+                done, _pending = await asyncio.wait({nxt}, timeout=0.05)
+                if done:
+                    return nxt.result()
+                if stream is None:
+                    continue
+                if stream.done:
+                    return None
+                if stream.remaining_seconds() > 0:
+                    silent_since = None
+                elif silent_since is None:
+                    silent_since = time.monotonic()
+                elif time.monotonic() - silent_since > self.STREAMED_TTS_STALL_SECONDS:
+                    logger.warning("[%s] Streamed TTS: the next clip stalled for %.0fs; ending the reply there",
+                                   self.name, self.STREAMED_TTS_STALL_SECONDS)
+                    return None
+        finally:
+            if not nxt.done():
+                nxt.cancel()
+                await asyncio.wait({nxt})  # settle before the producer is closed
+
+    @staticmethod
+    async def _close_clip_source(clips: AsyncIterator[str]) -> None:
+        """Close the producer now, so it stops synthesizing clips nobody will hear."""
+        aclose = getattr(clips, "aclose", None)
+        if callable(aclose):
+            with suppress(Exception):
+                await aclose()
+
     async def play_tts_clips(self, chat_id: str, clips: AsyncIterator[str]) -> SendResult:
         """Speak a reply whose audio arrives as ordered clip files: the first plays as soon as it
         decodes and each later one queues gaplessly behind it on one mixer speech stream. Returns
-        once everything queued has played. The clip files stay the caller's to delete.
+        once everything queued has played. The clip files stay the caller's to delete; the clip
+        source is closed as soon as no more clips will play.
 
-        Leaving the call (the mixer closes) or a mixer ``stop_speech`` ends it early; a cancelled
-        caller drops the unplayed rest. ``success`` means at least one clip played."""
+        Leaving the call (the mixer closes), a mixer ``stop_speech`` or a stalled clip ends it
+        early; a cancelled caller drops the unplayed rest. ``success`` means a clip played."""
         gid = self._streaming_voice_guild(chat_id)
         mixer = (getattr(self, "_voice_mixers", None) or {}).get(gid) if gid is not None else None
         if mixer is None:
+            await self._close_clip_source(clips)
             return SendResult(success=False, error="not in a mixed voice call")
         decode_to_pcm = _voice_mixer_module().decode_to_pcm
         speech_gain = float(self._voice_fx_cfg.get("speech_gain", 1.0))
         stream, played = None, 0
         self._cancel_voice_timeout(gid)
         try:
-            async for path in clips:
+            while (path := await self._next_streamed_clip(clips, stream)) is not None:
                 pcm = await asyncio.to_thread(decode_to_pcm, path)
                 if not pcm:
                     logger.warning("[%s] Streamed TTS clip did not decode; ending the reply after %d clips",
@@ -3400,6 +3444,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 elif not stream.append(pcm):
                     break  # stopped or left the call: nothing more will play
                 played += 1
+            await self._close_clip_source(clips)
             if stream is not None:
                 stream.close()
                 # Same bound as a whole-file reply: the configured floor or what is left plus padding.
@@ -3408,7 +3453,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 wait_start = time.monotonic()
                 while not stream.done:
                     if time.monotonic() - wait_start > limit:
-                        logger.warning("Streamed speech playback timed out after %.1fs", limit)
+                        logger.warning("[%s] Streamed speech playback timed out after %.1fs (guild=%d)",
+                                       self.name, limit, gid)
                         stream.abort()
                         break
                     await asyncio.sleep(0.05)
@@ -3418,7 +3464,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return SendResult(success=played > 0)
         finally:
             if stream is not None and not stream.done:
-                stream.abort()  # cancelled mid-reply: drop the unplayed rest
+                stream.abort()  # cancelled or stalled mid-reply: drop the unplayed rest
+            await self._close_clip_source(clips)
             self._reset_voice_timeout(gid)
 
     # --- Voice channel methods (join / leave / play) ---

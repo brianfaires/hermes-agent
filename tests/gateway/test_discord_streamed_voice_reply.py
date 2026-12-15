@@ -83,6 +83,11 @@ def _fake_tts(calls, fail=(), fail_once=()):
     return fake
 
 
+@pytest.fixture(autouse=True)
+def _no_retry_pause(monkeypatch):
+    monkeypatch.setattr(base_auto_tts, "_CLIP_RETRY_PAUSE_SECONDS", 0)
+
+
 def _streaming_adapter(platform=Platform.DISCORD):
     played = []
 
@@ -139,6 +144,34 @@ class TestSpeakStreamed:
                 patch("tools.tts_tool.text_to_speech_tool", side_effect=_fake_tts(calls, fail={clips[1]})):
             assert await base_auto_tts.speak_streamed(adapter, _voice_event(), _REPLY, print) is True
         assert len(played) == 1 and calls.count(clips[0]) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_clip_stops_the_clips_not_yet_started_and_cleans_up(self):
+        """Clips after a failure are never synthesized (no characters billed for audio nobody
+        hears); the ones already in flight finish in the background and their files are removed."""
+        import threading
+        from tests.waiting import async_wait_until
+        reply = " ".join(f"Sentence number {n} of this fairly long spoken reply." for n in range(1, 25))
+        clips = plan_reply_clips(reply)
+        assert len(clips) >= 6
+        release, calls, written = threading.Event(), [], []
+        base = _fake_tts(calls, fail={clips[1]})
+
+        def fake(*, text, output_path=None):
+            if text in clips[2:]:
+                release.wait(10)  # still synthesizing when the reply ends
+            written.append(output_path)
+            return base(text=text, output_path=output_path)
+
+        adapter, played = _streaming_adapter()
+        with patch("tools.tts_tool.check_tts_requirements", return_value=True), \
+                patch("tools.tts_tool.text_to_speech_tool", side_effect=fake):
+            assert await base_auto_tts.speak_streamed(adapter, _voice_event(), reply, print) is True
+            release.set()
+            await async_wait_until(lambda: not base_auto_tts._ORPHANED_CLIPS, what="in-flight clips settled")
+        assert len(played) == 1
+        assert not set(calls) & set(clips[4:])  # at most the two clips already in flight ran
+        assert not any(os.path.exists(p) for p in written)
 
     @pytest.mark.asyncio
     async def test_a_refused_clip_request_is_retried_once(self):
