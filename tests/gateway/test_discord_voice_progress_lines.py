@@ -269,6 +269,79 @@ class TestProgressQueue:
         assert mixer.heard == []
 
     @pytest.mark.asyncio
+    async def test_a_line_not_started_when_the_answer_is_ready_or_it_went_stale(self, decode):
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        decode.pcm = {"x": _pcm("1", 0.2)}
+        ticket = adapter.reserve_voice_progress(111)
+        assert await adapter.play_voice_progress(ticket, "x", turn_working=lambda: False) is False
+        adapter.VOICE_PROGRESS_MAX_AGE_SECONDS = 0.0
+        ticket = adapter.reserve_voice_progress(111)
+        await asyncio.sleep(0.01)
+        assert await adapter.play_voice_progress(ticket, "x") is False
+        assert mixer.heard == []
+
+    @pytest.mark.asyncio
+    async def test_an_interrupt_cuts_a_playing_line(self, decode):
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        interrupted = [False]
+        decode.pcm = {"one": _pcm("1", 10)}
+        ticket = adapter.reserve_voice_progress(111)
+        playing = asyncio.ensure_future(adapter.play_voice_progress(
+            ticket, "one", still_current=lambda: not interrupted[0]))
+        await async_wait_until(lambda: mixer.speech_active, what="line playing")
+        interrupted[0] = True  # /stop
+        assert await asyncio.wait_for(playing, 2) is True
+        assert not mixer.speech_active
+
+    @pytest.mark.asyncio
+    async def test_the_tool_call_ack_never_lands_on_a_playing_line(self, decode, monkeypatch):
+        adapter = _make_adapter({"enabled": True, "speech_gain": 1.0, "ack_enabled": True})
+        mixer = _in_call(adapter)
+        decode.pcm = {"one": _pcm("1", 0.5), "ack": _pcm("a", 0.1)}
+        tts = MagicMock(return_value=json.dumps({"success": True, "file_path": "ack"}))
+        monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", tts)
+        monkeypatch.setattr("os.path.isfile", lambda p: p == "ack" or os.path.exists(p))
+        ticket = adapter.reserve_voice_progress(111)
+        playing = asyncio.ensure_future(adapter.play_voice_progress(ticket, "one"))
+        await async_wait_until(lambda: mixer.speech_active, what="line playing")
+        assert await adapter.play_ack_in_voice(111, "On it.") is False
+        tts.assert_not_called()
+        assert await playing
+        # With no line playing, the ack still layers as before (it skips the speech check).
+        assert await adapter.play_ack_in_voice(111, "On it.") is True
+        assert mixer.heard == ["1", "a"]
+
+    @pytest.mark.asyncio
+    async def test_a_reply_cancelled_while_yielding_still_rearms_the_idle_timer(self, decode):
+        adapter = _make_adapter()
+        mixer = _in_call(adapter)
+        decode.pcm = {"one": _pcm("1", 10)}
+        ticket = adapter.reserve_voice_progress(111)
+        playing = asyncio.ensure_future(adapter.play_voice_progress(ticket, "one"))
+        await async_wait_until(lambda: mixer.speech_active, what="line playing")
+        closed = []
+
+        async def clips():
+            try:
+                yield "reply"
+            finally:
+                closed.append(True)
+
+        source = clips()
+        reply = asyncio.ensure_future(adapter.play_tts_clips("555", source))
+        await asyncio.sleep(0.1)  # waiting for the line to finish
+        adapter._reset_voice_timeout.reset_mock()
+        reply.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reply
+        adapter._reset_voice_timeout.assert_called_with(111)
+        playing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await playing
+
+    @pytest.mark.asyncio
     async def test_queue_cap_and_off_switch(self):
         adapter = _make_adapter()
         _in_call(adapter)
@@ -281,7 +354,8 @@ class TestProgressQueue:
         assert adapter.reserve_voice_progress(222) is None  # no call in that guild
         off = _make_adapter({"enabled": True, "progress_lines_enabled": False})
         _in_call(off)
-        assert off.reserve_voice_progress(111) is None
+        assert off.reserve_voice_progress(111) is None and not off.voice_progress_enabled(111)
+        assert adapter.voice_progress_enabled(111) and not adapter.voice_progress_enabled(222)
 
 
 class TestSomeoneSpeaking:
@@ -418,6 +492,25 @@ class TestSpeakProgressLine:
         assert results == [False, True] and mixer.heard == ["2"]
         assert adapter._voice_progress_states[111]["waiting"] == 0
 
+    @pytest.mark.asyncio
+    async def test_no_paid_synthesis_for_a_line_the_reply_already_dropped(self, decode):
+        adapter = _make_adapter()
+        _in_call(adapter)
+        calls = []
+        source = SessionSource(platform=Platform.DISCORD, chat_id="555", chat_type="group")
+        real_reserve = adapter.reserve_voice_progress
+
+        def reserve_then_reply_starts(gid):
+            ticket = real_reserve(gid)
+            ticket.state["epoch"] += 1  # the reply started before synthesis
+            return ticket
+
+        adapter.reserve_voice_progress = reserve_then_reply_starts
+        with patch("tools.tts_tool.text_to_speech_tool", side_effect=_fake_tts(calls)), \
+                patch("tools.tts_tool.check_tts_requirements", return_value=True):
+            assert await voice_progress.speak_progress_line(adapter, source, 111, "Late.", lambda: True) is False
+        assert calls == [] and adapter._voice_progress_states[111]["waiting"] == 0
+
     def test_progress_line_gate(self):
         adapter = SimpleNamespace(prepare_tts_text=lambda text: text.replace("**", ""))
         assert voice_progress.progress_line(adapter, "**Checking**   the logs.") == "Checking the logs."
@@ -426,9 +519,9 @@ class TestSpeakProgressLine:
 
 
 class TestVoiceProgressCallback:
-    def _progress(self, *, guild=77, current=True, interrupted=False):
+    def _progress(self, *, guild=77, current=True, interrupted=False, enabled=True):
         from gateway.run_turn_progress import GatewayTurnProgressMixin
-        adapter = SimpleNamespace(reserve_voice_progress=lambda gid: None, prepare_tts_text=lambda t: t)
+        adapter = SimpleNamespace(voice_progress_enabled=lambda gid: enabled, prepare_tts_text=lambda t: t)
         scheduled = []
         ctx = SimpleNamespace(_voice_ack_fired=[False], _voice_ack_guild=[guild], _voice_progress_spoken=[0],
                               _run_still_current=lambda: current, _voice_ack_loop=None, source=SimpleNamespace(),
@@ -457,8 +550,9 @@ class TestVoiceProgressCallback:
             call(f"Step {n}.")
         assert len(scheduled) == voice_progress.MAX_LINES_PER_TURN
 
-    @pytest.mark.parametrize("kwargs", [{"guild": None}, {"current": False}, {"interrupted": True}])
-    def test_no_call_stale_turn_or_interrupted_speaks_nothing(self, kwargs):
+    @pytest.mark.parametrize("kwargs", [{"guild": None}, {"current": False}, {"interrupted": True},
+                                        {"enabled": False}])
+    def test_no_call_stale_turn_interrupted_or_lines_off_speaks_nothing_and_keeps_the_ack(self, kwargs):
         call, ctx, scheduled = self._progress(**kwargs)
         call("Checking the logs.")
         assert scheduled == [] and ctx._voice_ack_fired == [False]

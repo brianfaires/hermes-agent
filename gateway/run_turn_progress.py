@@ -1026,8 +1026,9 @@ class GatewayTurnProgressMixin:
         if guild is None or not ctx._run_still_current() or self._agent_interrupted():
             return
         adapter = self._runner._delivery_adapter_for(ctx.source)
-        if adapter is None or not hasattr(adapter, "reserve_voice_progress"):
-            return
+        enabled = getattr(adapter, "voice_progress_enabled", None)
+        if not callable(enabled) or not enabled(guild):
+            return  # lines off or no mixer: the generic ack still plays
         from gateway.voice_progress import MAX_LINES_PER_TURN, progress_line, speak_progress_line
         line = progress_line(adapter, text)
         spoken = ctx._voice_progress_spoken
@@ -1035,11 +1036,15 @@ class GatewayTurnProgressMixin:
             return
         spoken[0] += 1
         ctx._voice_ack_fired[0] = True
+        result_holder = getattr(ctx, "result_holder", None)
 
         def still_current() -> bool:
             return bool(ctx._run_still_current()) and not self._agent_interrupted()
+
+        def turn_working() -> bool:  # False once the agent produced its answer
+            return not result_holder or result_holder[0] is None
         try:
-            self._schedule(speak_progress_line(adapter, ctx.source, guild, line, still_current),
+            self._schedule(speak_progress_line(adapter, ctx.source, guild, line, still_current, turn_working),
                            "voice progress scheduling error", loop=ctx._voice_ack_loop)
         except Exception as err:
             logger.debug("voice progress schedule failed: %s", err)

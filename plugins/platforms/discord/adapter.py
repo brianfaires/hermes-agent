@@ -3437,8 +3437,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         speech_gain = float(self._voice_fx_cfg.get("speech_gain", 1.0))
         stream, played = None, 0
         self._cancel_voice_timeout(gid)
-        await self._yield_voice_progress(gid)
         try:
+            await self._yield_voice_progress(gid)
             while (path := await self._next_streamed_clip(clips, stream)) is not None:
                 pcm = await asyncio.to_thread(decode_to_pcm, path)
                 if not pcm:
@@ -3630,6 +3630,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
         if event != "tool_call" and mixer.speech_active:
             return skip("speech is already playing")
+        # The tool-call ack never layers over a progress line, which already said what is happening.
+        if event == "tool_call" and self.voice_progress_line_playing(guild_id):
+            return skip("a progress line is playing")
         binding = self._voice_text_channels.get(guild_id)
         import uuid as _uuid
         audio_path = os.path.join(
@@ -3653,6 +3656,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return skip("the voice call changed during synthesis")
             if event != "tool_call" and mixer.speech_active:
                 return skip("speech started during synthesis")
+            if event == "tool_call" and self.voice_progress_line_playing(guild_id):
+                return skip("a progress line started during synthesis")
             mixer.play_speech(
                 self._lead_silence_bytes() + pcm,
                 gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
@@ -3678,6 +3683,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     VOICE_PROGRESS_WAIT_SECONDS = 8.0
     # How long a starting reply lets a progress line that is mid-sentence finish before cutting it.
     VOICE_PROGRESS_YIELD_SECONDS = 4.0
+    # A line not started this long after it was written describes work that has moved on: dropped.
+    VOICE_PROGRESS_MAX_AGE_SECONDS = 12.0
 
     def _voice_progress_state(self, guild_id: int) -> dict[str, Any]:
         states = getattr(self, "_voice_progress_states", None)
@@ -3690,14 +3697,27 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         probe = getattr(receiver, "someone_speaking", None)
         return bool(callable(probe) and probe())
 
+    def voice_progress_enabled(self, guild_id: int) -> bool:
+        """Whether progress lines can be spoken in this guild's call (lines on, a mixer installed).
+        A plain read, safe from the agent thread."""
+        return bool(self._voice_fx_cfg.get("progress_lines_enabled", True)) and \
+            (getattr(self, "_voice_mixers", None) or {}).get(guild_id) is not None
+
+    def voice_progress_line_playing(self, guild_id: int) -> bool:
+        stream = ((getattr(self, "_voice_progress_states", None) or {}).get(guild_id) or {}).get("playing")
+        return stream is not None and not stream.done
+
+    @staticmethod
+    def voice_progress_ticket_current(ticket: SimpleNamespace) -> bool:
+        """False once a reply started since the ticket was taken: its line will never play."""
+        return ticket.state["epoch"] == ticket.epoch
+
     def reserve_voice_progress(self, guild_id: int) -> Optional[SimpleNamespace]:
         """Take the next place in the call's progress-line queue, or None (lines off, no mixer,
         queue full). Synchronous, so lines keep the order they were written in even when a later
         one synthesizes first. The holder must hand the ticket to :meth:`play_voice_progress` or
         :meth:`release_voice_progress`, or later lines wait for it."""
-        if not self._voice_fx_cfg.get("progress_lines_enabled", True):
-            return None
-        if (getattr(self, "_voice_mixers", None) or {}).get(guild_id) is None:
+        if not self.voice_progress_enabled(guild_id):
             return None
         state = self._voice_progress_state(guild_id)
         if state["waiting"] >= self.VOICE_PROGRESS_MAX_WAITING:
@@ -3706,7 +3726,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return None
         state["waiting"] += 1
         ticket = SimpleNamespace(guild_id=guild_id, epoch=state["epoch"], prev=state["tail"],
-                                 done=asyncio.get_running_loop().create_future(), state=state, waiting=True)
+                                 done=asyncio.get_running_loop().create_future(), state=state, waiting=True,
+                                 written=time.monotonic())
         state["tail"] = ticket.done
         return ticket
 
@@ -3721,11 +3742,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             ticket.state["tail"] = None
 
     async def play_voice_progress(self, ticket: SimpleNamespace, audio_path: Optional[str], *,
-                                  still_current: Optional[Callable[[], bool]] = None) -> bool:
+                                  still_current: Optional[Callable[[], bool]] = None,
+                                  turn_working: Optional[Callable[[], bool]] = None) -> bool:
         """Speak one progress line in its turn: after the lines queued before it, never layered over
-        other speech, never started while someone is talking. Dropped when a reply started since it
-        was queued, the call changed, the turn ended or it waited too long; cut when someone starts
-        talking over it. Always releases the ticket. True when the line played."""
+        other speech, never started while someone is talking. Not started once a reply started
+        since it was queued, the call changed, ``turn_working`` turned false (the answer is ready)
+        or it went stale; cut when someone starts talking or ``still_current`` turns false (the
+        turn was interrupted). Always releases the ticket. True when the line played."""
         gid, state = ticket.guild_id, ticket.state
         mixer = (getattr(self, "_voice_mixers", None) or {}).get(gid)
         stream = None
@@ -3741,6 +3764,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return "the voice call changed"
             if still_current is not None and not still_current():
                 return "the turn ended or was interrupted"
+            if turn_working is not None and not turn_working():
+                return "the turn finished"
+            if time.monotonic() - getattr(ticket, "written", time.monotonic()) > self.VOICE_PROGRESS_MAX_AGE_SECONDS:
+                return "it went stale"
             return None
 
         try:
@@ -3779,11 +3806,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     logger.info("[%s] Voice progress line cut: someone started talking (guild=%d)", self.name, gid)
                     stream.abort()
                     break
+                if still_current is not None and not still_current():
+                    logger.info("[%s] Voice progress line cut: the turn was interrupted (guild=%d)", self.name, gid)
+                    stream.abort()
+                    break
                 if time.monotonic() > limit:
                     stream.abort()
                     break
                 await asyncio.sleep(0.05)
-            self._reset_voice_timeout(gid)
+            if state["epoch"] == ticket.epoch and self._voice_mixers.get(gid) is mixer:
+                self._reset_voice_timeout(gid)  # not while a reply that yielded to it owns the timer
             return True
         finally:
             if stream is not None and not stream.done:
@@ -3904,6 +3936,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 task.cancel()
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
+            (getattr(self, "_voice_progress_states", None) or {}).pop(guild_id, None)
 
     async def play_in_voice_channel(self, guild_id: int, audio_path: str) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
