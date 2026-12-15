@@ -383,6 +383,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         def interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
             if not ctx._run_still_current():
                 return
+            if (getattr(ctx, "_voice_ack_guild", None) or [None])[0] is not None and str(text or "").strip():
+                # In a mixed Discord call the commentary is also spoken as a progress line.
+                self.voice_progress_callback(text)
             unseen = False
             if local_viewer_route and not already_streamed and str(text or "").strip():
                 # LocalSessionAdapter.send publishes nothing, so unstreamed commentary handed to the

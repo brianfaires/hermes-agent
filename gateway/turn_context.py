@@ -87,6 +87,8 @@ class TurnContext:
     _voice_ack_fired: list = field(default_factory=lambda: [False])
     _voice_ack_guild: list = field(default_factory=lambda: [None])
     _voice_ack_loop: Any = None
+    # spoken progress lines queued this turn (gateway/voice_progress.py)
+    _voice_progress_spoken: list = field(default_factory=lambda: [0])
     # hook / status bridge wiring
     _loop_for_step: Any = None
     _hooks_ref: Any = None
