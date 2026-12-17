@@ -174,11 +174,6 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
 _DISCORD_APP_COMMAND_TEXT_LIMIT = 100
 
 
-def _default_voice_ack_phrases() -> list:
-    """Spoken while the agent works (``voice_fx.ack_phrases`` in config overrides them)."""
-    return [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)]
-
-
 def _t_discord(key: str, limit: int, **kwargs: Any) -> str:
     """``t()`` cut to a Discord field cap (UTF-16 units)."""
     return _truncate_discord_component_text(t(key, **kwargs), limit)
@@ -688,6 +683,7 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.voice.grok_voice import DiscordVoiceCallTransport
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
+from plugins.platforms.discord.voice_acknowledgements import load_voice_fx_config, select_phrase
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
@@ -2874,30 +2870,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # --- Voice channel methods (join / leave / play) ---
 
     def _load_voice_fx_config(self) -> dict[str, Any]:
-        """Read ``discord.voice_fx`` from config.yaml (not .env; off by default) with safe defaults."""
-        defaults: dict[str, Any] = {
-            "enabled": False,        # master switch for the mixer subsystem
-            "ambient_enabled": True, # idle "thinking" bed while tools run
-            "ambient_path": "",      # optional custom loop file; "" = synthesised
-            "ambient_gain": 0.18,    # idle bed loudness (0..1)
-            "duck_gain": 0.06,       # ambient loudness while speech plays
-            "speech_gain": 1.0,      # TTS / ack loudness
-            "lead_silence_ms": 200,  # silence prepended to each clip so the
-                                     # voice socket's warm-up doesn't clip the first word
-            "ack_enabled": True,     # speak a short phrase before tool calls
-            "ack_phrases": None,     # None = the localized defaults (``_default_voice_ack_phrases``)
-        }
-        try:
-            from hermes_cli.config import read_raw_config
-            cfg = read_raw_config() or {}
-            fx = ((cfg.get("discord") or {}).get("voice_fx") or {})
-            if isinstance(fx, dict):
-                for k, v in fx.items():
-                    if k in defaults and v is not None:
-                        defaults[k] = v
-        except Exception as e:
-            logger.debug("Could not load discord.voice_fx config: %s", e)
-        return defaults
+        return load_voice_fx_config(self.config.extra)
 
     def _load_discord_int_config(self, key: str, default: int, *, minimum: int = 0) -> int:
         """Read a non-secret integer from the top-level ``discord`` config."""
@@ -3045,17 +3018,32 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if receiver:
                 receiver.resume()
 
-    async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None) -> bool:
-        """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks."""
-        if not self._voice_fx_cfg.get("ack_enabled"):
+    async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
+                                event: str = "tool_call", user_turn_count: int | None = None, model: str = "",
+                                report_skips: bool = False) -> bool:
+        """Speak a short ack over the ambient bed: the first tool call of a turn, or a catalog *event*
+        (``voice_acknowledgements``); no-op without mixer/acks. ``report_skips`` logs every reason it
+        did not play at WARNING (voice joins); otherwise DEBUG."""
+        level = logging.WARNING if report_skips else logging.DEBUG
+
+        def skip(reason: str, *args) -> bool:
+            logger.log(level, "Voice %s ack not played (guild=%s): " + reason, event, guild_id, *args)
             return False
+
+        if not self._voice_fx_cfg.get("ack_enabled"):
+            return skip("discord.voice_fx.ack_enabled is off")
         mixer = self._voice_mixers.get(guild_id)
         if mixer is None:
-            return False
+            return skip("no voice mixer is installed")
         if phrase is None:
-            import random
-            phrases = self._voice_fx_cfg.get("ack_phrases") or _default_voice_ack_phrases()
-            phrase = random.choice(phrases)
+            phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count,
+                                   [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)], model=model)
+            if phrase is None:
+                return skip("no phrase is configured or enabled for this event")
+        # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
+        if event != "tool_call" and mixer.speech_active:
+            return skip("speech is already playing")
+        binding = self._voice_text_channels.get(guild_id)
         import uuid as _uuid
         audio_path = os.path.join(
             tempfile.gettempdir(), "hermes_voice", f"ack_{_uuid.uuid4().hex[:12]}.mp3",
@@ -3069,16 +3057,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             result = json.loads(result_json)
             actual = result.get("file_path", audio_path)
             if not result.get("success") or not os.path.isfile(actual):
-                return False
+                return skip("text-to-speech failed: %s", result.get("error") or "no audio file")
             decode_to_pcm = _voice_mixer_module().decode_to_pcm
             pcm = await asyncio.to_thread(decode_to_pcm, actual)
             if not pcm:
-                return False
+                return skip("the synthesized audio did not decode")
+            if self._voice_mixers.get(guild_id) is not mixer or self._voice_text_channels.get(guild_id) != binding:
+                return skip("the voice call changed during synthesis")
+            if event != "tool_call" and mixer.speech_active:
+                return skip("speech started during synthesis")
             await self._speak_on_mixer(guild_id, mixer, pcm, await self._playback_timeout_for_audio(actual))
             self._reset_voice_timeout(guild_id)
             return True
-        except Exception as e:
-            logger.debug("play_ack_in_voice failed: %s", e)
+        except Exception:
+            logger.log(level, "Voice %s ack failed (guild=%s)", event, guild_id, exc_info=True)
             return False
         finally:
             for p in {audio_path, locals().get("actual")}:
@@ -3105,6 +3097,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.warning("Voice join ack not played (guild=%s): no gateway runner is attached", guild_id)
             return False
         return await runner._acknowledge_voice_join(self, guild_id, source, restarted=restarted)
+
+    async def play_voice_event_ack(self, guild_id: int, event: str, *, user_turn_count: int | None = None,
+                                   model: str = "", report_skips: bool = False) -> bool:
+        """Speak a catalog event through the current mixer; the caller binds the owning profile scope."""
+        return await self.play_ack_in_voice(guild_id, event=event, user_turn_count=user_turn_count, model=model,
+                                            report_skips=report_skips)
 
     async def join_voice_channel(self, channel, *, text_channel_id: int | None = None, source: dict | None = None,
                                  only_if_disconnected: bool = False) -> bool:

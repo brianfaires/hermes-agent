@@ -25,6 +25,7 @@ from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_re
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent
+from gateway.run_voice import play_voice_event_ack
 from gateway.session import AsyncSessionStore, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
@@ -556,9 +557,11 @@ class GatewaySlashCommandsMixin(
         if agent is _AGENT_PENDING_SENTINEL:  # force-clean the sentinel so the session is unlocked
             await _stop(run_key, "stop_command_pending")
             logger.info("STOP (pending) for session %s — sentinel cleared", run_key)
+            play_voice_event_ack(self, source, "cancellation")
             return stopped_reply("gateway.stop.stopped_pending", await stop_chat_processes(processes))
         if agent:  # force-clean the session lock so a truly hung agent doesn't keep it forever
             await _stop(run_key, "stop_command_handler")
+            play_voice_event_ack(self, source, "cancellation")
             return stopped_reply("gateway.stop.stopped", await stop_chat_processes(processes))
 
         # No run under the caller's own key: a live turn in THIS chat may still carry a differently
@@ -585,12 +588,14 @@ class GatewaySlashCommandsMixin(
                 await _stop(fallback_key, reason)
             logger.info("STOP (%s) by %s — interrupted %d run(s): %s",
                         reason, session_key, len(fallback_keys), ", ".join(fallback_keys))
+            play_voice_event_ack(self, source, "cancellation")
             return stopped_reply("gateway.stop.stopped", await stop_chat_processes(processes))
 
         from agent.subagents.background import interrupt_for_session
         interrupted = interrupt_for_session(session_key=session_key, reason="stop_command",
                                             parent_session_id=str(getattr(session_entry, "session_id", "") or ""))
         if (killed := await stop_chat_processes(processes)) or interrupted or revoked:
+            play_voice_event_ack(self, source, "cancellation")
             return stopped_reply("gateway.stop.stopped", killed)
         # A platform status indicator can still be stuck —
         # e.g. Slack's persistent assistant.threads.setStatus survives a gateway restart or a turn

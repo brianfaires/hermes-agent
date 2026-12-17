@@ -4291,8 +4291,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
                 _tts_paths, _tts_requested_path = [], None
-                if self._wants_auto_tts(
-                        event, session_key, interrupt_event, text_content, media_files):
+                from gateway.platforms.base_auto_tts import voice_ack_played  # a spoken /model's phrase replaces the read
+                if self._wants_auto_tts(event, session_key, interrupt_event, text_content, media_files) and not await voice_ack_played(response):
                     _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content, event.source)
                 # TTS plays before text; generated files are removed afterwards.
                 _tts_caption_delivered = False
