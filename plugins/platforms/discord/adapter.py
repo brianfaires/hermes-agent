@@ -2943,22 +2943,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     def _get_ambient_pcm(self) -> Optional[bytes]:
         """Return cached 48k/stereo/s16le PCM for the ambient bed: custom ``ambient_path`` if decodable, else synthesised."""
-        if self._ambient_pcm_cache is not None:
-            return self._ambient_pcm_cache
-        if not self._voice_fx_cfg.get("ambient_enabled"):
-            return None
-        vm = _voice_mixer_module()
-        decode_to_pcm, synth_ambient_pcm = vm.decode_to_pcm, vm.synth_ambient_pcm
-        pcm: Optional[bytes] = None
-        path = (self._voice_fx_cfg.get("ambient_path") or "").strip()
-        if path and os.path.isfile(path):
-            pcm = decode_to_pcm(path)
-            if not pcm:
-                logger.warning("Ambient file %s failed to decode; using synth bed", path)
-        if not pcm:
-            pcm = synth_ambient_pcm()
-        self._ambient_pcm_cache = pcm
-        return pcm
+        if self._ambient_pcm_cache is None:
+            self._ambient_pcm_cache = _voice_mixer_module().ambient_bed_pcm(self._voice_fx_cfg)
+        return self._ambient_pcm_cache
 
     async def _install_voice_mixer(self, guild_id: int, vc) -> None:
         """Install a VoiceMixer on the VC; one ``vc.play(mixer)`` runs for the whole connection."""
@@ -2979,8 +2966,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         def _after(error):
             if error:
                 logger.error("Voice mixer stream error (guild=%d): %s", guild_id, error)
-        if vc.is_playing():
+        if vc.is_playing() or vc.is_paused():
             vc.stop()
+        mixer.bind_player(vc.pause, vc.resume)
         vc.play(mixer, after=_after)
         self._voice_mixers[guild_id] = mixer
         logger.info("Voice mixer installed (guild=%d, ambient=%s)", guild_id, bool(ambient))
@@ -3185,6 +3173,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             listen_task = self._voice_listen_tasks.pop(guild_id, None)
             if listen_task:
                 listen_task.cancel()
+            # Close the mixer first, not only via discord.py's player cleanup at disconnect, so a
+            # reply waiting on queued speech returns now instead of after the pending STT below.
+            # It stays registered until teardown so concurrent playback no-ops on it.
+            if (mixer := (getattr(self, "_voice_mixers", None) or {}).get(guild_id)) is not None:
+                mixer.cleanup()
             guild = self._client.get_guild(guild_id) if self._client is not None else None
             captured_for = self._voice_text_channels.get(guild_id)
             for user_id, pcm_data in pending_inputs:
@@ -3224,6 +3217,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 pcm = await asyncio.to_thread(decode_to_pcm, audio_path)
                 if pcm:
                     await self._speak_on_mixer(guild_id, mixer, pcm, playback_timeout)
+                    if getattr(mixer, "closed", False):
+                        logger.info("Mixer speech playback ended early: the mixer closed (voice left; guild=%d)", guild_id)
                     return True
                 logger.warning("Mixer decode failed for %s; falling back to legacy playback", audio_path)
             # Legacy one-shot path: pause receiver while playing (echo prevention).
@@ -3238,6 +3233,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         vc.stop()
                         break
                     await asyncio.sleep(0.1)
+                if vc.is_paused():  # an idle mixer: vc.play would orphan its parked player thread
+                    vc.stop()
                 done = asyncio.Event()
                 loop = asyncio.get_running_loop()
 
