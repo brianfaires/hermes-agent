@@ -298,10 +298,11 @@ SHIPPED_DEFAULT_REASON = ("Default at card close: clean checkout, branch landed 
 # the object, its owner and an expiry:
 #     hold: <object> owner=<owner> [until=YYYY-MM-DD] [reason...]
 # Without ``until`` it lapses DEFAULT_HOLD_SECONDS after the text was written (ORG's default
-# 24h hold expiry); ``until`` holds through that local date. Renewing means writing a new line.
+# 24h hold expiry); ``until`` holds through that local date, and an unreadable ``until``
+# holds until the line is fixed. Renewing means writing a new line.
 _HOLD = re.compile(
-    r"^[ \t>*-]*hold:[ \t]*(?P<object>\S+)[ \t]+owner=(?P<owner>[\w.@-]+)"
-    r"(?:[ \t]+(?:until|expires?)=(?P<until>\d{4}-\d{2}-\d{2}))?(?![^\s])[^\n]*",
+    r"^[ \t>*#\d.)-]*hold:\**[ \t]*(?P<object>\S+)[ \t]+owner=(?P<owner>[\w.@-]+)"
+    r"(?:[ \t]+(?:until|expires?)=(?P<until>\S+))?(?![^\s])[^\n]*",
     re.IGNORECASE | re.MULTILINE)
 DEFAULT_HOLD_SECONDS = 24 * 3600
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -332,10 +333,11 @@ def _prose(value) -> str:
 
 def _card_texts(task: dict, related: list[dict]) -> list[tuple[str, float | None]]:
     """Every stored card text a hold may live in, with when it was written."""
-    written = task.get("created_at")
-    texts = [(str(task.get(key) or ""), written) for key in ("body", "result")]
+    created = task.get("created_at")
+    texts = [(str(task.get("body") or ""), created),
+             (str(task.get("result") or ""), task.get("completed_at") or created)]
     for row in related:
-        when = row.get("created_at") or row.get("started_at") or written
+        when = row.get("created_at") or row.get("ended_at") or row.get("started_at") or created
         texts.extend((str(row.get(key) or ""), when) for key in ("body", "summary", "metadata"))
         if not str(row.get("kind", "")).startswith("checkout_"):
             texts.append((str(row.get("payload") or ""), when))
@@ -348,11 +350,11 @@ def active_holds(task: dict, related: list[dict], *, now: float | None = None) -
     held = set()
     for text, written in _card_texts(task, related):
         for match in _HOLD.finditer(_prose(text)):
-            try:
-                until = date.fromisoformat(match["until"]) if match["until"] else None
-            except ValueError:
-                until = None  # an impossible date falls back to the default expiry
-            if until is not None:
+            if match["until"]:
+                try:
+                    until = date.fromisoformat(match["until"].rstrip(".,;"))
+                except ValueError:
+                    until = date.max  # an unreadable expiry holds until someone fixes the line
                 active = until >= datetime.fromtimestamp(now, tz=UTC).astimezone().date()
             else:
                 active = written is None or now < float(written) + DEFAULT_HOLD_SECONDS

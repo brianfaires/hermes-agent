@@ -1285,7 +1285,7 @@ def retry_shipped_defaults(scope: ReconcileScope) -> list[str]:
     in ``default_shipped_disposition`` still applies, and the report re-verifies them all.
     Returns the checkout features that now carry the default.
     """
-    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_connect import connect, connect_readonly
     from hermes_cli.kanban_db_workspace import default_shipped_disposition, get_checkout
     if explicit_board_intent_is_pinned():
         raise PermissionError("Cross-board reconciliation requires a controller context")
@@ -1302,13 +1302,15 @@ def retry_shipped_defaults(scope: ReconcileScope) -> list[str]:
                 or not db.is_absolute() or db.is_symlink() or not db.is_file()):  # never create a board
             continue
         try:
-            with contextlib.closing(connect(db)) as conn:
+            # Read status without the init/migration path; write only for an eligible card.
+            with contextlib.closing(connect_readonly(db)) as conn:
                 row = conn.execute("SELECT status FROM tasks WHERE id = ?", (record.owner.task_id,)).fetchone()
-                if row is None or row["status"] not in {"done", "archived"}:
-                    continue
+            if row is None or row["status"] not in {"done", "archived"}:
+                continue
+            with contextlib.closing(connect(db)) as conn:
                 default_shipped_disposition(conn, record.owner.task_id)
                 after = get_checkout(conn, record.owner.task_id)
-        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+        except Exception as exc:  # one odd board must never stop the report
             logger.warning("Shipped-default retry for %s failed: %s", record.feature, exc)
             continue
         if after is not None and after.reason == SHIPPED_DEFAULT_REASON:
@@ -1334,7 +1336,7 @@ def prune_settled_records(scope: ReconcileScope) -> list[str]:
             records = checkout_records(common)
             registered = registered_checkouts(scope.repo)
             for path, record in sorted(records.items()):
-                if (os.path.lexists(path) or path in registered or os.path.lexists(record.admin)
+                if (_path_present(Path(path)) or path in registered or _path_present(Path(record.admin))
                         or _lifecycle_run(scope.repo, "rev-parse", "--verify", "--quiet",
                                           record.branch + "^{commit}").returncode != 1):
                     continue

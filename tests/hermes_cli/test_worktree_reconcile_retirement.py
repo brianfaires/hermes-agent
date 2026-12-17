@@ -427,12 +427,24 @@ def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
     ("hold: wt/t_1 owner=ops until=2000-01-01", False),  # expired
     ("hold: wt/t_1 until=2999-12-31", False),  # no owner
     ("We put a hold: owner=ops until=2999-12-31 on it", False),  # not a hold line
+    ("1. **hold:** wt/t_1 owner=ops until=2999-12-31", True),
+    ("hold: wt/t_1 owner=ops until=2999-1-5 typo", True),  # an unreadable expiry holds
+    ("hold: wt/t_1 owner=ops until=2999-12-31, review", True),
 ])
 def test_only_unexpired_structured_hold_lines_hold(text, preserves):
     from hermes_cli.worktree_registry import explicit_preservation
     long_ago = 1_000_000_000
     assert explicit_preservation({"body": "", "created_at": long_ago},
                                  [{"kind": "note", "payload": text, "created_at": long_ago}]) is preserves
+
+
+def test_a_hold_in_a_card_result_counts_from_completion():
+    from hermes_cli.worktree_registry import DEFAULT_HOLD_SECONDS, active_holds
+    created, completed = 1_800_000_000, 1_800_000_000 + 5 * DEFAULT_HOLD_SECONDS
+    task = {"body": "", "result": "hold: checkout owner=ops screenshots", "created_at": created,
+            "completed_at": completed}
+    assert active_holds(task, [], now=completed + 60) == ["hold: checkout owner=ops screenshots"]
+    assert active_holds(task, [], now=completed + DEFAULT_HOLD_SECONDS) == []
 
 
 def test_a_hold_without_expiry_lapses_after_a_day():
@@ -558,3 +570,15 @@ def test_settled_custody_records_leave_the_ledger(inventory, tmp_path, monkeypat
     assert str(checkout) not in checkout_records(lifecycle_common(repo))
     assert all(t["path"] != str(checkout) for t in settled["targets"])
     assert get_checkout(conn, task) is None
+
+
+def test_a_missing_ledger_is_never_read_as_settled(inventory):
+    """Only a pruned record whose checkout is gone reads as absent; a vanished ledger stays
+    unknown, so the scratch-delete guard keeps refusing to delete around the checkout."""
+    from hermes_cli.worktree_registry import lifecycle_common, lifecycle_path
+    repo, _trees, checkout, conn, task = inventory
+    adopt_checkout(conn, task, checkout)
+    ledger = lifecycle_path(lifecycle_common(repo))
+    ledger.rename(ledger.with_suffix(".moved"))
+    with pytest.raises(KeyError):
+        get_checkout(conn, task)
