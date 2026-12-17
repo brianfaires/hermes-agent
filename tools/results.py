@@ -248,6 +248,9 @@ def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> s
 # --- Storage ---
 
 PERSISTED_OUTPUT_TAG = "<persisted-output>"
+# Tools whose results are never spilled (the rook-controller plugin's context_read toolset):
+# a complete named document or a bounded spillover page is the point of the call.
+_PERSISTENCE_EXEMPT_TOOLS = frozenset({"read_named_context", "read_spillover"})
 PERSISTED_OUTPUT_CLOSING_TAG = "</persisted-output>"
 STORAGE_DIR = os.path.join(tempfile.gettempdir(), "hermes-results")
 _ARCHIVE_SUBDIRS = (SPILLOVER_SUBDIR, PRUNED_SUBDIR)
@@ -951,14 +954,20 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
 
 
 def _build_persisted_message(preview: str, has_more: bool, original_size: int,
-                             file_path: str) -> str:
-    """Build the <persisted-output> replacement block."""
+                             file_path: str, *, spillover_id: str | None = None) -> str:
+    """Build the <persisted-output> replacement block. ``spillover_id`` (a host spillover file)
+    names the archive for a ``read_spillover`` tool (the rook-controller plugin's context_read)."""
     size_kb = original_size / 1024
     size_str = f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
+    narrow_recovery = (
+        f'If read_spillover is available, use result_id="{spillover_id}" and follow '
+        "next_offset_bytes until eof; otherwise use the existing file recovery below.\n"
+        if spillover_id else "")
     return (
         f"{PERSISTED_OUTPUT_TAG}\n"
         f"This tool result was too large ({original_size:,} characters, {size_str}).\n"
         f"Full output saved to: {file_path}\n"
+        f"{narrow_recovery}"
         "Use the read_file tool with offset and limit to access specific sections of this output.\n"
         "Recovery: page through the saved file with read_file (offset/limit) or "
         "process it with execute_code — do NOT re-request the same data from the "
@@ -987,6 +996,10 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     """Layer 2: persist an oversized result, return preview + path. ``threshold`` overrides
     ``config.resolve_threshold(tool_name)``; falls back to inline truncation when no write
     location succeeds."""
+    if tool_name in _PERSISTENCE_EXEMPT_TOOLS:
+        # Complete named documents and bounded recovery pages must stay inline,
+        # even when an operator lowers persistence thresholds.
+        return content
     if threshold is None:
         threshold = config.resolve_threshold(tool_name)
     if threshold == float("inf") or len(content) <= threshold:
@@ -998,11 +1011,14 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     filename = _safe_result_filename(tool_use_id)
     preview, has_more = _head_tail_preview(page, config.preview_size) or generate_preview(
         persisted_content, max_chars=config.preview_size)
+    host_path = None  # set below; a hosted-sandbox result has no host spillover copy to page
 
     def _persisted(path: str, host_suffix: str = "") -> str:
         logger.info("Persisted large tool result: %s (%s, %d chars -> %s%s)",
                     tool_name, tool_use_id, len(persisted_content), path, host_suffix)
-        return _build_persisted_message(preview, has_more, len(persisted_content), path)
+        return _build_persisted_message(
+            preview, has_more, len(persisted_content), path,
+            spillover_id=filename if host_path is not None else None)
 
     if (hosted_path := _persist_hosted(persisted_content, tool_use_id, env)) is not None:
         return _persisted(hosted_path) if hosted_path else _inline_truncated(preview, tool_name, content)
@@ -1094,6 +1110,9 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
     total_size = sum(sizes)
     candidates = [(i, size) for i, size in enumerate(sizes)
                   if tool_messages[i].get("name") != "skill_view"
+                  # Complete context reads stay inline even past the aggregate budget.
+                  and (tool_messages[i].get("tool_name") or tool_messages[i].get("name"))
+                  not in _PERSISTENCE_EXEMPT_TOOLS
                   and (isinstance(tool_messages[i].get("content"), list)
                        or PERSISTED_OUTPUT_TAG not in tool_messages[i].get("content", ""))]
     if total_size <= config.turn_budget:
