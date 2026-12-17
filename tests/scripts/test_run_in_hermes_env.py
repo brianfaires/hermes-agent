@@ -95,10 +95,15 @@ def _record(root: Path, *, test_environment: bool = True) -> None:
                              test_environment=test_environment)
 
 
-def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json"):
+def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json",
+            git_hook: bool = False):
     """Drive the runner as a caller would; the shim dir is on PATH like any tool dir."""
     env = {**os.environ, "PATH": f"{posix(root / 'shim')}{os.pathsep}{os.environ.get('PATH', '')}"}
     env.pop("__HERMES_ACTIVATED", None)
+    env.pop("__HERMES_GIT_HOOK", None)
+    if git_hook:  # what scripts/hook-just exports, with both roots set as in an activated shell
+        env |= {"__HERMES_GIT_HOOK": "1", "HERMES_HOME": posix(root / "home"),
+                "HERMES_RUNTIME_DIR": posix(root / "tools")}
     if sentinel is not None:
         env["__HERMES_ACTIVATED"] = sentinel.replace("{root}", posix(root))
     return subprocess.run(
@@ -178,3 +183,22 @@ def test_no_command_is_a_usage_error(checkout: Path):
     run = _run_in(checkout, sentinel=None)
     assert run.returncode == 2
     assert "usage" in run.stderr
+
+
+def test_git_hook_fails_fast_instead_of_provisioning(checkout: Path):
+    """A git hook never installs a runtime, even with HERMES_HOME and HERMES_RUNTIME_DIR set: a
+    commit from a fresh worktree must not provision one (the 2026-12-01 /fast-all incident), only
+    explain what to do."""
+    ran = checkout / "ran"
+    run = _run_in(checkout, "touch", posix(ran), sentinel=None, git_hook=True)
+    assert run.returncode != 0
+    assert "SYNCED" not in run.stderr
+    assert "source ./activate" in run.stderr
+    assert not ran.exists()
+
+
+def test_git_hook_still_runs_in_a_current_environment(checkout: Path):
+    _record(checkout)
+    run = _run_in(checkout, "true", git_hook=True)
+    assert run.returncode == 0, run.stderr
+    assert "SYNCED" not in run.stderr
