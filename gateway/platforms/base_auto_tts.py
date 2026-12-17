@@ -19,6 +19,31 @@ from gateway.platforms.base import _thread_metadata_for_source
 
 logger = logging.getLogger(__name__)
 
+# Bounds how long a reply's speech waits for its ack to finish (a short phrase takes a second or two).
+VOICE_ACK_REPLY_WAIT_SECONDS = 10.0
+
+
+class VoiceAckReply(str):
+    """Command reply whose spoken form is a voice event acknowledgement it already scheduled (a
+    spoken ``/model`` says the catalog's short model-switch phrase). Auto-TTS reads the text only
+    when no ack played; the text itself is still posted. ``ack_tasks`` are the scheduled acks."""
+    ack_tasks: tuple
+
+    def __new__(cls, text: str, ack_tasks):
+        instance = super().__new__(cls, text)
+        instance.ack_tasks = tuple(ack_tasks)
+        return instance
+
+
+async def voice_ack_played(response) -> bool:
+    """True when a :class:`VoiceAckReply`'s ack played; an ack still pending past the bound, failed
+    or skipped is False, so the reply is read aloud as before."""
+    tasks = response.ack_tasks if isinstance(response, VoiceAckReply) else ()
+    if not tasks:
+        return False
+    done, _pending = await asyncio.wait(tasks, timeout=VOICE_ACK_REPLY_WAIT_SECONDS)
+    return any(not task.cancelled() and task.exception() is None and task.result() is True for task in done)
+
 
 def _profile_scope(adapter, source) -> contextlib.AbstractAsyncContextManager:
     """The runner's secret-hydrating scope for ``source``; a no-op without a runner."""

@@ -22,6 +22,7 @@ from approval.slash_confirm import approval_input_words  # catalog plugins impor
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_voice import play_voice_event_ack
 from gateway.session import SessionSource
 from gateway.session_identity import receiving_bridge_home
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
@@ -1396,6 +1397,7 @@ class GatewayBusySessionMixin:
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command",
         )
+        play_voice_event_ack(self, source, "cancellation")
         logger.info("STOP for session %s — agent interrupted, session lock released", quick_key)
         return stopped_reply("gateway.stop.stopped", await stop_chat_processes(processes))
 

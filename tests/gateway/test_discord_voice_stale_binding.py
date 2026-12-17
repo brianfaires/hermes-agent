@@ -335,7 +335,7 @@ async def test_auto_join_adopts_voice_session_over_persisted_voice_off(tmp_path,
     assert adapter._voice_input_callback.keywords == {"adapter": adapter}
     assert adapter._on_voice_disconnect.keywords == {"adapter": adapter}
     assert adapter._voice_mode_getter("10") == "all"
-    # No join phrase ships with the host yet: the skipped acknowledgement is never silent.
+    # This stand-in bot cannot speak event acks: the skipped acknowledgement is never silent.
     warnings = _ack_warnings(caplog)
     assert len(warnings) == 1 and f"Voice {event} acknowledgement skipped" in warnings[0], warnings
 
