@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seam: fallback_activated emit on turn fallback (G3, +2 lines); split belongs upstream
 """API-call helpers extracted from :class:`AIAgent`: non-streaming and streaming
 request drivers, request kwargs builder, assistant-message materializer,
 provider-fallback activator, max-iterations handler, per-turn resource cleanup.

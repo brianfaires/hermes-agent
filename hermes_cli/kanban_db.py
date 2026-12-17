@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seam: fenced scheduled-task resume (K4, +10 lines); split belongs upstream
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
