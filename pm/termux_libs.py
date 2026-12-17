@@ -16,6 +16,7 @@ pin may not simply track "newest" — a repin is a repair:
 Nothing here resolves versions. "Move to the newest" is a different job with a
 different blast radius (a repin can land a rebuilt library under a moved
 soname), so an alive pin is left alone even when the pool has moved on.
+``exact_deb`` only checks that the pool serves an exact upstream version.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 
+from pm.package import InstallError
 from pm.store import hash_url
 from pm.update import _get_text
 
@@ -105,6 +107,30 @@ def _package(fields: dict[str, str]) -> Optional[PoolPackage]:
 
 def index() -> dict[str, PoolPackage]:
     return parse_index(_get_text(INDEX_URL))
+
+
+def exact_deb(package, version: str) -> PoolPackage:
+    """The pool's ``package.deb_package`` archive for exactly upstream ``version``: only a
+    numeric packaging revision may follow it, the URL must be the canonical pool path and the
+    digest well-formed. Raises ``InstallError`` otherwise; an exact pin never follows the pool
+    to another version or path (non-``lib`` package names only: their pool letter is one)."""
+    name = package.deb_package
+    row = index().get(name)
+    if row is None or row.name != name or not re.fullmatch(re.escape(version) + r"(?:-[0-9]+)?", row.version):
+        raise InstallError(package.name, f"Termux has no exact {name} {version} package")
+    expected = f"{POOL}pool/main/{name[0]}/{name}/{name}_{row.version}_aarch64.deb"
+    if row.url != expected or not re.fullmatch(r"[0-9a-f]{64}", row.sha256):
+        raise InstallError(package.name, f"invalid Termux {name} {version} package provenance")
+    return row
+
+
+def exact_deb_sha256(package, version: str, url: str) -> Optional[str]:
+    """``Package.known_sha256`` for a bionic arm pinned through :func:`exact_deb`: the index's
+    digest for that exact archive, ``None`` (hash it) for any other URL."""
+    if not url.startswith(POOL):
+        return None
+    row = exact_deb(package, version)
+    return row.sha256 if url == row.url else None
 
 
 def package_of(url: str) -> Optional[str]:
