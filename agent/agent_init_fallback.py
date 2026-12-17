@@ -82,6 +82,8 @@ def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[A
             refused.append((fb_provider, "no usable credentials"))
             continue
         agent._fallback_activated = True
+        # The fallback_activated hook fires at the end of init_agent, once session_id exists.
+        agent._init_fallback_event = (primary_provider, primary_model)
         # Shown at turn start ("⚠️ Provider fallback: X unavailable; using Y"): the user must see which provider
         # answers. The gateway and TUI replace it with their own when they switched before building the agent.
         agent._pending_fallback_notice = pre_agent_fallback_notice(primary_provider, primary_model, fb_provider, fb["model"])
@@ -97,6 +99,19 @@ def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[A
         recompute_init_fallback_api_mode(agent, fb_client, fb)
         return InitFallbackPick(client=fb_client, index=index)
     return InitFallbackPick(refused=tuple(refused))
+
+
+def emit_init_fallback_activated(agent) -> None:
+    """Fire ``fallback_activated`` for the rung the init-time walk picked. Called once construction
+    succeeded, so a fully refused chain emits nothing and the event carries the session id."""
+    previous = vars(agent).pop("_init_fallback_event", None)
+    if previous is None:
+        return
+    from agent.fallback_notice import emit_fallback_activated
+    emit_fallback_activated(old_provider=previous[0], old_model=previous[1], new_provider=agent.provider,
+                            new_model=agent.model, stage="agent_init", reason="provider_resolution",
+                            session_id=agent.session_id, platform=getattr(agent, "platform", ""),
+                            api_mode=agent.api_mode)
 
 
 def raise_init_provider_unresolved(agent, refused) -> NoReturn:
