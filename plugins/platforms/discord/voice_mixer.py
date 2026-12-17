@@ -7,6 +7,7 @@ discord.py's sender thread while children change on the asyncio loop, hence the 
 
 import logging
 import threading
+import time
 from collections import deque
 from typing import TYPE_CHECKING, Callable, List, Optional
 
@@ -41,7 +42,7 @@ class MixerChild:
     """One 48 kHz / stereo / s16le PCM stream feeding :class:`VoiceMixer`; ``read_frame``
     yields 20 ms frames, optionally looping, with per-child gain and linear fade-in."""
 
-    __slots__ = ("_fade_done", "_finished", "_pcm", "_pos", "fade_frames", "gain", "loop")
+    __slots__ = ("_fade_done", "_finished", "_pcm", "_pos", "fade_frames", "gain", "loop", "silent_lead", "stopped")
 
     def __init__(self, pcm: bytes, *, loop: bool = False, gain: float = 1.0, fade_in_ms: int = 0):
         # Pad to whole frames so looping is seamless and the final partial frame doesn't click.
@@ -50,6 +51,15 @@ class MixerChild:
         self.loop, self.gain = loop, float(gain)
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._finished = False
+        self.stopped = False  # dropped unfinished (``stop_speech``, the mixer closed)
+        self.silent_lead = 0.0  # seconds of silence at the front (gap padding + lead silence)
+
+    def heard_seconds(self) -> float:
+        """Audio already sent (silence padding included)."""
+        return min(self._pos, len(self._pcm)) / (BYTES_PER_MS * 1000)
+
+    def total_seconds(self) -> float:
+        return len(self._pcm) / (BYTES_PER_MS * 1000)
 
     def read_frame(self) -> Optional[np.ndarray]:
         """Next 20 ms frame as a float32 ndarray, or None when done."""
@@ -88,12 +98,15 @@ class SpeechStream:
         self._mixer, self.gain = mixer, float(gain)
         self._clips: deque[bytes] = deque()
         self._head = self._queued = self._fade_done = 0  # offset into _clips[0]; unplayed bytes
+        self._pushed = 0  # every byte ever queued
+        self.silent_lead = 0.0  # seconds of silence at the front (gap padding + lead silence)
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._closed = self._aborted = self._finished = False
 
     def _push_locked(self, pcm: bytes) -> None:
         self._clips.append(bytes(pcm))
         self._queued += len(pcm)
+        self._pushed += len(pcm)
 
     def append(self, pcm: bytes) -> bool:
         """Queue ``pcm`` after what is already queued; False once the stream was stopped,
@@ -127,6 +140,18 @@ class SpeechStream:
         """Queued audio not yet played, including a held sub-frame tail."""
         with self._mixer._lock:
             return self._queued / (BYTES_PER_MS * 1000)
+
+    def queued_seconds(self) -> float:
+        """Everything ever queued on this stream (silence padding included)."""
+        with self._mixer._lock:
+            return self._pushed / (BYTES_PER_MS * 1000)
+
+    @property
+    def cut(self) -> bool:
+        """True when it ended before playing out what was queued: aborted, stopped or the mixer
+        closed with audio still unplayed."""
+        with self._mixer._lock:
+            return self._aborted or (self._mixer._closed and not self._finished and self._queued > 0)
 
     @property
     def starved(self) -> bool:
@@ -182,8 +207,15 @@ class VoiceMixer(discord.AudioSource):
         return False
 
     def __init__(self, *, ambient_gain: float = 0.18, duck_gain: float = 0.06, speech_gain: float = 1.0,
-                 duck_release_ms: int = 400):
+                 duck_release_ms: int = 400, speech_gap_seconds: float = 0.0,
+                 clock: Callable[[], float] = time.monotonic):
         self._lock = threading.Lock()
+        # Silence kept between consecutive speech items (a reply after a progress line, a line after
+        # one that was cut, ...): new speech starting sooner than this after the last one ended is
+        # front-padded with silence. Layered speech (an ack over a playing reply) is not padded.
+        self._speech_gap = max(0.0, float(speech_gap_seconds))
+        self._clock = clock
+        self._speech_ended_at: Optional[float] = None
         self._ambient: Optional[MixerChild] = None
         self._speech: list[MixerChild | SpeechStream] = []
         self._ambient_gain, self._duck_gain, self._speech_gain = float(ambient_gain), float(duck_gain), float(speech_gain)
@@ -219,21 +251,50 @@ class VoiceMixer(discord.AudioSource):
             self._ambient = MixerChild(pcm, loop=True, gain=gain_now, fade_in_ms=200)
             self._wake_player_locked()
 
-    def play_speech(self, pcm: bytes, *, gain: Optional[float] = None, fade_in_ms: int = 40) -> None:
-        """Layer a one-shot speech clip over the ambient bed (ducks ambient)."""
+    def _gap_padded_locked(self, pcm: bytes) -> bytes:
+        """``pcm`` front-padded so at least ``speech_gap_seconds`` of silence separates it from the
+        speech that ended last, counting silence already at its start (the lead silence). Speech
+        layered over speech still playing, the first speech, and speech after a long enough pause
+        start as they are."""
+        if self._speech_gap <= 0 or self._speech or self._speech_ended_at is None:
+            return pcm
+        short = self._speech_gap - (self._clock() - self._speech_ended_at)
+        if short <= 0:
+            return pcm
+        need = int(short * 1000 + 0.999) * BYTES_PER_MS
+        head = pcm[:need]
+        lead = len(head) - len(head.lstrip(b"\x00"))
+        pad = need - (lead - lead % (CHANNELS * SAMPLE_WIDTH))
+        return b"\x00" * pad + pcm if pad > 0 else pcm
+
+    @staticmethod
+    def _silent_lead_seconds(pcm: bytes) -> float:
+        head = pcm[:5000 * BYTES_PER_MS]
+        return (len(head) - len(head.lstrip(b"\x00"))) / (BYTES_PER_MS * 1000)
+
+    def _mark_speech_ended_locked(self) -> None:
+        self._speech_ended_at = self._clock()
+
+    def play_speech(self, pcm: bytes, *, gain: Optional[float] = None, fade_in_ms: int = 40) -> Optional[MixerChild]:
+        """Layer a one-shot speech clip over the ambient bed (ducks ambient). Returns the child
+        (its ``stopped`` / ``heard_seconds`` tell how far it got), or None when nothing queued."""
         if not pcm:
-            return
+            return None
         with self._lock:
             if self._closed:  # left voice while the reply decoded: nothing will ever drain it
-                return
-            self._speech.append(MixerChild(
+                return None
+            pcm = self._gap_padded_locked(pcm)
+            child = MixerChild(
                 pcm, gain=self._speech_gain if gain is None else float(gain), fade_in_ms=fade_in_ms,
-            ))
+            )
+            child.silent_lead = self._silent_lead_seconds(pcm)
+            self._speech.append(child)
             self._speech_active = True
             self._duck_release_left = 0
             if self._ambient is not None:
                 self._ambient.gain = self._duck_gain
             self._wake_player_locked()
+            return child
 
     @property
     def speech_active(self) -> bool:
@@ -248,6 +309,8 @@ class VoiceMixer(discord.AudioSource):
                 return None
             stream = SpeechStream(self, gain=self._speech_gain if gain is None else float(gain),
                                   fade_in_ms=fade_in_ms)
+            pcm = self._gap_padded_locked(pcm)
+            stream.silent_lead = self._silent_lead_seconds(pcm)
             stream._push_locked(pcm)
             self._speech.append(stream)
             self._speech_active = True
@@ -262,14 +325,19 @@ class VoiceMixer(discord.AudioSource):
         if stream in self._speech:
             self._speech.remove(stream)
             if not self._speech and self._speech_active:
+                self._mark_speech_ended_locked()  # a cut line: the gap counts from the cut
                 self._begin_duck_release_locked()
 
     def stop_speech(self) -> None:
         """Drop any in-flight speech immediately and release the duck."""
         with self._lock:
+            if self._speech or self._speech_active:
+                self._mark_speech_ended_locked()
             for child in self._speech:
                 if isinstance(child, SpeechStream):
                     child._aborted = True
+                else:
+                    child.stopped = True
             self._speech.clear()
             self._begin_duck_release_locked()
 
@@ -295,6 +363,7 @@ class VoiceMixer(discord.AudioSource):
                     still_live.append(child)
                 self._speech = still_live
                 if not self._speech and self._speech_active:
+                    self._mark_speech_ended_locked()
                     self._begin_duck_release_locked()
             # Ambient bed — ramp gain back up during duck-release.
             if self._ambient is not None:
@@ -332,6 +401,8 @@ class VoiceMixer(discord.AudioSource):
             for child in self._speech:
                 if isinstance(child, SpeechStream):
                     child._aborted = True
+                else:
+                    child.stopped = True
             self._speech.clear()
             self._speech_active = False
 
