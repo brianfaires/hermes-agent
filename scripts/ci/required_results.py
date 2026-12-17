@@ -4,12 +4,17 @@
 Behavior tests: tests/ci/test_required_results.py
 
 Input: the JSON ``toJSON(needs)`` of the all-checks-pass job on stdin.
+With ``--headless-tests`` (the brianfaires/hermes-agent fork's default run), the
+fork's headless Ubuntu suite must succeed even though detect and the broad
+qualification jobs are skipped.
 Failures always fail the gate. A skipped or missing update/E2E consumer also
 fails whenever ``detect.outputs`` selects its lane. Other skips additionally
-fail in release mode unless the job is in :data:`EXCLUDED_JOBS` (the deferred
-Desktop E2E). The PR-only checks are steps of ``repo-guards``, a job that runs
-on every event, so none of them reaches the gate as a skip. The OSV scan is
-advisory in its findings only — its execution is required.
+fail in release mode unless the job is in :data:`EXCLUDED_JOBS` (the fork's
+headless suite, which broad runs replace). The PR-only checks are steps of
+``repo-guards``, a job that runs on every event, so none of them reaches the
+gate as a skip, except on the fork's headless default, which skips detect and
+with it repo-guards. The OSV scan is advisory in its findings only — its execution
+is required.
 
 ``--allow-superseded`` (pull_request runs only, never release): GitHub can
 deliver the same ``pull_request`` event twice for one push (seen when the push
@@ -28,7 +33,7 @@ attempt 2 of a fork run whose attempt 1 only waited for approval. Any other
 rerun, failure, missing job, API error or lack of such a run keeps the gate
 failing.
 
-    echo "$NEEDS" | python3 scripts/ci/required_results.py [--release | --allow-superseded]
+    echo "$NEEDS" | python3 scripts/ci/required_results.py [--release | --allow-superseded] [--headless-tests]
 """
 
 from __future__ import annotations
@@ -41,9 +46,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-# Deferred jobs excluded from strict release mode (none currently).
+# Deferred jobs excluded from strict release mode (none currently), plus the
+# fork's headless suite, which a release or full-qualification run skips.
 DEFERRED_JOBS: tuple[str, ...] = ()
-EXCLUDED_JOBS = frozenset(DEFERRED_JOBS)
+HEADLESS_ONLY_JOBS = ("headless-tests",)
+EXCLUDED_JOBS = frozenset((*DEFERRED_JOBS, *HEADLESS_ONLY_JOBS))
 
 NEEDS_JSON_OUTPUT = "needs-json"
 
@@ -63,6 +70,7 @@ _UPDATE_CONSUMER_LANES = {
 def evaluate_gate(
     needs: dict[str, dict[str, Any]] | None,
     release: bool = False,
+    headless: bool = False,
 ) -> dict[str, Any]:
     """Verdict for a ``needs`` context; see the module docstring.
 
@@ -75,6 +83,8 @@ def evaluate_gate(
     lanes = (entries.get("detect") or {}).get("outputs") or {}
     required = {job for job, keys in _UPDATE_CONSUMER_LANES.items()
                 if any(lanes.get(key) in ("true", True) for key in keys)}
+    if headless:
+        required.update(HEADLESS_ONLY_JOBS)
     if not entries:
         failed.append("<no-needs>")
     failed.extend(required - entries.keys())
@@ -225,12 +235,17 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
         action="store_true",
         help="Pass a gate failed only by cancelled jobs when a newer duplicate run of the same head SHA is live.",
     )
+    parser.add_argument(
+        "--headless-tests",
+        action="store_true",
+        help="Require the fork's headless Ubuntu suite even when broad qualification is skipped.",
+    )
     args = parser.parse_args(argv)
     if args.release and args.allow_superseded:
         parser.error("--allow-superseded never applies to release runs")
 
     needs = json.load(sys.stdin)
-    verdict = evaluate_gate(needs, release=args.release)
+    verdict = evaluate_gate(needs, release=args.release, headless=args.headless_tests)
     compact = compact_results(needs)
 
     output_file = os.environ.get("GITHUB_OUTPUT")
@@ -253,7 +268,10 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
               "carries the required verdict")
         return 0
     if verdict["ok"]:
-        print("All checks passed" if args.release else "All checks passed (or were skipped)")
+        if args.headless_tests:
+            print("Headless Ubuntu tests passed; desktop/platform qualification was not requested")
+        else:
+            print("All checks passed" if args.release else "All checks passed (or were skipped)")
     return 0 if verdict["ok"] else 1
 
 

@@ -32,6 +32,8 @@ EXEMPT_CI_JOBS: tuple[str, ...] = (
     "Windows E2E (real processes)",
     "Desktop core E2E (Linux, */*)",
     "Desktop install/update E2E (Linux, *)",
+    # brianfaires/hermes-agent only: uncalibrated until its first runs on 4-CPU hosted runners.
+    "Headless Ubuntu tests (*)",
 )
 
 
