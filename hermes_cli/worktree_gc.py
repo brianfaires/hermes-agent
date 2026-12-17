@@ -1214,7 +1214,8 @@ def reconcile_report(scope: ReconcileScope) -> dict:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         records = {}
         errors.append(f"custody-inventory:{exc}")
-    paths = set(registrations) | set(records)
+    paths = set(registrations) | {path for path, record in records.items()
+                                  if not _settled(scope.repo, path, record, registrations)}
     for root in scope.roots:
         try:
             with os.scandir(root) as entries:
@@ -1318,43 +1319,24 @@ def retry_shipped_defaults(scope: ReconcileScope) -> list[str]:
     return recorded
 
 
-def prune_settled_records(scope: ReconcileScope) -> list[str]:
-    """Drop custody records that protect nothing any more.
-
-    A record whose checkout directory, Git registration, admin directory and branch are all
-    gone (trashed and retired by this reconciler, or by a manual cleanup) stayed in the ledger
-    forever and reappeared in every report as a retained target. Anything still present keeps
-    its record. Returns the dropped checkout paths.
+def _settled(repo: Path, path: str, record: Checkout, registered: dict) -> bool:
+    """A record that protects nothing any more: its checkout directory, Git registration,
+    admin directory and branch are all gone (trashed and retired, or cleaned up by hand).
+    Such records stayed in every report as retained targets forever; reports now leave them
+    out. The ledger keeps them, so custody lookups for their cards are unchanged. Any doubt
+    (an unreadable path, a failed probe) keeps the record in the report.
     """
     from hermes_cli.worktree_registry import _lifecycle_run
-    if explicit_board_intent_is_pinned():
-        raise PermissionError("Cross-board reconciliation requires a controller context")
-    common = lifecycle_common(scope.repo)
-    dropped = []
     try:
-        with lifecycle_lock(common):
-            records = checkout_records(common)
-            registered = registered_checkouts(scope.repo)
-            for path, record in sorted(records.items()):
-                if (_path_present(Path(path)) or path in registered or _path_present(Path(record.admin))
-                        or _lifecycle_run(scope.repo, "rev-parse", "--verify", "--quiet",
-                                          record.branch + "^{commit}").returncode != 1):
-                    continue
-                del records[path]
-                dropped.append(path)
-            if dropped:
-                save_checkout_records(common, records)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        logger.warning("Settled custody prune skipped: %s", exc)
-        return []
-    for path in dropped:
-        logger.info("Dropped settled custody record %s", path)
-    return dropped
+        return not (_path_present(Path(path)) or path in registered or _path_present(Path(record.admin))
+                    or _lifecycle_run(repo, "rev-parse", "--verify", "--quiet",
+                                      record.branch + "^{commit}").returncode != 1)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def write_reconcile_report(scope: ReconcileScope, receipt: Path) -> dict:
     retry_shipped_defaults(scope)
-    prune_settled_records(scope)
     report = reconcile_report(scope)
     destination = receipt.resolve()
     if any(destination.is_relative_to(Path(row["path"])) for row in report["targets"]):

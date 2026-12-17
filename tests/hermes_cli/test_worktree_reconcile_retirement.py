@@ -551,9 +551,9 @@ def test_delivery_pr_branch_prefixes_are_retirable(inventory, tmp_path, monkeypa
     assert branch not in git(repo, "branch", "--format=%(refname:short)").splitlines()
 
 
-def test_settled_custody_records_leave_the_ledger(inventory, tmp_path, monkeypatch, capsys):
-    """A trashed checkout whose branch is still there keeps its record; once the branch is
-    gone too, the next report drops it instead of listing it as retained forever."""
+def test_settled_custody_records_leave_the_report(inventory, tmp_path, monkeypatch, capsys):
+    """A trashed checkout whose branch is still there stays a target; once the branch is
+    gone too, reports stop listing it as retained forever."""
     from hermes_cli.worktree_registry import checkout_records, lifecycle_common
     repo, _trees, checkout, conn, task = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
@@ -567,14 +567,14 @@ def test_settled_custody_records_leave_the_ledger(inventory, tmp_path, monkeypat
     assert target_for(kept, checkout)["action"] == "retain"
     git(repo, "branch", "-D", "wt/feature")
     settled = saved_report(inventory, tmp_path / "settled.json", capsys)
-    assert str(checkout) not in checkout_records(lifecycle_common(repo))
     assert all(t["path"] != str(checkout) for t in settled["targets"])
-    assert get_checkout(conn, task) is None
+    assert str(checkout) in checkout_records(lifecycle_common(repo))  # custody history is kept
+    assert get_checkout(conn, task).path == str(checkout)
 
 
 def test_a_missing_ledger_is_never_read_as_settled(inventory):
-    """Only a pruned record whose checkout is gone reads as absent; a vanished ledger stays
-    unknown, so the scratch-delete guard keeps refusing to delete around the checkout."""
+    """A vanished ledger stays unknown, so the scratch-delete guard keeps refusing to delete
+    around the checkout."""
     from hermes_cli.worktree_registry import lifecycle_common, lifecycle_path
     repo, _trees, checkout, conn, task = inventory
     adopt_checkout(conn, task, checkout)

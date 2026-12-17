@@ -22,7 +22,7 @@ from dataclasses import asdict, replace
 
 from hermes_cli.worktree_registry import (
     SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation, lifecycle_git,
-    lifecycle_lock, lifecycle_path, observe_checkout, save_checkout_records, protect_checkout_registration,
+    lifecycle_lock, observe_checkout, save_checkout_records, protect_checkout_registration,
     legacy_hold_fingerprint, source_landed, unrecoverable_content,
 )
 
@@ -854,19 +854,7 @@ def get_checkout(conn: sqlite3.Connection, task_id: str) -> Checkout | None:
     if row is None:
         return None
     value = json.loads(row["payload"])
-    common = Path(value["common"])
-    record = checkout_records(common).get(value["path"])
-    if record is None:
-        # Only a settled record (pruned once its checkout, registration and branch were all
-        # gone) may be absent; a missing ledger or a checkout still on disk stays unknown.
-        try:
-            os.lstat(value["path"])
-            present = True
-        except FileNotFoundError:
-            present = False
-        if present or not lifecycle_path(common).is_file():
-            raise KeyError(f"Checkout custody record missing: {value['path']}")
-    return record
+    return checkout_records(Path(value["common"]))[value["path"]]
 
 
 def adopt_checkout(conn: sqlite3.Connection, task_id: str, path: Path | str, *,
