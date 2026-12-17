@@ -201,6 +201,15 @@ class VoiceReceiver:
         self._pause_depth = max(0, self._pause_depth - 1)
         self._paused = self._pause_depth > 0
 
+    def someone_speaking(self, *, window: float = 0.35, min_speech: float = 0.2) -> bool:
+        """True while someone in the call is mid-utterance: audio arrived within ``window`` seconds
+        and at least ``min_speech`` seconds of it is buffered (a cough or click is not a turn)."""
+        min_bytes = int(self.SAMPLE_RATE * self.CHANNELS * 2 * min_speech)
+        now = time.monotonic()
+        with self._lock:
+            return any(now - last <= window and len(self._buffers.get(ssrc) or b"") >= min_bytes
+                       for ssrc, last in self._last_packet_time.items())
+
     # --- SSRC -> user_id mapping via SPEAKING opcode hook ---
 
     def map_ssrc(self, ssrc: int, user_id: int):

@@ -472,6 +472,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             nonlocal segment_has_deltas
             if not ctx._run_still_current():
                 return
+            if (getattr(ctx, "_voice_ack_guild", None) or [None])[0] is not None and str(text or "").strip():
+                # In a mixed Discord call the commentary is also spoken as a progress line. A voice
+                # failure must never cost the commentary its text delivery below.
+                try:
+                    self.voice_progress_callback(text)
+                except Exception:
+                    logger.debug("voice progress line failed", exc_info=True)
             unseen = False
             if local_viewer_route and str(text or "").strip():
                 # Publish the in-process TUI's message.interim contract for both streamed and

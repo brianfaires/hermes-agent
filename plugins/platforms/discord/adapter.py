@@ -293,6 +293,7 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
+from plugins.platforms.discord.voice.progress_lines import VoiceProgressLines
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 
@@ -754,6 +755,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_mode_getter: Optional[Callable] = None  # set by run.py
         # Continuous voice mixer per guild (ambient bed + ducked speech) so acks/TTS/thinking overlap.
         self._voice_mixers: dict[int, Any] = {}  # guild_id -> VoiceMixer
+        self.voice_progress_lines = VoiceProgressLines(self, _voice_mixer_module)  # spoken mid-turn commentary
         self._ambient_pcm_cache: Optional[bytes] = None  # decoded ambient bed
         self._voice_fx_cfg: dict[str, Any] = self._load_voice_fx_config()
         # Grok Voice in voice channels (voice.grok_live.discord): per-guild sessions. The gateway
@@ -3060,6 +3062,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
         if event != "tool_call" and mixer.speech_active:
             return skip("speech is already playing")
+        # The tool-call ack never layers over a progress line, which already said what is happening.
+        if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
+            return skip("a progress line is playing")
         binding = self._voice_text_channels.get(guild_id)
         import uuid as _uuid
         audio_path = os.path.join(
@@ -3083,6 +3088,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return skip("the voice call changed during synthesis")
             if event != "tool_call" and mixer.speech_active:
                 return skip("speech started during synthesis")
+            if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
+                return skip("a progress line started during synthesis")
             await self._speak_on_mixer(guild_id, mixer, pcm, await self._playback_timeout_for_audio(actual))
             self._reset_voice_timeout(guild_id)
             return True
@@ -3228,6 +3235,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 task.cancel()
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
+            self.voice_progress_lines.forget(guild_id)
 
     async def play_in_voice_channel(self, guild_id: int, audio_path: str) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
@@ -3245,6 +3253,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 decode_to_pcm = _voice_mixer_module().decode_to_pcm
                 pcm = await asyncio.to_thread(decode_to_pcm, audio_path)
                 if pcm:
+                    await self.voice_progress_lines.yield_to_reply(guild_id)
                     await self._speak_on_mixer(guild_id, mixer, pcm, playback_timeout)
                     if getattr(mixer, "closed", False):
                         logger.info("Mixer speech playback ended early: the mixer closed (voice left; guild=%d)", guild_id)

@@ -2,8 +2,9 @@
 
 The reply's sentence clips queue on one mixer speech stream, upstream's ``StreamSpeechChild`` in its
 ``hold_gaps`` mode: the first clip plays as soon as it decodes, each later one joins gaplessly
-behind it, and the wait for a clip still synthesizing stays part of the same utterance.
-:class:`MixerSpeech` is that stream's handle (also used for spoken progress lines).
+behind it, and the wait for a clip still synthesizing stays part of the same utterance. A progress
+line still playing finishes first (bounded); lines not yet started are dropped.
+:class:`MixerSpeech` is that stream's handle (also used for spoken progress lines, ``progress_lines``).
 """
 
 from __future__ import annotations
@@ -139,6 +140,7 @@ async def play_clips(adapter: Any, voice_mixer: Any, guild_id: int, mixer: Any,
     if receiver:
         receiver.pause()
     try:
+        await adapter.voice_progress_lines.yield_to_reply(guild_id)
         while (path := await _next_clip(adapter, clips, speech)) is not None:
             pcm = await asyncio.to_thread(voice_mixer.decode_to_pcm, path)
             if not pcm:
