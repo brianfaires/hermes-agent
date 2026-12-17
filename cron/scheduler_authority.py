@@ -2,8 +2,17 @@
 import asyncio
 import hashlib
 import json
+import logging
+import os
+import random
+import time
 import uuid
 from typing import Any
+
+_log = logging.getLogger(__name__)
+
+# Seconds between gateway connect attempts that failed in transport, before anything was submitted.
+_CONNECT_RETRY_DELAYS = (10, 30, 60)
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -154,8 +163,52 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+        from cron.cancellation import cancel_reason
+        from hermes_cli.gateway_client import GatewayClientError, GatewayUnavailableError
+        from websockets.exceptions import InvalidHandshake, InvalidMessage
+
+        def transient(exc):
+            # Transport trouble a saturated host causes. A permission error, or an HTTP status the owner
+            # answered the upgrade with (InvalidStatus), never heals by waiting.
+            if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+                return False
+            return (isinstance(exc, (OSError, TimeoutError, InvalidMessage))
+                    or isinstance(exc.__cause__, (OSError, TimeoutError))
+                    or (isinstance(exc, GatewayUnavailableError) and exc.state == 'starting'))
+
+        def cancelled():
+            return cancel_event is not None and cancel_event.is_set()
+
+        def owner_absent():
+            # Only the first connect may ensure (start) a gateway. A headless tick passed its gate on a
+            # ready owner and must never spawn one (cron/scheduler_gateway_gate.py); an explicit remote
+            # URL never spawns.
+            if os.environ.get('HERMES_TUI_GATEWAY_URL', '').strip():
+                return False
+            from hermes_cli.gateway_runtime import discover_gateway_endpoint, gateway_profile_home
+            return discover_gateway_endpoint(gateway_profile_home(get_hermes_home())).state == 'absent'
+
+        for delay in (*_CONNECT_RETRY_DELAYS, None):
+            if cancelled():
+                raise RuntimeError(f'cron fire cancelled before submit ({cancel_reason(cancel_event)})')
+            try:
+                async with connect_gateway() as client:
+                    return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            except (GatewayClientError, OSError, TimeoutError, InvalidHandshake) as exc:
+                # A saturated host (the catch-up burst after `hermes resume`) can miss the ticket or
+                # WebSocket open timeout. Nothing was submitted yet, so another connect cannot double-run.
+                if attempted or not transient(exc) or delay is None:
+                    raise
+                wait = delay * random.uniform(0.5, 1.5)  # spread a burst's retries apart
+                _log.warning('cron %s: gateway connect failed (%r, cause %r); retrying in %.0fs',
+                             job['id'], exc, exc.__cause__, wait)
+                deadline = time.monotonic() + wait
+                while time.monotonic() < deadline and not cancelled():
+                    await asyncio.sleep(min(1.0, deadline - time.monotonic()))
+                if not cancelled() and await asyncio.to_thread(owner_absent):
+                    _log.warning('cron %s: no gateway owns this profile any more; not starting one to retry',
+                                 job['id'])
+                    raise
 
     try:
         if owner is not None:
