@@ -24,7 +24,7 @@ import tempfile
 import time
 import traceback
 from contextlib import nullcontext, suppress
-from typing import Callable, Dict, List, Optional, Any, Tuple
+from typing import AsyncIterator, Callable, Dict, List, Optional, Any, Tuple
 from urllib.parse import quote, urljoin
 
 from agent.async_utils import (consume_detached_task_result as _consume_background_task_result)
@@ -294,6 +294,7 @@ except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
+from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
 from gateway.approval_actor import clarify_refusal, refusal_text, slash_confirm_refusal
@@ -2867,6 +2868,32 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 success = await self.play_in_voice_channel(gid, audio_path)
                 return SendResult(success=success)
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
+
+    # How long a started reply may sit silent on a stalled clip synthesis before it ends there.
+    STREAMED_TTS_STALL_SECONDS = 12.0
+
+    def _streaming_voice_guild(self, chat_id: str) -> Optional[int]:
+        """Guild whose connected call is bound to ``chat_id`` and plays through a mixer, else None."""
+        for gid, text_ch_id in self._voice_text_channels.items():
+            if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid) and self._voice_mixers.get(gid) is not None:
+                return gid
+        return None
+
+    def streams_tts_for_chat(self, chat_id: str) -> bool:
+        """True when a reply for ``chat_id`` can start speaking on its first clip
+        (:meth:`play_tts_clips`): the chat's call is connected and mixed."""
+        return self._streaming_voice_guild(chat_id) is not None
+
+    async def play_tts_clips(self, chat_id: str, clips: AsyncIterator[str]) -> SendResult:
+        """Speak a reply whose audio arrives as ordered clip files: the first plays as soon as it
+        decodes, each later one gaplessly behind it (``voice/streamed_reply.py``). Leaving the call,
+        ``stop_speech`` or a stalled clip ends it early. ``success`` means a clip played."""
+        gid = self._streaming_voice_guild(chat_id)
+        mixer = self._voice_mixers.get(gid) if gid is not None else None
+        if mixer is None:
+            await close_clip_source(clips)
+            return SendResult(success=False, error="not in a mixed voice call")
+        return SendResult(success=await play_clips(self, _voice_mixer_module(), gid, mixer, clips))
 
 
     # --- Voice channel methods (join / leave / play) ---

@@ -83,7 +83,8 @@ class MixerChild:
 
 
 class StreamSpeechChild:
-    """A speech child fed incrementally (realtime supervisor speech).
+    """A speech child fed incrementally (realtime supervisor speech, or a reply
+    synthesized sentence by sentence).
 
     Unlike :class:`MixerChild` (a fixed clip), the buffer grows while a
     realtime server streams audio.  Starvation is not the end of the stream:
@@ -91,15 +92,22 @@ class StreamSpeechChild:
     keeps the child attached and the next fed chunk resumes playback.  The
     child is finished only after :meth:`end` once the buffer drains.
 
+    ``hold_gaps``: a starving child plays silence instead, so a reply waiting
+    on its next sentence stays one utterance (speech active, bed ducked, no
+    event ack slipping in between, #304) and a held sub-frame tail joins the
+    next clip without a fade.  Realtime speech keeps the default: the bed
+    swells back between sentences.
+
     Fed from the realtime playout thread, read from discord.py's sender
     thread, cleared from the websocket recv thread — all state is behind a
     lock.
     """
 
-    def __init__(self, name: str, *, gain: float = 1.0, fade_in_ms: int = 40):
+    def __init__(self, name: str, *, gain: float = 1.0, fade_in_ms: int = 40, hold_gaps: bool = False):
         self.name = name
         self.gain = float(gain)
         self.is_speech = True
+        self.hold_gaps = hold_gaps
         # Re-applied after every starvation gap so resume doesn't click.
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._fade_done = 0
@@ -132,12 +140,22 @@ class StreamSpeechChild:
         with self._lock:
             return self._ended and not self._buf
 
+    @property
+    def starved(self) -> bool:
+        """Not ended and less than one frame buffered: silence (or nothing) plays now, though a
+        held sub-frame tail still counts in :attr:`buffered_bytes`."""
+        with self._lock:
+            return not self._ended and len(self._buf) < FRAME_SIZE
+
     def read_frame(self) -> Optional[np.ndarray]:
         with self._lock:
             if len(self._buf) < FRAME_SIZE:
                 if self._ended and self._buf:
                     chunk = bytes(self._buf) + b"\x00" * (FRAME_SIZE - len(self._buf))
                     self._buf.clear()
+                elif self.hold_gaps and not self._ended:
+                    numpy = _require_numpy()
+                    return numpy.zeros(FRAME_SIZE // SAMPLE_WIDTH, dtype=numpy.float32)
                 else:
                     # Starving (or fully drained): contribute nothing this
                     # tick; fade back in when audio resumes.
@@ -232,7 +250,29 @@ class VoiceMixer(discord.AudioSource):
             if self._closed or child in self._speech:
                 return
             self._speech.append(child)
+            if child.hold_gaps:  # one utterance from the moment it is attached
+                self._speech_active = True
+                self._duck_release_left = 0
+                if self._ambient is not None:
+                    self._ambient.gain = self._duck_gain
             self._wake_player_locked()
+
+    def speech_attached(self, child: StreamSpeechChild) -> bool:
+        """True while ``child`` can still play: attached and the mixer open (``stop_speech``,
+        ``cleanup`` or draining after ``end()`` detach it)."""
+        with self._lock:
+            return not self._closed and child in self._speech
+
+    def detach_speech_stream(self, child: StreamSpeechChild) -> None:
+        """Drop ``child`` and its unplayed audio now (idempotent); the duck releases when no
+        other speech is left."""
+        child.end()
+        child.clear()
+        with self._lock:
+            if child in self._speech:
+                self._speech.remove(child)
+                if not self._speech and self._speech_active:
+                    self._begin_duck_release_locked()
 
     @property
     def speech_active(self) -> bool:
