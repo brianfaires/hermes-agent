@@ -130,16 +130,34 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
                 self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")
 
     def _bind_voice_input_callback(self, adapter) -> None:
-        """Route voice transcripts back through the adapter that captured them."""
+        """Route voice transcripts back through the adapter that captured them, and give its
+        receive path the profile scope its STT runs under."""
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = functools.partial(
                 self._handle_voice_channel_input, adapter=adapter)
+            adapter._voice_stt_scope = functools.partial(self._voice_capture_scope, adapter)
         # Grok Voice calls: the adapter offers its side (audio, roster, text channel) as a
         # transport; the session owner lives here in core. Bound once, so a re-bind keeps the calls.
         transport = getattr(adapter, "voice_call_transport", None)
         if transport is not None and getattr(adapter, "_voice_live_calls", None) is None:
             adapter._voice_live_calls = GrokVoiceCalls(transport, functools.partial(
                 self._handle_voice_channel_function_call, adapter=adapter))
+
+    def _voice_capture_scope(self, adapter):
+        """``async with`` scope for STT on *adapter*'s voice receive path: its OWNER profile's.
+
+        The listen loop runs outside any turn, and a plugin listener or timer task can spawn it from a
+        context with no profile scope, so under multiplexing an unscoped ``get_secret`` in the STT
+        provider fails closed and every utterance is dropped. The bot that captured the audio is the
+        one whose STT config and credentials apply, as its voice config already is
+        (``_owner_voice_config``). A secondary whose profile no longer resolves binds nothing: its
+        reads keep failing closed rather than borrowing the launch profile's."""
+        from gateway.run import _async_profile_runtime_scope
+        # Static helpers called on their class: this mixin is also used without the adapter mixin.
+        from gateway.run_adapters import GatewayAdapterLifecycleMixin as lifecycle
+        owner = getattr(adapter, "_owner_profile", None)
+        home = lifecycle._routed_profile_home(owner) if isinstance(owner, str) and owner else None
+        return lifecycle._async_scope_or_null(_async_profile_runtime_scope, home)
 
     def _load_voice_modes(self) -> dict[str, str]:
         try:
