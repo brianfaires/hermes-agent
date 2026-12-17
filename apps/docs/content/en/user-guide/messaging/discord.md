@@ -378,6 +378,7 @@ discord:
   reactions: true                 # Add emoji reactions during processing
   ignored_channels: []            # Channel IDs where bot never responds
   no_thread_channels: []          # Channel IDs where bot responds without threading
+  new_session_thread_channels: [] # Channel IDs where /new opens the fresh session in a new thread
   history_backfill: true          # Prepend recent channel scrollback on mention (default: true)
   history_backfill_limit: 50      # Max messages to scan backwards (default: 50)
   missed_message_backfill:        # Replay messages missed while disconnected (opt-in)
@@ -515,6 +516,18 @@ discord:
 ```
 
 Useful for channels dedicated to bot interaction where threads would add unnecessary noise.
+
+#### `discord.new_session_thread_channels`
+
+**Type:** string or list — **Default:** `[]`
+
+Channel IDs where `/new` starts the fresh session in a new public thread under the channel, named `Chat - YYYY-MM-DD HH:MM` (gateway local time). It applies when `/new` is sent in a listed channel or in any thread under it. The bot posts the new-session notice in the thread, `/new <prompt>` runs the prompt there, and the chat you sent `/new` from gets a link to the thread. The previous conversation ends as with any `/new`. `/reset` always resets in place. If the thread can't be created (for example, the bot lacks the **Create Public Threads** permission), `/new` resets in place as usual.
+
+```yaml
+discord:
+  new_session_thread_channels:
+    - 1234567890  # /new here (or in its threads) opens a new thread
+```
 
 #### `discord.channel_prompts`
 
