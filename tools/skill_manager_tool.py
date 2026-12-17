@@ -37,6 +37,7 @@ from tools.skill_manager_guards import (
     _containing_skills_root, _curator_consolidation_delete_guard, _is_path_redirect, _locked_guard, _pinned_guard,
     _validate_delete_target, _is_background_review, _refusal as _err)
 from tools.skill_lock_approval import request_one_time_edit
+from tools.skill_lock_request import request_lock
 from tools.skill_manager_batch import (
     _PATCH_EITHER_OR, _PATCH_NEEDS_NEW_STRING, _PATCH_NEEDS_OLD_STRING, _op_shape_error, _skill_manage_batch)
 from tools.skill_manager_scan import (
@@ -756,7 +757,7 @@ def _apply_skill_write_gate(action, name, **payload_kwargs):
 
 
 _FLAT_OP_KEYS = ("content", "category", "file_path", "file_content", "old_string", "new_string",
-                 "absorbed_into", "operations")
+                 "absorbed_into", "operations", "profile")
 
 
 def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
@@ -849,12 +850,14 @@ def skill_manage(
     action: str, name: str, content: str | None = None, category: str | None = None, file_path: str | None = None,
     file_content: str | None = None, old_string: str | None = None, new_string: str | None = None,
     replace_all: bool = False, absorbed_into: str | None = None, task_id: str | None = None,
-    session_id: str | None = None, operations=None) -> str:
+    session_id: str | None = None, operations=None, profile: str | None = None) -> str:
     """Dispatch to the action handler -> JSON string. ``operations`` (atomic batch shape,
-    see _skill_manage_batch) overrides the flat fields."""
+    see _skill_manage_batch) overrides the flat fields. ``profile`` is read by ``lock`` only."""
     if operations is not None:
         return _skill_manage_batch(
             operations, default_name=name or None, task_id=task_id, session_id=session_id)
+    if action == "lock":  # fork: the user confirms a lock at the live session (tools/skill_lock_request)
+        return request_lock(name, profile, _find_skill)
     if (preflight := _background_review_preflight(action, name)) is not None:
         return json.dumps(preflight, ensure_ascii=False)
     # Approval gate: skills are too large to review inline, so they always stage regardless
@@ -907,7 +910,8 @@ def _skill_manage_description(desc_limit: int = SKILL_PROMPT_DESC_LIMIT) -> str:
         "the profile's skills directory or configured skills.create_dir; must precede that skill's other "
         "ops), patch (targeted old_string/new_string fix — preferred), "
         "write_file/remove_file (supporting files), delete (sole "
-        "op only). Existing skills are modified wherever they live. "
+        "op only), lock (sole op; only when the user asks: they confirm, and only they can unlock). "
+        "Existing skills are modified wherever they live. "
         f"Description: max {desc_limit} chars, 'Use when <trigger>. <behavior>.', never "
         "the category name (the index shows it). Write lessons, not logs: "
         "imperative rule + why, no PR numbers/dates/incident narration, one "
@@ -995,6 +999,10 @@ SKILL_MANAGE_SCHEMA = {
                                           "description": "Curator consolidation only: umbrella skill "
                                                          "that absorbed this one (must exist)."},
                     }, ()),
+                    _op_schema("lock", {
+                        "profile": {"type": "string",
+                                    "description": "Profile to lock it on, e.g. 'ang' (default: this one)."},
+                    }, ()),
                 ]},
             },
             # Also accepted, never advertised: the legacy flat single-op fields.
@@ -1014,4 +1022,4 @@ registry.register(
         args, task_id=kw.get("task_id"), session_id=kw.get("session_id")),
     # The flat single-op shape old transcripts replay, and the batch's top-level default name.
     compat_args=("action", "name", "content", "category", "file_path", "file_content", "old_string",
-                 "new_string", "replace_all", "absorbed_into"))
+                 "new_string", "replace_all", "absorbed_into", "profile"))

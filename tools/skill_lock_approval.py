@@ -67,7 +67,7 @@ class _Answer:
     detail: dict = field(default_factory=dict)
 
 
-def _attended_surface() -> Optional[_Surface]:
+def attended_surface() -> Optional[_Surface]:
     """The surface a human can answer on right now, or None for every unattended context."""
     if is_background_review() or is_delegated_child_process_context():
         return None
@@ -102,14 +102,14 @@ def _canonical_consent(choice: Any) -> Optional[str]:
     return "deny" if choice == "deny" else None
 
 
-def _ask_gateway(surface: _Surface, command: str, description: str, pending_id: str) -> _Answer:
+def _ask_gateway(surface: _Surface, command: str, description: str, pattern_key: str, request_id: str) -> _Answer:
     # approvers narrowed to [] → only the requester or a chat admin answers (gateway.approval_actor);
     # the entry keeps its pinned approvers_only, which narrows that to admins.
     authority = {**ctx.prompt_authority(), "approvers": [], "human_only": True}
-    data = {"command": command, "description": description, "pattern_key": _PATTERN_KEY,
-            "pattern_keys": [_PATTERN_KEY], "allow_permanent": False, "allow_session": False}
+    data = {"command": command, "description": description, "pattern_key": pattern_key,
+            "pattern_keys": [pattern_key], "allow_permanent": False, "allow_session": False}
     decision = _await_gateway_decision(surface.session_key, surface.notify_cb, data, surface="gateway",
-                                       identity=f"{_PATTERN_KEY}:{pending_id}", authority=authority)
+                                       identity=f"{pattern_key}:{request_id}", authority=authority)
     if decision.get("notify_failed") or decision.get("cancelled") or not decision.get("resolved"):
         return _Answer("unanswered")
     consent = _canonical_consent(decision.get("choice"))
@@ -119,17 +119,26 @@ def _ask_gateway(surface: _Surface, command: str, description: str, pending_id: 
                    detail={"requester_id": authority.get("requester_id", "")})
 
 
-def _ask_cli(surface: _Surface, command: str, description: str) -> _Answer:
-    hook_kwargs = dict(command=command, description=description, pattern_key=_PATTERN_KEY,
-                       pattern_keys=[_PATTERN_KEY], session_key=surface.session_key, surface="cli")
+def _ask_cli(surface: _Surface, command: str, description: str, pattern_key: str, title: str) -> _Answer:
+    hook_kwargs = dict(command=command, description=description, pattern_key=pattern_key,
+                       pattern_keys=[pattern_key], session_key=surface.session_key, surface="cli")
     ctx._fire_approval_hook("pre_approval_request", **hook_kwargs)
     choice = prompt_dangerous_approval(command, description, allow_permanent=False, allow_session=False,
-                                       approval_callback=surface.callback, title="Edit locked skill?")
+                                       approval_callback=surface.callback, title=title)
     ctx._fire_approval_hook("post_approval_response", **hook_kwargs, choice=choice)
     if choice in ("timeout", "cancelled"):
         return _Answer("unanswered")
     consent = _canonical_consent(choice)
     return _Answer(consent, answered_by=_HOST) if consent else _Answer("unanswered")
+
+
+def ask_once(surface: _Surface, command: str, description: str, *, pattern_key: str, request_id: str,
+             title: str) -> _Answer:
+    """Ask the human on *surface* to approve *command* once (Approve once / Deny, human answerers
+    only). Every non-answer comes back as ``unanswered``."""
+    if surface.notify_cb is not None:
+        return _ask_gateway(surface, command, description, pattern_key, request_id)
+    return _ask_cli(surface, command, description, pattern_key, title)
 
 
 def _apply(record: dict, name: str, surface: _Surface, answer: _Answer, apply_pending: Callable[..., str]) -> str:
@@ -162,14 +171,12 @@ def request_one_time_edit(record: dict, name: str, gist: str, apply_pending: Cal
 
     Returns the tool result JSON after an approval or a denial, or None to keep the staged result
     (no attended surface, no answer, or the record never reached disk)."""
-    surface = _attended_surface()
+    surface = attended_surface()
     if surface is None or wa.get_pending(wa.SKILLS, record["id"]) is None:
         return None
     command, description = _prompt_text(record, name, gist)
-    if surface.notify_cb is not None:
-        answer = _ask_gateway(surface, command, description, record["id"])
-    else:
-        answer = _ask_cli(surface, command, description)
+    answer = ask_once(surface, command, description, pattern_key=_PATTERN_KEY, request_id=record["id"],
+                      title="Edit locked skill?")
     if answer.outcome == "deny":
         wa.discard_pending(wa.SKILLS, record["id"])
         logger.info("Locked skill %s: edit %s denied by the user", name, record["id"])
