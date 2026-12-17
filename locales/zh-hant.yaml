@@ -633,6 +633,8 @@ gateway:
     channel_pipeline_classic: "語音管線：**傳統轉錄**（錄音 → STT → 代理 → TTS）。"
     channel_not_joined: "目前不在語音頻道中。"
     channel_left: "已離開語音頻道。"
+    repeat_none: "沒有可重複的上一則回覆。"
+    approval_ambiguous: "有 {count} 個核准正在等待，語音回答無法判斷對象。請用文字回答：/approve 或 /deny 處理最早的一個，或加上 'all'。"
     transcript_echo: "**[語音]** <@{user}>：{text}"
   yolo:
     disabled: "⚠️ 本工作階段 YOLO 模式 **已關閉** — 危險指令將需要批准。"

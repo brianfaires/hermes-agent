@@ -636,6 +636,8 @@ gateway:
     channel_pipeline_classic: "Hangfeldolgozás: **klasszikus átírás** (felvétel → STT → ügynök → TTS)."
     channel_not_joined: "Nem vagyok hangcsatornában."
     channel_left: "Kiléptem a hangcsatornából."
+    repeat_none: "Nincs korábbi válasz, amit megismételhetnék."
+    approval_ambiguous: "{count} jóváhagyás vár, ezért a szóbeli válasz nem egyértelmű. Válaszolj szövegben: /approve vagy /deny a legrégebbire, vagy írd hozzá: 'all'."
     transcript_echo: "**[Hang]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ YOLO mód **KI** ebben a munkamenetben — a veszélyes parancsok jóváhagyást igényelnek."
