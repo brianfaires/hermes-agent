@@ -534,8 +534,10 @@ A worker (or a gateway) that spans an in-place `hermes update` keeps the code it
 
 Hermes records each claimed cron attempt in the agent-local
 `~/.hermes/cron/executions.db` before executor or provider dispatch. Attempts
-move through `claimed`, `running`, and one immutable terminal state:
-`completed`, `failed`, or `unknown`. After restart — and before every manual
+move through `claimed`, `running`, and one terminal state:
+`completed`, `failed`, `unknown`, or `cancelled`; skipped occurrences are recorded
+as `missed`. Final verdicts are immutable; a verified receipt can settle an
+`unknown` attempt after its owner exits. After restart — and before every manual
 `hermes cron run` / `/cron run`, so a one-shot invocation with no scheduler
 running heals the ledger too — Hermes marks an abandoned attempt `unknown` only
 when the original PID and process-start fingerprint prove that its owner is
@@ -548,8 +550,19 @@ passes. Unknown attempts are audit records and are never automatically rerun.
 
 Inspect recent attempts with `hermes cron runs [job-id] --limit 20` (alias:
 `history`); each row shows the run's status and what happened to its message
-(`delivery=delivered`, `NOT delivered`, `nothing sent`, …). Terminal history is bounded; active attempts are never pruned. The
-ledger is included in quick backups.
+(`delivery=delivered`, `NOT delivered`, `nothing sent`, …). Retention keeps the newest 1,000 terminal
+attempts **plus the latest valid scheduled attempt for each job, source, and terminal status**. Scheduled
+pins rank by occurrence time, then the existing finish/claim-time and execution-ID
+order for ties. Manual attempts and rows with null, invalid, or timezone-naive
+occurrences cannot replace those pins. Sources supplied by scheduler providers
+remain separate, as do all five terminal statuses: a newer failure cannot erase
+the retained successful occurrence.
+
+The bound is per identity, not an absolute database-size cap: each distinct
+job/source pair can retain up to five extra rows, often overlapping the newest
+1,000. Historical identity growth can therefore grow the ledger. Active attempts
+are never pruned. Queued delivery can still settle on a retained terminal row
+without changing its execution verdict. The ledger is included in quick backups.
 
 Scheduled attempts also record their exact scheduled instant, separately from
 the time they were claimed. If an old `jobs.json` snapshot re-arms an occurrence
