@@ -1117,6 +1117,7 @@ platform:
     command:
       new:
         description: "Eine neue Konversation starten"
+        arg_prompt: "Optionale erste Nachricht für die neue Konversation"
         followup: "Neue Konversation gestartet~"
       reset:
         description: "Ihre Hermes-Sitzung zurücksetzen"

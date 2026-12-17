@@ -298,7 +298,7 @@ progress is still killed.
 
 | Command | Description |
 |---------|-------------|
-| `/new` or `/reset` | Start a fresh conversation |
+| `/new` or `/reset` | Start a fresh conversation; `/new <prompt>` starts it with that first message, `/reset <name>` titles it |
 | `/model [provider:model]` | Show or change the model (supports `provider:model` syntax) |
 | `/personality [name]` | Set a personality (`none` to reset) |
 | `/retry` | Retry the last message |

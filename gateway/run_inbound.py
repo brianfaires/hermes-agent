@@ -962,6 +962,8 @@ class GatewayInboundMixin(
         # first: the person's command still ends that turn's wait for background work at once.
         from gateway.run_plugin_injection import person_input_joined_turn
         person_input_joined_turn(self, _quick_key)
+        if (prompted := await self._run_prompted_new(event)) is not None:
+            return prompted
         return await self._hm_confirm_destructive(
             event, "new", t("gateway.confirm.detail_new"),
             self._handle_reset_command,

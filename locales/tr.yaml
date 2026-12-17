@@ -1117,6 +1117,7 @@ platform:
     command:
       new:
         description: "Yeni bir konuşma başlat"
+        arg_prompt: "Yeni konuşma için isteğe bağlı ilk mesaj"
         followup: "Yeni konuşma başlatıldı~"
       reset:
         description: "Hermes oturumunuzu sıfırla"

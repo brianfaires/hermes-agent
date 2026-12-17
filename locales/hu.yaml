@@ -1134,6 +1134,7 @@ platform:
     command:
       new:
         description: "Új beszélgetés indítása"
+        arg_prompt: "Opcionális első üzenet az új beszélgetéshez"
         followup: "Új beszélgetés indítva~"
       reset:
         description: "Hermes-munkameneted visszaállítása"

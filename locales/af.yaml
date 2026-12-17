@@ -1117,6 +1117,7 @@ platform:
     command:
       new:
         description: "Begin 'n nuwe gesprek"
+        arg_prompt: "Opsionele eerste boodskap vir die nuwe gesprek"
         followup: "Nuwe gesprek begin~"
       reset:
         description: "Herstel jou Hermes-sessie"

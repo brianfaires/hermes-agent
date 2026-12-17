@@ -1117,6 +1117,7 @@ platform:
     command:
       new:
         description: "새 대화 시작"
+        arg_prompt: "새 대화의 첫 메시지(선택 사항)"
         followup: "새 대화를 시작했어요~"
       reset:
         description: "Hermes 세션 초기화"
