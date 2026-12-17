@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seam: fallback_activated init-time emit (G3, +1 line); split belongs upstream
 """Implementation of :meth:`AIAgent.__init__` as ``init_agent(agent, ...)``.
 
 ``init_agent`` is a thin, ordered orchestrator over ``_init_*`` / ``_build_*`` phase
