@@ -191,3 +191,20 @@ def schedule_task(
         extra = {"scheduled_until": deadline} if deadline is not None else {}
         _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
         return True
+
+
+def scheduled_park_matches(conn: sqlite3.Connection, task_id: str, expected_run_id: int) -> bool:
+    """Whether an external result watching park ``expected_run_id`` may release ``task_id``: the
+    card is still ``scheduled``, carries no operator hold (sticky block), and that park is its
+    latest. A stale waiter must never release a re-parked, held, live or completed card."""
+    from hermes_cli import kanban_db as _kb
+
+    parked = conn.execute(
+        "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    return (
+        _kb._task_status(conn, task_id) == "scheduled"
+        and not _kb._has_sticky_block(conn, task_id)
+        and parked is not None and parked[0] == int(expected_run_id)
+    )
