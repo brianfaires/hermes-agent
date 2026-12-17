@@ -6,7 +6,9 @@ commentary describes. In a mixed Discord call each short line is synthesized on 
 provider and voice, then queued in the adapter (``reserve_voice_progress`` /
 ``play_voice_progress``): lines play in the order they were written, never over other speech or a
 person talking, and are dropped once the reply starts, the call changes or the turn ends. The text
-still goes to the chat as before; only the audio is new.
+still goes to the chat as before; only the audio is new. Each line's outcome (heard, cut off,
+dropped, text only) goes to the adapter's ``record_voice_delivery`` (the Discord plugin's
+voice_delivery ledger) so the model learns what was actually heard.
 """
 
 import asyncio
@@ -25,6 +27,25 @@ logger = logging.getLogger(__name__)
 MAX_LINE_CHARS = 160
 # Spoken lines per turn; the rest stay text-only.
 MAX_LINES_PER_TURN = 6
+# Delivery outcomes reported to the adapter's ``record_voice_delivery`` (the Discord plugin's
+# voice_delivery ledger, which tells the model what the call actually heard).
+SPOKEN, CUT, DROPPED, TEXT_ONLY = "spoken", "cut", "dropped", "text_only"
+PROGRESS = "progress line"
+
+
+def record_line(adapter: Any, guild_id: int, status: str, text: str, **detail) -> None:
+    """Note one line's outcome on the call's delivery ledger; never raises."""
+    record = getattr(adapter, "record_voice_delivery", None)
+    if callable(record):
+        with contextlib.suppress(Exception):
+            record(guild_id, PROGRESS, status, text, **detail)
+
+
+def record_text_only(adapter: Any, guild_id: int, text: str, reason: str) -> None:
+    """Commentary in a voice-call turn that is not spoken (too long, over the per-turn cap)."""
+    spoken = " ".join(str(text or "").split())
+    if spoken:
+        record_line(adapter, guild_id, TEXT_ONLY, spoken, reason=reason)
 
 
 def progress_line(adapter: Any, text: str) -> Optional[str]:
@@ -50,6 +71,9 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
     played."""
     ticket = adapter.reserve_voice_progress(guild_id)  # before any await: keeps the written order
     if ticket is None:
+        enabled = getattr(adapter, "voice_progress_enabled", None)
+        if callable(enabled) and enabled(guild_id):  # lines on and a mixer: the queue was full
+            record_line(adapter, guild_id, DROPPED, line, reason="too many lines were already waiting")
         return False
     written = time.monotonic()
     requested: Optional[str] = None
@@ -67,6 +91,7 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
             logger.warning("[%s] Voice progress line synthesis failed: %s", getattr(adapter, "name", "?"), err)
         spoken = await adapter.play_voice_progress(ticket, paths[0] if paths else None,
                                                    still_current=still_current, turn_working=turn_working)
+        _record_outcome(adapter, guild_id, line, ticket, bool(spoken))
         started = getattr(ticket, "started_at", None)
         if spoken and started is not None:
             logger.info("[%s] Voice progress line started %.1fs after it was written (%d chars)",
@@ -77,6 +102,27 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
         return False
     finally:
         adapter.release_voice_progress(ticket)
+        if not getattr(ticket, "recorded", False):  # cancelled before an outcome was known
+            heard = getattr(ticket, "heard", None)
+            if heard:
+                record_line(adapter, guild_id, CUT, line, heard_seconds=heard[1], total_seconds=heard[2],
+                            reason="the turn was interrupted")
+            else:
+                record_line(adapter, guild_id, DROPPED, line, reason="the turn was interrupted")
         for path in {requested, *paths} - {None}:
             with contextlib.suppress(OSError):
                 os.remove(path)
+
+
+def _record_outcome(adapter: Any, guild_id: int, line: str, ticket: Any, spoken: bool) -> None:
+    ticket.recorded = True
+    if not spoken:
+        reason = getattr(ticket, "drop_reason", None) or "it could not be played"
+        record_line(adapter, guild_id, DROPPED, line, reason=reason)
+        return
+    cut, heard, total = getattr(ticket, "heard", None) or (False, None, None)
+    if cut:
+        record_line(adapter, guild_id, CUT, line, heard_seconds=heard, total_seconds=total,
+                    reason=getattr(ticket, "cut_reason", None) or "")
+    else:
+        record_line(adapter, guild_id, SPOKEN, line)

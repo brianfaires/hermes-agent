@@ -136,7 +136,10 @@ def normalize_symbols_for_tts(text: str) -> str:
 # audio sound corrupted. They become silence, never a hardcoded English
 # placeholder word (#86602: the reply may be in any language). Ordinary
 # prose, dates, ratios and short hyphenated words (COVID-19, well-known)
-# pass through untouched. Mirrored token-for-token by
+# pass through untouched. A short slash command ("/stop", "/voice") is not a
+# path: it is read as "slash stop" so a spoken reply can name it; anything
+# with a further "/" or ".", a digit, or a long name stays a path (silence).
+# Mirrored token-for-token by
 # apps/desktop/src/lib/speech-text.ts — keep both in lockstep and extend the
 # shared corpus (tests/fixtures/identifier_speech_corpus.json) first.
 
@@ -151,6 +154,8 @@ _HASH_PREFIX_HEX_RE = re.compile(
 _HEX_RUN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{7,64}(?![0-9a-fA-F])")
 _IDENTIFIER_TOKEN_RE = re.compile(r"[A-Za-z0-9_./~@-]+")
 _DATE_TOKEN_RE = re.compile(r"\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?")
+# A command the reply names ("Say /stop to cut me off."); trailing sentence dots stay put.
+_SLASH_COMMAND_RE = re.compile(r"/([A-Za-z]{1,16})(\.*)")
 
 
 def _is_dense_identifier(token: str) -> bool:
@@ -182,8 +187,14 @@ def prune_identifier_tokens_for_tts(text: str) -> str:
     if not text:
         return ""
     text = _HASH_PREFIX_HEX_RE.sub(" ", text)
-    return _IDENTIFIER_TOKEN_RE.sub(
-        lambda m: " " if _is_dense_identifier(m.group(0)) else m.group(0), text)
+    return _IDENTIFIER_TOKEN_RE.sub(lambda m: _spoken_token(m.group(0)), text)
+
+
+def _spoken_token(token: str) -> str:
+    command = _SLASH_COMMAND_RE.fullmatch(token)
+    if command:
+        return f"slash {command.group(1)}{command.group(2)}"
+    return " " if _is_dense_identifier(token) else token
 
 
 def smooth_whitespace_for_tts(text: str) -> str:

@@ -31,6 +31,7 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
         "speech_gain": 1.0,      # TTS / ack loudness
         "lead_silence_ms": 200,  # silence prepended to each clip so the
                                  # voice socket's warm-up doesn't clip the first word
+        "speech_gap_seconds": 1.0,  # silence between consecutive spoken items, a cut one included
         "ack_enabled": True,     # speak a short phrase before tool calls
         "ack_phrases": None,     # None = the caller's localized defaults
         "progress_lines_enabled": True,  # speak short mid-turn commentary in the call

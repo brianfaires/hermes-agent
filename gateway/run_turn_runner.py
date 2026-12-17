@@ -231,6 +231,34 @@ def _observed_turn_persist_message(run_message, override, live_text):
         return [{**first, "text": override + first["text"][len(live_text):]}, *run_message[1:]]
     return run_message
 
+def voice_delivery_reader(ctx, runner):
+    """A turn's reader of its Discord call's delivery ledger (the Discord plugin's
+    ``voice_delivery.py``), or None when the turn is not bound to a mixed call. Reads only this
+    chat's entries."""
+    guild = (getattr(ctx, "_voice_ack_guild", None) or [None])[0]
+    if guild is None:
+        return None
+    adapter = runner._delivery_adapter_for(ctx.source)
+    take = getattr(adapter, "take_voice_delivery_notice", None)
+    if not callable(take):
+        return None
+    chat_id = ctx.source.chat_id
+    return lambda: take(guild, chat_id)
+
+
+def turn_sidecar_notes(ctx, runner, agent) -> list:
+    """A turn's must-deliver notes. A turn bound to a mixed Discord call also learns what the call
+    actually heard: outcomes pending now ride the user message's sidecar notes (never the chat
+    display); later ones ride the next tool round through ``agent.turn_notice_callback``, rebound
+    every turn so a reused agent never reads another turn's call."""
+    notes = runner._consume_pending_turn_sidecar_notes(ctx.session_key)
+    voice_notice = voice_delivery_reader(ctx, runner)
+    agent.turn_notice_callback = voice_notice
+    if voice_notice is not None and (pending := voice_notice()):
+        notes = [*notes, pending]
+    return notes
+
+
 class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     """Per-turn collaborator carrying ``GatewayRunner._run_agent_inner``'s tool-progress callbacks."""
 
@@ -577,7 +605,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.session_surface import arm_surface_turn
         # auxiliary.voice_chat route (a voice note, or an admission committed as a voice turn) and
         # this turn's must-deliver notes; a managed worker arms its agent through the same helper.
-        arm_surface_turn(agent, runner._consume_pending_turn_sidecar_notes(ctx.session_key), voice_turn=ctx.voice_turn)
+        arm_surface_turn(agent, turn_sidecar_notes(ctx, runner, agent), voice_turn=ctx.voice_turn)
         agent.background_review_callback, bg_release = self._make_bg_review_callbacks()
         # Register the release hook on the adapter so base.py's finally block fires it after the
         # main response is delivered.

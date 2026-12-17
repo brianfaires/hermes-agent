@@ -39,6 +39,19 @@ def test_ordinary_speech_passes_through():
             assert needle in spoken, f"{needle!r} lost from {text!r} -> {spoken!r}"
 
 
+def test_short_slash_commands_are_spoken_paths_stay_silent():
+    for text, must_not_contain, must_contain in _cases()["slash_commands"]:
+        spoken = prepare_spoken_text(text)
+        for needle in must_not_contain:
+            assert needle not in spoken, f"{needle!r} leaked from {text!r} into {spoken!r}"
+        for needle in must_contain:
+            assert needle in spoken, f"{needle!r} lost from {text!r} -> {spoken!r}"
+
+
+def test_live_repro_backticked_stop_command_is_spoken():
+    assert prepare_spoken_text("Say `/stop` to cut me off.") == "Say slash stop to cut me off."
+
+
 def test_issue_repro_filenames_are_not_spoken():
     spoken = prepare_spoken_text(
         "Saved peyton-sample-20260922.wav and peyton-sample-20260922.ogg.")

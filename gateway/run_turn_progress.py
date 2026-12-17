@@ -1029,10 +1029,16 @@ class GatewayTurnProgressMixin:
         enabled = getattr(adapter, "voice_progress_enabled", None)
         if not callable(enabled) or not enabled(guild):
             return  # lines off or no mixer: the generic ack still plays
-        from gateway.voice_progress import MAX_LINES_PER_TURN, progress_line, speak_progress_line
+        from gateway.voice_progress import (
+            MAX_LINES_PER_TURN, progress_line, record_text_only, speak_progress_line,
+        )
         line = progress_line(adapter, text)
         spoken = ctx._voice_progress_spoken
-        if not line or spoken[0] >= MAX_LINES_PER_TURN:
+        if not line:  # too long to be a progress line (or nothing speakable): the chat has it
+            record_text_only(adapter, guild, text, "too long or not speakable as a progress line")
+            return
+        if spoken[0] >= MAX_LINES_PER_TURN:
+            record_text_only(adapter, guild, line, "past the spoken-line limit for this turn")
             return
         spoken[0] += 1
         ctx._voice_ack_fired[0] = True

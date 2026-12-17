@@ -23,7 +23,10 @@ const URL_RE = /\bhttps?:\/\/\S+/gi
 // are read character-by-character ("peyton-sample-20260922.wav" becomes
 // "peyton dash sample dash two zero two six..."), making clean audio sound
 // corrupted. They become silence, never a hardcoded English placeholder word
-// (#86602: the reply may be in any language). Mirrored token-for-token by
+// (#86602: the reply may be in any language). A short slash command ("/stop",
+// "/voice") is not a path: it is read as "slash stop" so a spoken reply can
+// name it; anything with a further "/" or ".", a digit, or a long name stays a
+// path (silence). Mirrored token-for-token by
 // tools/tts_text_normalize.py (`prune_identifier_tokens_for_tts`) — keep both
 // in lockstep and extend the shared corpus
 // (tests/fixtures/identifier_speech_corpus.json) first.
@@ -35,6 +38,8 @@ const HASH_PREFIX_HEX_RE = /\b(?:sha(?:-?256|-?512|-?1|3)?|blake2[ab]?|md5|crc32
 const HEX_RUN_RE = /[0-9a-fA-F]{7,64}/
 const IDENTIFIER_TOKEN_RE = /[A-Za-z0-9_./~@-]+/g
 const DATE_TOKEN_RE = /^\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?$/
+// A command the reply names ("Say /stop to cut me off."); trailing sentence dots stay put.
+const SLASH_COMMAND_RE = /^\/([A-Za-z]{1,16})(\.*)$/
 
 function isDenseIdentifier(token: string): boolean {
   if (token.includes('@') || DATE_TOKEN_RE.test(token)) {
@@ -73,10 +78,20 @@ function isDenseIdentifier(token: string): boolean {
   return token.includes('/') || (hyphens >= 1 && seps >= 1)
 }
 
+function spokenToken(token: string): string {
+  const command = SLASH_COMMAND_RE.exec(token)
+
+  if (command) {
+    return `slash ${command[1]}${command[2]}`
+  }
+
+  return isDenseIdentifier(token) ? ' ' : token
+}
+
 function pruneIdentifierTokens(text: string): string {
   return text
     .replace(HASH_PREFIX_HEX_RE, ' ')
-    .replace(IDENTIFIER_TOKEN_RE, token => (isDenseIdentifier(token) ? ' ' : token))
+    .replace(IDENTIFIER_TOKEN_RE, spokenToken)
 }
 
 const MARKDOWN_TABLE_DELIMITER_CELL_RE = /^:?-{3,}:?$/
