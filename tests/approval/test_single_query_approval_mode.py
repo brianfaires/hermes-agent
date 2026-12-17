@@ -230,6 +230,36 @@ class TestSingleQueryExecuteCode:
             assert result["outcome"] == "blocked"
             assert "single_query_mode" in result["message"]
 
+    def test_allowlisted_execute_code_runs_in_single_query_deny(self, monkeypatch):
+        """An explicit ``command_allowlist: [execute_code]`` entry is standing operator
+        trust, like the allowlisted terminal patterns that already pass under deny.
+        Unlisted profiles keep the refusal."""
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+        monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+
+        from unittest.mock import patch as mock_patch
+        with mock_patch("approval.context._get_single_query_approval_mode", return_value="deny"):
+            assert not approval_module.check_execute_code_guard("import os", "local")["approved"]
+            approval_module.approve_permanent("execute_code")
+            assert approval_module.check_execute_code_guard("import os", "local")["approved"]
+
+    @pytest.mark.parametrize("entry", ["execute_code_extra", "Execute_Code", "rm -rf", "*"])
+    def test_only_the_exact_execute_code_entry_waives_the_deny(self, monkeypatch, entry):
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+        monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
+        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
+        approval_module.approve_permanent(entry)
+
+        from unittest.mock import patch as mock_patch
+        with mock_patch("approval.context._get_single_query_approval_mode", return_value="deny"):
+            result = approval_module.check_execute_code_guard("import os", "local")
+        assert not result["approved"] and result["outcome"] == "blocked"
+
     def test_execute_code_allowed_in_single_query_approve(self, monkeypatch):
         monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
@@ -331,3 +361,25 @@ class TestDaemonOneshotTurns:
             with finite_turn_scope(False, unattended=True):
                 assert approval_module.check_execute_code_guard("import os", "local")["approved"]  # headless default
                 assert not approval_module._yolo_active()
+
+
+def test_cron_deny_with_execute_code_allowlisted_still_refuses_remote_writes(monkeypatch):
+    """The execute_code entry waives only the execute_code deny: in a turn Hermes started (cron),
+    a remote repository write or a dangerous command through ``terminal()`` is still refused."""
+    for name in ("HERMES_CRON_SESSION", "HERMES_SINGLE_QUERY_SESSION", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK",
+                 "HERMES_INTERACTIVE", "HERMES_SESSION_PLATFORM", "HERMES_YOLO_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
+    monkeypatch.setattr(approval_context, "_get_cron_approval_mode", lambda: "deny")
+    approval_module.approve_permanent("execute_code")
+    tokens = set_session_vars(cron_session="1")
+    try:
+        assert approval_module.check_execute_code_guard("import os", "local")["approved"]
+        for command, refusal in (("git push origin main", "writes to a remote repository"),
+                                 ("gh pr merge 7 --squash", "writes to a remote repository"),
+                                 ("rm -rf /tmp/stuff", "flagged as dangerous")):
+            result = check_all_command_guards(command, "local")
+            assert result["approved"] is False and "approvals.cron_mode" in result["message"], command
+            assert refusal in result["message"], command
+    finally:
+        clear_session_vars(tokens)
