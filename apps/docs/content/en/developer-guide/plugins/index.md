@@ -2706,6 +2706,23 @@ def register(ctx):
 
 This is the public way for plugins to participate in Slack interactivity. Older plugins may patch `SlackAdapter.connect`; prefer this API instead. For the full slack_bolt surface (events, shortcuts, commands — not just Block Kit actions), use the generic `register_platform_handler("slack", ...)` below.
 
+### Acknowledge a successful Discord voice join
+
+After `join_voice_channel(..., only_if_disconnected=True)` returns `True`, a plugin may
+call `await adapter.acknowledge_voice_join(guild_id, source=admitted_source,
+restarted=False)`. Pass the exact source dictionary admitted for that join. Use
+`restarted=True` for ready-time presence reconciliation; use false for a new member entry.
+Do not call after a refused join, an observed manual connection, or duplicate state echoes.
+Probe the method before use on older cores.
+
+The gateway checks that the joining adapter delivers for the source and that the source's chat
+is bound to that guild's live call (with a voice mixer or a realtime voice controller), then adopts the call as the
+chat's voice session exactly as `/voice join` does: transcript routing, disconnect cleanup and
+voice mode `all`, replacing any persisted `/voice off`. It then speaks the join
+acknowledgement where one is configured. It returns `True` only when an acknowledgement played,
+and logs a WARNING with the reason for every skip. Speech failure must not retry or undo a
+successful join. This API does not authorize a join.
+
 ### Register native platform handlers (any platform)
 
 Plugins that need to receive platform events the core adapter doesn't route — extra update types, native button callbacks, reaction/member events, webhook routes — can register a handler factory that the platform's adapter invokes at connect time. This works on **every** gateway platform.
@@ -2782,6 +2799,22 @@ def register(ctx):
 
     ctx.register_platform_handler("discord", _wire)
 ```
+
+#### Conditional Discord voice joins
+
+A Discord handler can use `await adapter.join_voice_channel(channel,
+text_channel_id=text_channel.id, source=session_source.to_dict(), only_if_disconnected=True)`
+for an automatic join that must preserve a concurrent manual connection. Supply an authorized
+voice channel and a real text source built by the adapter; the caller still owns admission policy.
+
+The optional `only_if_disconnected` flag defaults to `False`, preserving manual join/move/rebind
+behavior. When `True`, the existing per-guild lock protects the connection check: an already
+connected guild returns `False` before moving, rebinding text/source, resetting its timeout or
+changing receivers. With no connected client, normal connection and text binding proceed.
+A caller-side `is_in_voice_channel` check alone cannot provide this guarantee: a manual join may
+win the lock between that check and the join. Automatic plugins needing this contract should
+require the explicit keyword in the join signature and refuse older adapters rather than retry
+without it. Native platform listeners remain the supported event path; no callback patches are needed.
 
 ### Clean up on unload and run supervised background tasks
 
