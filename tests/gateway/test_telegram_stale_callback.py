@@ -129,7 +129,8 @@ class TestExpiredCallbackAnswer:
         adapter._model_picker_state["12345"] = _picker_state()
         query = _RefusingQuery(EDIT_GONE)
 
-        with pytest.raises(Exception, match="message to edit not found"):
+        # python-telegram-bot's BadRequest strips "Bad Request: " and capitalizes the rest.
+        with pytest.raises(Exception, match="(?i)message to edit not found"):
             await adapter._handle_model_picker_callback(query, "mc:0", "12345")
 
     @pytest.mark.asyncio
