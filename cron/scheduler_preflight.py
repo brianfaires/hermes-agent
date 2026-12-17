@@ -118,8 +118,8 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
         resolve_runtime_provider(**kwargs)
     except AuthError as exc:
         if is_rate_limited_auth_error(exc):
-            # Quota/rate-limit is not a missing credential: let the real path report it and hold
-            # the job through the provider's window (cron/quota_hold.py, #89376).
+            # Quota/rate-limit is not a missing credential: let the real path report it as a
+            # provider usage outage, alerted once (cron/provider_outage.py, #89376).
             return None
         return (
             f"provider credential missing: {exc} {_credential_store_scope_label()}. "
