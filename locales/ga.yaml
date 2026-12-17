@@ -746,6 +746,7 @@ gateway:
     workspace_recreated: "⚠️ Bhí worktree an chomhrá seo imithe, mar sin rinne Hermes ceann nua ag {path}. Níl athruithe neamhthiomanta ón seancheann ann."
     launch_credentials_unavailable: "⚠️ Ní féidir leis an gcomhrá seo an eochair API ar tosaíodh leis a úsáid a thuilleadh{detail}, mar sin ní féidir aon rud a rith ann. Ní athraíonn comhrá oscailte go heochair eile as a stuaim féin, mar sin teipeann ar /retry ar an mbealach céanna. Úsáid /new chun comhrá nua a thosú le d'eochair reatha."
   skills:
+    human_only: "Ní féidir ach le duine scríobh scile stáitsithe a cheadú."
     disabled: "Tá an scil **{name}** suiteáilte ach díchumasaithe.\nCumasaigh í le: `hermes skills config`"
     not_installed: "Tá an scil **{name}** ar fáil ach níl sí suiteáilte.\nSuiteáil í le: `hermes skills install {install_name}`"
     disabled_for_platform: "Tá an scil **{name}** díchumasaithe do {platform}.\nCumasaigh í le: `hermes skills config`"

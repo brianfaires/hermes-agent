@@ -746,6 +746,7 @@ gateway:
     workspace_recreated: "⚠️ Il worktree di questa chat non c'era più, quindi Hermes ne ha creato uno nuovo in {path}. Le modifiche non sottoposte a commit del precedente non sono incluse."
     launch_credentials_unavailable: "⚠️ Questa chat non può più usare la chiave API con cui è stata avviata{detail}, quindi non può più eseguire nulla. Una chat aperta non passa mai da sola a una chiave diversa, quindi /retry fallisce allo stesso modo. Usa /new per avviare una nuova chat con la tua chiave attuale."
   skills:
+    human_only: "Solo una persona può approvare una scrittura di skill in attesa."
     disabled: "La skill **{name}** è installata ma disattivata.\nAttivala con: `hermes skills config`"
     not_installed: "La skill **{name}** è disponibile ma non installata.\nInstallala con: `hermes skills install {install_name}`"
     disabled_for_platform: "La skill **{name}** è disattivata per {platform}.\nAttivala con: `hermes skills config`"

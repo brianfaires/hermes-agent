@@ -854,6 +854,7 @@ gateway:
     workspace_recreated: "⚠️ Le worktree de cette conversation avait disparu ; Hermes en a donc créé un nouveau dans {path}. Les modifications non commitées de l'ancien n'y figurent pas."
     launch_credentials_unavailable: "⚠️ Cette conversation ne peut plus utiliser la clé API avec laquelle elle a été démarrée{detail}, plus rien ne peut donc s'y exécuter. Une conversation ouverte ne passe jamais d'elle-même à une autre clé, donc /retry échoue de la même façon. Utilisez /new pour démarrer une nouvelle conversation avec votre clé actuelle."
   skills:
+    human_only: "Seul un humain peut approuver une écriture de skill en attente."
     disabled: |-
       La skill **{name}** est installée mais désactivée.
       Activez-la avec : `hermes skills config`
