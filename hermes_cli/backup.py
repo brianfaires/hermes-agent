@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork carry W4: only the walk hook, its import and the summary call live here (the GitHub-checkout skip is hermes_cli/backup_github.py); splitting backup.py into a package is out of the v1.0.6 rebuild lane
 """Backup and import commands for hermes CLI."""
 
 import json
@@ -25,6 +26,7 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
 from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
+from hermes_cli.backup_github import print_skipped_github_checkouts, skip_github_checkouts
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import _safe_copy_db
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
@@ -321,12 +323,14 @@ def _should_exclude(rel_path: Path) -> bool:
     return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
 
 
-def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None):
+def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None,
+                       skipped_git: Optional[list] = None):
     """Yield ``(abs_path, rel_path)`` for every file a full backup should hold.
 
     The one owner of the walk policy (directory pruning so os.walk never descends a multi-GB
     excluded tree, the root-only ``hermes-agent`` carve-out, root runtime trees, per-file rules),
-    shared by ``hermes backup`` and the pre-update path so they can never drift.
+    shared by ``hermes backup`` and the pre-update path so they can never drift. With
+    *skipped_git* (``hermes backup``), GitHub checkouts are pruned and recorded there.
     """
     sweep_backup_folders(hermes_root, out_path.parent, _PRE_UPDATE_BACKUPS_DIR)
     for dirpath, dirnames, filenames in os.walk(hermes_root, followlinks=False):
@@ -339,8 +343,8 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
         if skipped_dirs is not None:
             skipped_dirs.update(str(rel_dir / d) for d in set(dirnames) - set(kept))
         # No walk may follow a junction.
-        dirnames[:] = prune_backup_staging(
-            Path(dirpath), [name for name in kept if not _is_link_path(Path(dirpath) / name)])
+        dirnames[:] = skip_github_checkouts(Path(dirpath), rel_dir, prune_backup_staging(
+            Path(dirpath), [name for name in kept if not _is_link_path(Path(dirpath) / name)]), skipped_git)
         for fname in filenames:
             rel = rel_dir / fname
             fpath = hermes_root / rel
@@ -529,8 +533,8 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     scan_started = time.monotonic()
     logger.info("backup phase=scan status=started")
     print(f"Scanning {display_hermes_home(hermes_root)} ...")
-    skipped_dirs: set = set()
-    files_to_add: list[tuple[Path, Path]] = list(_iter_backup_files(hermes_root, out_path, skipped_dirs))
+    skipped_dirs, skipped_git = set(), []
+    files_to_add: list[tuple[Path, Path]] = list(_iter_backup_files(hermes_root, out_path, skipped_dirs, skipped_git))
     external_to_add, skipped_external = _collect_external_entries()
     if not files_to_add and not external_to_add:
         logger.info("backup phase=scan status=empty duration_ms=%.1f", (time.monotonic() - scan_started) * 1000)
@@ -579,6 +583,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     if skipped_external:
         print(f"\n  Skipped {len(skipped_external)} memory-provider path(s) outside your home directory "
               "(not portable):\n" + "\n".join(f"    {p}" for p in sorted(skipped_external)[:10]))
+    print_skipped_github_checkouts(skipped_git)
     if skipped_dirs:
         print("\n  Excluded directories:\n" + "\n".join(f"    {d}/" for d in sorted(skipped_dirs)))
     if errors:
