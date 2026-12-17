@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import subprocess
 import time
 from typing import Any
 from typing import Iterator
 from typing import Optional
+
+from hermes_cli.kanban_pr_acceptance import _assignee_profile_home, _gh_env
 
 # Patterns in a failed run's recorded error that indicate a quota / auth
 # blocker. These errors won't resolve by retrying immediately — auto-block
@@ -43,10 +46,18 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+_PR_URL_PARTS_RE = re.compile(r"https?://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", re.IGNORECASE)
+
+# ``active_pr`` PR-state lookups, cached per PR: ``(fetched_at, "open"/"closed" or None)``.
+_PR_STATE_TTL = 600
+_pr_state_cache: dict[str, tuple[float, Optional[str]]] = {}
+
+# Events that leave a deliberate re-queue's one continuation unspent.
+_BENIGN_AFTER_REQUEUE = ("commented", "attached", "respawn_guarded", "heartbeat", "edited", "linked", "unlinked")
 
 
 def check_respawn_guard(
-    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
+    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready", pr_lookup: bool = False,
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
@@ -65,12 +76,17 @@ def check_respawn_guard(
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
     handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
-    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
-    passes own those.
+    PR; a deliberate re-queue followed it and is not yet spent; or every
+    linked PR is merged or closed). The review lane skips the last two: they
+    are the *inputs* to a review handoff. Stale / dead claim locks are NOT a
+    guard reason — the reclaim passes own those.
+
+    ``pr_lookup`` lets a PR-state cache miss run ``gh``; only the live
+    dispatch path passes it, every other caller reads the cache and fails
+    closed.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error, assignee FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -148,18 +164,87 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
+    pr_comments = [(t, c) for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                                                  cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
+                   if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
+    if pr_comments:
+        newest_pr = max(t for t, _ in pr_comments)
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
+                conn, "task_events", task_id, newest_pr,
                 "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+            return None
+        # A deliberate re-queue AFTER the newest PR comment (an unblock, including a CI
+        # result of any conclusion, or a promote) grants the owner ONE continuation on that
+        # PR until a non-benign event (claim, run outcome, block...) spends it. Crash/reclaim
+        # respawns stay guarded. 2026-11-28: a failed-CI continuation (t_c240272b) and a
+        # controller unblock (t_a93cb692) sat refused for 10 hours.
+        if _unspent_requeue_since(conn, task_id, newest_pr):
+            return None
+        # "Active" means open: once every linked PR is merged or closed there is no PR to
+        # duplicate (2026-11-28, t_7ef30c0b sat guarded after its PR merged).
+        urls = {m[0] for _, c in pr_comments
+                for m in _RESPAWN_GUARD_PR_URL_RE.finditer(_kb._lossy_text(c["body"]) or "")}
+        if _all_prs_closed(urls, row["assignee"], lookup=pr_lookup):
             return None
         return "active_pr"
 
     return None
+
+
+def _unspent_requeue_since(conn: sqlite3.Connection, task_id: str, since: int) -> bool:
+    """An ``unblocked``/``promoted`` event after the newest PR comment (at ``since``) with only
+    benign events after it. Event ids order exactly; timestamps are per-second, so within that
+    second the comments' own ``commented`` events bound it: a CLI unblock whose reason links the
+    PR writes that comment just before the unblock, usually in the same second."""
+    bound = conn.execute(
+        "SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'commented' AND created_at = ?",
+        (task_id, since)).fetchone()[0]
+    requeue = max((e["id"] for _, e in _rows_since(
+        conn, "task_events", task_id, since, "AND kind IN ('unblocked', 'promoted')", cols=", id",
+        strict=bound is None) if bound is None or e["id"] > bound), default=None)
+    if requeue is None:
+        return False
+    placeholders = ", ".join("?" * len(_BENIGN_AFTER_REQUEUE))
+    return conn.execute(
+        f"SELECT 1 FROM task_events WHERE task_id = ? AND id > ? AND kind NOT IN ({placeholders}) LIMIT 1",
+        (task_id, requeue, *_BENIGN_AFTER_REQUEUE)).fetchone() is None
+
+
+def _fetch_pr_state(repo: str, number: str, assignee: Optional[str]) -> Optional[str]:
+    """``open``/``closed`` (a merged PR is ``closed``) via ``gh`` as the card's assignee
+    profile (its own login, as PR acceptance uses), or None when it cannot be told."""
+    try:
+        out = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{number}", "--hostname", "github.com", "--jq", ".state"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=True, env=_gh_env(_assignee_profile_home(assignee)),
+        ).stdout.strip()
+    except Exception:  # health: allow BLE001 -- gh missing, no login, network, unresolvable profile: keep the guard
+        return None
+    return out if out in ("open", "closed") else None
+
+
+def _all_prs_closed(urls: set[str], assignee: Optional[str], *, lookup: bool) -> bool:
+    """True only when every PR URL is known merged or closed; unknown, failed or open
+    keeps the guard. ``lookup`` allows a ``gh`` fetch on a cache miss or expiry."""
+    if not urls:
+        return False
+    now = time.time()
+    for url in urls:
+        m = _PR_URL_PARTS_RE.match(url)
+        if m is None:
+            return False
+        key = f"{m[1].lower()}#{m[2]}"
+        hit = _pr_state_cache.get(key)
+        if hit is None or now - hit[0] >= _PR_STATE_TTL:
+            if not lookup:
+                return False
+            hit = (now, _fetch_pr_state(m[1], m[2], assignee))
+            _pr_state_cache[key] = hit
+        if hit[1] != "closed":
+            return False
+    return True
 
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
