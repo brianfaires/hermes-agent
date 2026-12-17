@@ -272,8 +272,9 @@ def _apply_additive_schema(path: Path, budget: _Budget | None = None) -> None:
                                      isolation_level=None)) as conn:
         _reapply_durability_barriers(conn)
         budget.arm(conn)
-        conn.execute('BEGIN IMMEDIATE')
         try:
+            # Inside the guard: SQLite can deliver the budget interrupt at BEGIN itself.
+            conn.execute('BEGIN IMMEDIATE')
             cursor = conn.cursor()
             apply_declared_schema(cursor, path.parent)
             # Postcondition, still inside the transaction: every declared table/column resolves.
