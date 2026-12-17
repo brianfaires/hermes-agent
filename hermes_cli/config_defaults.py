@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork carry P4: one DEFAULT_CONFIG key (worktrees.install_state_keep_recent); splitting config_defaults.py is out of the v1.0.6 rebuild lane
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing
@@ -474,6 +475,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # removed first. Live, young and Kanban trees are never counted or touched. 0 = off.
         "max_total_gb": 0,
         "install_state_retention_days": 14,  # installs/<key> of a missing checkout, unused this long, goes; 0 = never
+        "install_state_keep_recent": 2,  # idle installs/<key> of existing checkouts kept besides the live one; older go to trash; 0 = off
     },
     # Filesystem checkpoints: snapshot the working directory once per turn (on the first
     # write_file/patch call); restore with /rollback. Opt-in via `hermes chat --checkpoints` or

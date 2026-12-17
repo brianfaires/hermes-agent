@@ -1194,16 +1194,18 @@ def _prune_stale_worktrees(repo_root: str, max_age_hours: int = 24) -> None:
 
 def _reclaim_orphan_install_states() -> None:
     """Trees removed by any path (the prune pass, `git worktree remove` by hand, `rm -rf` of a
-    scratch clone) leave their ~200 MB dependency state under <home>/installs/; reclaim it on
-    every pass, including the early returns where no tree is old enough to prune. Startup
-    maintenance must never block a launch; the traceback goes to the debug log."""
+    scratch clone) leave their ~200 MB dependency state under <home>/installs/, and trees that
+    stay keep theirs; reclaim orphans and superseded states (`pm.install_states`) on every pass,
+    including the early returns where no tree is old enough to prune. Startup maintenance must
+    never block a launch; the traceback goes to the debug log."""
     try:
         from pm.environments import installs_root
-        from pm.install_states import collect_orphan_install_states
+        from pm.install_states import collect_install_states
 
-        reclaimed = collect_orphan_install_states(installs_root())
+        reclaimed = collect_install_states(installs_root())
         if reclaimed:
-            logger.info("Reclaimed %d dependency state dir(s) of deleted checkouts", len(reclaimed))
+            logger.info("Reclaimed %d dependency state dir(s) of deleted or superseded checkouts: %s",
+                        len(reclaimed), ", ".join(p.name for p in reclaimed))
     except Exception:
         logger.debug("Orphan install-state reclaim failed", exc_info=True)
 
