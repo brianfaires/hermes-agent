@@ -182,6 +182,15 @@ GET and the commit 404s.
 There are no `paths:` filters: CI starts on every PR. The `detect` job
 decides what runs.
 
+**Fork (`brianfaires/hermes-agent`) default.** Pushes to `dev/**` also start CI.
+Unless the run is a release or sets the `full_qualification` input (dispatch or
+call), `detect` and every lane it gates (repo-guards included) skip; the
+`headless-tests` job runs the offline Python suite on Ubuntu in 14 slices plus a
+`fork` slice (test files changed since `scripts/ci/fork-upstream-base`), minus
+`scripts/ci/headless-test-exclusions.txt`, and the gate requires it
+(`required_results.py --headless-tests`). `full_qualification` forces every lane
+on like `release`, with the ordinary gate.
+
 ### The `detect` job and lanes
 
 `detect` runs `.github/actions/detect-changes`, which feeds the changed files
