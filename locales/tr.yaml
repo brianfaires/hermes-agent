@@ -633,6 +633,8 @@ gateway:
     channel_pipeline_classic: "Ses hattı: **klasik transkripsiyon** (kayıt → STT → ajan → TTS)."
     channel_not_joined: "Bir ses kanalında değilim."
     channel_left: "Ses kanalından ayrıldım."
+    repeat_none: "Tekrarlanacak önceki bir yanıt yok."
+    approval_ambiguous: "{count} onay bekliyor, bu yüzden sesli yanıt belirsiz. Metinle yanıtlayın: en eskisi için /approve veya /deny, ya da 'all' ekleyin."
     transcript_echo: "**[Ses]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ Bu oturumda YOLO modu **KAPALI** — tehlikeli komutlar onay gerektirecek."

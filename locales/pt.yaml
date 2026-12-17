@@ -633,6 +633,8 @@ gateway:
     channel_pipeline_classic: "Pipeline de voz: **transcrição clássica** (gravar → STT → agente → TTS)."
     channel_not_joined: "Não estou em um canal de voz."
     channel_left: "Saí do canal de voz."
+    repeat_none: "Não há resposta anterior para repetir."
+    approval_ambiguous: "Há {count} aprovações pendentes, então uma resposta falada é ambígua. Responda por texto: /approve ou /deny para a mais antiga, ou adicione 'all'."
     transcript_echo: "**[Voz]** <@{user}>: {text}"
   yolo:
     disabled: "⚠️ Modo YOLO **DESATIVADO** nesta sessão — comandos perigosos exigirão aprovação."
