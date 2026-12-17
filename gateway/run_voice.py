@@ -33,6 +33,9 @@ logger = logging.getLogger("gateway.run")  # log-record parity with the origin m
 # Adapter-side per-chat auto-TTS override sets (``/voice off`` vs explicit ``/voice on``/``tts``).
 _OFF_SET, _ON_SET = "_auto_tts_disabled_chats", "_auto_tts_enabled_chats"
 _VOICE_MODES = {"off", "voice_only", "all"}
+# Startup publishes an adapter only after every primary platform's connect settles
+# (``_start_aggregate_connect_results``), so a join ack fired from inside connect() waits this long for it.
+_JOIN_ACK_PUBLISH_WAIT_SECONDS = 180.0
 
 
 _event_ack_tasks: set[asyncio.Task] = set()
@@ -170,7 +173,7 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         silently muted spoken replies to the call. Every skip logs a WARNING."""
         origin = SessionSource.from_dict(source)
         event = "restart_join" if restarted else "join"
-        if self._delivery_adapter_for(origin) is not adapter:
+        if not await self._await_delivery_adapter(adapter, origin):
             return _ack_skipped(True, event, "the joining adapter does not deliver for chat %s (guild=%s)",
                                 origin.chat_id, guild_id)
         if self._voice_ack_guild_for(origin) != guild_id:
@@ -179,6 +182,20 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         self._wire_voice_session(adapter, origin)
         self._apply_voice_mode(adapter, self._voice_key_for_source(origin), origin.chat_id, "all")
         return await self._speak_voice_join_ack(origin, guild_id, event)
+
+    async def _await_delivery_adapter(self, adapter, origin: SessionSource) -> bool:
+        """True once *adapter* is the bot that delivers for *origin*.
+
+        A startup autojoin fires from the adapter's ready event inside ``connect()``, before the
+        runner publishes the adapter (``_publish_primary_adapter``), so nothing delivers for the chat
+        yet and the restart greeting was skipped. Wait (bounded) for publication; a different bot
+        delivering fails at once."""
+        deadline = time.monotonic() + _JOIN_ACK_PUBLISH_WAIT_SECONDS
+        while (current := self._delivery_adapter_for(origin)) is not adapter:
+            if current is not None or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.25)
+        return True
 
     async def _speak_voice_join_ack(self, origin: SessionSource, guild_id: int, event: str) -> bool:
         """Speak the join phrase (*event*, or ``busy`` mid-turn) on the adopted call; every skip warns."""
