@@ -89,6 +89,24 @@ def test_refresh_to_an_untimed_reason_disarms_the_timer(board):
     assert "scheduled_until" not in kb.list_events(board, task_id=tid)[-1].payload
 
 
+def test_deadline_only_refresh_keeps_the_stated_reason(board):
+    reason = json.dumps({"release_at": FUTURE, "owner": "rook"})
+    tid = kb.create_task(board, title="Wait", assignee="default")
+    assert kb.schedule_task(board, tid, reason=reason)
+    comments_before = snapshot(board, "task_comments")
+
+    assert kb.schedule_task(board, tid, until=LATER, comment_author="cli")
+
+    assert kb.get_task(board, tid).scheduled_until == epoch(LATER)
+    latest = kb.list_events(board, task_id=tid)[-1]
+    assert (latest.kind, latest.payload["reason"]) == ("scheduled", reason)
+    assert latest.payload["scheduled_until"] == epoch(LATER)
+    assert snapshot(board, "task_comments") == comments_before
+    before = snapshot(board, "task_events")
+    assert kb.schedule_task(board, tid, until=LATER)
+    assert snapshot(board, "task_events") == before
+
+
 def test_refresh_with_an_unreadable_marker_writes_nothing(board):
     tid = kb.create_task(board, title="Wait", assignee="default")
     assert kb.schedule_task(board, tid, reason=f"SCHEDULED_UNTIL={FUTURE}")

@@ -175,8 +175,9 @@ def check_respawn_guard(
                 "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
             return None
         # A deliberate re-queue AFTER the newest PR comment (an unblock, including a CI
-        # result of any conclusion, or a promote) grants the owner ONE continuation on that
-        # PR until a non-benign event (claim, run outcome, block...) spends it. Crash/reclaim
+        # result of any conclusion, or an automatic ``promoted``; not ``promoted_manual``)
+        # grants the owner ONE continuation on that PR until a non-benign event (claim, run
+        # outcome, block...) spends it. Crash/reclaim
         # respawns stay guarded. 2026-11-28: a failed-CI continuation (t_c240272b) and a
         # controller unblock (t_a93cb692) sat refused for 10 hours.
         if _unspent_requeue_since(conn, task_id, newest_pr):
