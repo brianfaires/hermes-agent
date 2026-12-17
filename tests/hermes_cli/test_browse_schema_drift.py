@@ -672,3 +672,24 @@ def test_failed_column_reconcile_rolls_back_every_addition(tmp_path):
     assert "nothing was changed" in str(caught.value.detail)
     assert _file_state(path) == before
     assert "last_read_at" not in _session_columns(path)
+
+
+def test_budget_interrupt_during_begin_is_a_retryable_browse_refusal(tmp_path):
+    """SQLite may deliver the deadline interrupt at BEGIN rather than later DDL."""
+    from persistence.sqlite.admin import _reconcile as reconcile
+
+    path = _pre_merge_store(tmp_path / 'state.db')
+    before = path.read_bytes()
+    budget = reconcile._Budget(60)
+
+    def expire_at_begin(conn):
+        def statement(sql):
+            if sql == 'BEGIN IMMEDIATE':
+                budget.expired = True
+        conn.set_trace_callback(statement)
+        conn.set_progress_handler(lambda: int(budget.expired), 1)
+
+    budget.arm = expire_at_begin
+    with pytest.raises(reconcile.BrowseBudgetExceeded):
+        reconcile._apply_additive_schema(path, budget)
+    assert path.read_bytes() == before
