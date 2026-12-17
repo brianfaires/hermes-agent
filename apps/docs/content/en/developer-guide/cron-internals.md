@@ -36,8 +36,8 @@ The model-facing surface is a single `cronjob_manage` tool with action-style ope
 
 `compute_next_run(schedule, last_run_at, *, timezone=...)` resolves the zone as *job pin → agent
 `timezone` → base offset*, and **every** caller that advances `next_run_at` passes the job's pin
-(the advance sites, the claim path, resume/re-arm, the recovery paths, and the quota/unreachable
-planners). One missed site shows up as a burst re-run or a skipped slot, because the stored instant
+(the advance sites, the claim path, resume/re-arm, the recovery paths, and the unreachable
+planner). One missed site shows up as a burst re-run or a skipped slot, because the stored instant
 and the expression would be interpreted in different zones.
 
 The dispatch path needs the pin just as much as the compute does. `_evaluate_due_job` builds its
