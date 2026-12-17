@@ -216,6 +216,11 @@ class _QueuedPluginEvent:
 _HOOK_CALLBACK_TIMEOUT_SECS = 30.0
 _MAX_HOOK_CALLBACK_TIMEOUT_SECS = 600.0
 _HOOK_SKIPPED = object()  # returned by _run_hook_callback_bounded on skip/timeout
+# True inside a bounded callback's worker when the firing thread runs an event loop: the loop waits
+# on that worker, so a callback that must never hold the loop (agent/shell_hooks.py observers) reads
+# this where ``asyncio.get_running_loop()`` cannot see the firing thread.
+hook_fired_on_event_loop: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "hook_fired_on_event_loop", default=False)
 
 
 def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional[str]:
@@ -232,6 +237,14 @@ def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def _firing_thread_runs_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _hook_uses_callback_timeout(hook_name: str, timeout: float) -> bool:
@@ -456,6 +469,7 @@ class PluginDispatchMixin:
             self._hook_running_callbacks[gate_key] = token
 
         context = contextvars.copy_context()
+        context.run(hook_fired_on_event_loop.set, hook_fired_on_event_loop.get() or _firing_thread_runs_event_loop())
         done = threading.Event()
         outcome: dict[str, Any] = {}
         failure: dict[str, BaseException] = {}
