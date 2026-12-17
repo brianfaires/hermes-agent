@@ -780,6 +780,63 @@ def test_block_loop_detected_wakes_the_origin_session(tmp_path, monkeypatch):
     assert tid in _wake_text(adapter)
 
 
+def _parked_task(title, reason):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(
+            conn, title=title, assignee="worker",
+            session_id="agent:main:telegram:dm:chat-1",
+        )
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-1",
+            chat_type="dm", delivery_mode="notify+wake",
+        )
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert kb.schedule_task(conn, tid, reason=reason, expected_run_id=run_id)
+        return tid
+    finally:
+        conn.close()
+
+
+def test_parking_a_card_wakes_the_origin_session(tmp_path, monkeypatch):
+    """A park ends the active slice, so the controller must get a turn."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "park-wake.db"))
+    kb.init_db()
+    tid = _parked_task("waits for a decision", "resume after review")
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    assert "resume after review" in adapter.sent[0]["text"]
+    assert tid in _wake_text(adapter)
+
+
+def test_repeat_park_wakes_without_a_second_ping(tmp_path, monkeypatch):
+    """A card parked again pings once per subscription, but every park still wakes."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "park-repeat.db"))
+    kb.init_db()
+    tid = _parked_task("waits on CI", "wait for CI")
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert len(adapter.sent) == 1 and len(adapter.handled) == 1
+
+    conn = kbc.connect()
+    try:
+        assert kb.schedule_task(conn, tid, reason="wait for release")
+    finally:
+        conn.close()
+
+    runner._running = True
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert len(adapter.sent) == 1, "the repeat park must not ping again"
+    assert len(adapter.handled) == 2, "the repeat park must still wake the controller"
+
+
 def test_review_requested_does_not_wake_a_notify_only_subscription(
     tmp_path, monkeypatch,
 ):

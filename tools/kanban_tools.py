@@ -899,7 +899,7 @@ def _handle_schedule(args: dict, **kw) -> str:
                 conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until)
         except ValueError as e:
             raise _Reject(str(e)) from e
-        _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
+        _check(ok, f"could not schedule {tid} (unknown id, conflicting run/claim, or not in todo/ready/running/blocked/scheduled)")
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
 

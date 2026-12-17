@@ -1,6 +1,6 @@
 """The ``scheduled`` park and its deadline timer: ``schedule_task`` resolves the
-wake deadline at park time; the dispatcher tick (``recompute_ready``) wakes due
-parks.
+wake deadline at park time (and refreshes an existing park's reason and
+deadline in place); the dispatcher tick (``recompute_ready``) wakes due parks.
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
 late-bound via ``_kb`` (import-cycle breaking).
@@ -84,9 +84,34 @@ def parse_scheduled_marker(text: Optional[str]) -> tuple[Optional[str], Optional
     return raw, parse_until_iso(stamp[:-1] + "+00:00" if stamp[-1] in "Zz" else stamp)
 
 
+def json_release_at(reason: Optional[str]) -> Optional[int]:
+    """Epoch of a JSON-object reason's ``release_at``, or ``None``.
+
+    An input alias for the deadline: Rook's orphan check writes parks in this
+    form and reads them back with the same rule, an ISO-8601 instant with a
+    time and a UTC offset. Anything else (naive, date-only, prose) is not a
+    timer there, so it arms none here and is not an error; Rook follows those
+    parks up itself."""
+    try:
+        parsed = json.loads(reason or "")
+    except ValueError:
+        return None
+    value = parsed.get("release_at") if isinstance(parsed, dict) else None
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        stamp = datetime.datetime.fromisoformat(value)
+    except (ValueError, OverflowError):
+        return None
+    if stamp.utcoffset() is None:
+        return None
+    return int(stamp.timestamp())
+
+
 def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[int]:
-    """Park deadline: explicit ``until`` beats a ``SCHEDULED_UNTIL=<ISO8601>``
-    marker in ``reason``. A non-blank ``until`` or a marker that does not parse
+    """Park deadline: explicit ``until`` beats a JSON ``release_at`` reason
+    (``json_release_at``), which beats a ``SCHEDULED_UNTIL=<ISO8601>`` marker
+    in ``reason``. A non-blank ``until`` or a marker that does not parse
     raises ``ValueError`` before any write, so a park the caller meant to be
     timed never silently becomes one only ``unblock`` can end."""
     until = (until or "").strip()
@@ -96,6 +121,9 @@ def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[in
             raise ValueError(
                 f"unparseable until {until!r}: expected ISO8601, e.g. 2026-10-14T09:30:00+03:00")
         return deadline
+    alias = json_release_at(reason)
+    if alias is not None:
+        return alias
     raw, deadline = parse_scheduled_marker(reason)
     if raw is not None and deadline is None:
         raise ValueError(
@@ -106,8 +134,9 @@ def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[in
 
 def backfill_scheduled_deadlines(conn: sqlite3.Connection) -> None:
     """Arm the timer of parks made before ``scheduled_until`` existed, from the
-    marker in the reason of the event that parked them (the contract the
-    ``kanban_schedule`` tool has always told workers to write). Run once, when
+    marker (or JSON ``release_at``) in the reason of the event that parked them
+    (the contract the ``kanban_schedule`` tool has always told workers to
+    write). Run once, when
     the column is first added; unreadable markers stay event-parks."""
     rows = conn.execute(
         # rowid, not id: a drifted legacy board still has TEXT event ids here
@@ -121,7 +150,10 @@ def backfill_scheduled_deadlines(conn: sqlite3.Connection) -> None:
             reason = (json.loads(payload or "{}") or {}).get("reason")
         except (ValueError, AttributeError):
             continue
-        _raw, deadline = parse_scheduled_marker(reason if isinstance(reason, str) else None)
+        reason = reason if isinstance(reason, str) else None
+        deadline = json_release_at(reason)
+        if deadline is None:
+            _raw, deadline = parse_scheduled_marker(reason)
         if deadline is not None:
             conn.execute("UPDATE tasks SET scheduled_until = ? WHERE id = ?", (deadline, task_id))
 
@@ -153,22 +185,78 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
     return len(rows)
 
 
+def _record_park(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str], deadline: Optional[int],
+    run_id: Optional[int], comment_author: Optional[str],
+) -> None:
+    """The ``scheduled`` event and, for a CLI park, its ``SCHEDULED:`` comment,
+    in the caller's write txn so a failed write leaves no partial park."""
+    from hermes_cli import kanban_db as _kb
+
+    extra = {"scheduled_until": deadline} if deadline is not None else {}
+    _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
+    if reason and comment_author is not None:
+        _kb.add_comment(conn, task_id, comment_author, f"SCHEDULED: {reason}")
+
+
+def _refresh_park(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str], deadline: Optional[int],
+    expected_run_id: Optional[int], comment_author: Optional[str],
+) -> bool:
+    """Re-state an already-``scheduled`` task's reason and deadline in place:
+    no new attempt, and the new event keeps the parked run id so a fenced
+    resume (``scheduled_park_matches``) still finds the park it watched. An
+    identical reason and deadline, or a re-park stating neither (a dashboard
+    drag), is a no-op success: it must not disarm the park's timer."""
+    from hermes_cli import kanban_db as _kb
+
+    row = conn.execute(
+        "SELECT current_run_id, claim_lock, claim_expires, worker_pid, scheduled_until "
+        "FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    # A park owns no attempt: a worker fence can no longer match, and any claim
+    # state is a conflicting live claim a refresh must never reclaim.
+    if expected_run_id is not None or any(
+            row[col] is not None for col in ("current_run_id", "claim_lock", "claim_expires", "worker_pid")):
+        return False
+    if not reason and deadline is None:
+        return True
+    parked = conn.execute(
+        "SELECT run_id, payload FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if parked is not None and _kb._json_dict(parked["payload"]).get("reason") == reason \
+            and row["scheduled_until"] == deadline:
+        return True
+    conn.execute("UPDATE tasks SET scheduled_until = ? WHERE id = ?", (deadline, task_id))
+    _record_park(conn, task_id, reason=reason, deadline=deadline,
+                 run_id=parked["run_id"] if parked is not None else None, comment_author=comment_author)
+    return True
+
+
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
+    comment_author: Optional[str] = None,
 ) -> bool:
-    """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
+    """Park in ``scheduled`` (waiting on time, not a human; not dispatchable),
+    or refresh an already-parked task's reason and deadline in place.
 
-    The deadline comes from ``until`` (ISO8601; beats the reason marker) or a
-    ``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``; with one, the dispatcher
-    tick (``recompute_ready``) wakes the park once it passes. Without one,
-    ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
-    ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
-    write, so the caller learns its park would have had no timer."""
+    The deadline comes from ``until`` (ISO8601; beats the reason), a JSON
+    ``release_at`` reason, or a ``SCHEDULED_UNTIL=<ISO8601>`` marker in
+    ``reason``; with one, the dispatcher tick (``recompute_ready``) wakes the
+    park once it passes. Without one, ``unblock_task`` is the only exit.
+    Raises ``ValueError`` for a non-blank ``until`` or a ``SCHEDULED_UNTIL``
+    marker that does not parse, before any write, so the caller learns its
+    park would have had no timer. ``comment_author`` records the
+    ``SCHEDULED: <reason>`` comment in the same transaction."""
     from hermes_cli import kanban_db as _kb
 
     deadline = resolve_deadline(reason, until)
     with _kb.write_txn(conn):
+        if _kb._task_status(conn, task_id) == "scheduled":
+            return _refresh_park(conn, task_id, reason=reason, deadline=deadline,
+                                 expected_run_id=expected_run_id, comment_author=comment_author)
         params: list[Any] = [deadline, task_id]
         sql = """
             UPDATE tasks
@@ -188,8 +276,8 @@ def schedule_task(
         run_id = _kb._end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
-        extra = {"scheduled_until": deadline} if deadline is not None else {}
-        _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
+        _record_park(conn, task_id, reason=reason, deadline=deadline, run_id=run_id,
+                     comment_author=comment_author)
         return True
 
 

@@ -479,6 +479,25 @@ def test_schedule_until_persists_deadline(worker_env):
         assert (task.status, task.scheduled_until) == ("ready", None)
 
 
+def test_schedule_refresh_uses_shared_kernel(monkeypatch, worker_env):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+    from tools.registry import registry
+
+    entry = registry.get_entry("kanban_schedule")
+    assert json.loads(entry.handler({"reason": "Original"}))["ok"]
+    # A parked worker no longer owns a live attempt, even if it repeats its reason.
+    assert "error" in json.loads(entry.handler({"reason": "Original"}))
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID")
+    with kbc.connect_closing() as conn:
+        before = kb.list_runs(conn, worker_env)
+    assert json.loads(entry.handler({"task_id": worker_env, "reason": "Replacement"}))["ok"]
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, worker_env).status == "scheduled"
+        assert kb.list_runs(conn, worker_env) == before
+        assert kb.list_events(conn, worker_env)[-1].payload == {"reason": "Replacement"}
+
+
 def test_schedule_rejects_unparseable_until(worker_env):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
