@@ -794,3 +794,109 @@ def test_real_tool_hooks_receive_only_the_owning_workers_identity(tmp_path, monk
             payload = json.loads(capture.read_text())
             assert payload["hook_event_name"] == "post_tool_call"
             assert payload["extra"]["kanban_task_id"] == expected
+
+
+# ── Observer hooks fired on an event loop ─────────────────────────────────
+
+
+def _gated_script(tmp_path: Path, name: str, release: Path, capture: Path) -> Path:
+    """A hook that waits (up to ~5s) for ``release`` to exist, then records its stdin payload."""
+    return _write_script(
+        tmp_path, name,
+        "#!/usr/bin/env bash\n"
+        "payload=$(cat -)\n"
+        f"for _ in $(seq 50); do [ -e {release} ] && break; sleep 0.1; done\n"
+        f"printf '%s' \"$payload\" > {capture}\n",
+    )
+
+
+@pytest.mark.platforms("linux")
+class TestObserverHooksOnEventLoop:
+    """Regression: a ``fallback_activated`` hook fired during runtime resolution on the gateway loop
+    ran ``communicate()`` there, freezing Discord and Telegram on every profile until it exited."""
+
+    @pytest.mark.parametrize("event", ["fallback_activated", "post_auxiliary_call"])
+    def test_slow_observer_hook_does_not_hold_the_loop(self, tmp_path, monkeypatch, event):
+        """Through the real ``invoke_hook`` path: both events are timeout-bounded, so the callback
+        runs on a dispatch worker while the loop waits on it; the hook must still detach."""
+        import asyncio
+        import time
+
+        from hermes_cli import plugins
+        from tests.waiting import async_wait_until
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        monkeypatch.setattr(plugins, "_plugin_manager", plugins.PluginManager())
+        release, capture = tmp_path / "release", tmp_path / "payload.json"
+        script = _gated_script(tmp_path, "slow.sh", release, capture)
+        cfg = {"hooks": {event: [{"command": str(script), "timeout": 30}]}}
+        assert len(shell_hooks.register_from_config(cfg, accept_hooks=True)) == 1
+        assert plugins.has_hook(event)  # plugin discovery happens here, not on the timed call
+
+        async def _fire() -> float:
+            started = time.monotonic()
+            plugins.invoke_hook(event, session_id="s-1")
+            elapsed = time.monotonic() - started
+            assert not capture.exists()  # the hook is still waiting: the loop did not wait for it
+            release.touch()
+            await async_wait_until(capture.exists, what="detached hook finished")
+            return elapsed
+
+        assert asyncio.run(_fire()) < 2.0
+        payload = json.loads(capture.read_text())
+        assert payload["hook_event_name"] == event
+        assert payload["session_id"] == "s-1"
+
+    def test_observer_hook_off_the_loop_still_runs_inline(self, tmp_path, monkeypatch):
+        """A firing on an ordinary thread (agent turn, cron) keeps its synchronous, ordered run."""
+        from hermes_cli import plugins
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        monkeypatch.setattr(plugins, "_plugin_manager", plugins.PluginManager())
+        release, capture = tmp_path / "release", tmp_path / "payload.json"
+        release.touch()
+        script = _gated_script(tmp_path, "inline.sh", release, capture)
+        cfg = {"hooks": {"fallback_activated": [{"command": str(script), "timeout": 30}]}}
+        assert len(shell_hooks.register_from_config(cfg, accept_hooks=True)) == 1
+        plugins.invoke_hook("fallback_activated", session_id="s-2")
+        assert json.loads(capture.read_text())["session_id"] == "s-2"
+
+    def test_directive_hook_on_loop_still_returns_its_answer(self, tmp_path):
+        import asyncio
+
+        script = _write_script(
+            tmp_path, "block.sh",
+            "#!/usr/bin/env bash\n"
+            'printf \'{"decision": "block", "reason": "no"}\\n\'\n',
+        )
+        cb = shell_hooks._make_callback(shell_hooks.ShellHookSpec(event="pre_tool_call", command=str(script)))
+
+        async def _fire():
+            return cb(tool_name="terminal", args={"command": "ls"})
+
+        assert asyncio.run(_fire()) == {"action": "block", "message": "no"}
+
+    def test_hung_observer_runs_are_capped(self, tmp_path):
+        import asyncio
+
+        from tests.waiting import wait_until
+
+        release, starts = tmp_path / "release", tmp_path / "starts"
+        script = _write_script(
+            tmp_path, "hang.sh",
+            "#!/usr/bin/env bash\n"
+            f"echo x >> {starts}\n"
+            f"for _ in $(seq 50); do [ -e {release} ] && break; sleep 0.1; done\n",
+        )
+        cb = shell_hooks._make_callback(shell_hooks.ShellHookSpec(event="post_cron_run", command=str(script)))
+
+        async def _fire_all():
+            for _ in range(shell_hooks._DETACHED_MAX_IN_FLIGHT + 2):
+                cb()
+
+        asyncio.run(_fire_all())
+        wait_until(lambda: starts.exists() and len(starts.read_text().split()) == shell_hooks._DETACHED_MAX_IN_FLIGHT,
+                   what="capped hook runs started")
+        release.touch()
+        wait_until(lambda: not any(shell_hooks._detached_in_flight.values()), what="hook runs finished")
+        assert len(starts.read_text().split()) == shell_hooks._DETACHED_MAX_IN_FLIGHT
