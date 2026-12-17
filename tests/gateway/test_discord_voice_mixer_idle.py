@@ -153,6 +153,9 @@ def _adapter(vc, mixer):
     from plugins.platforms.discord.adapter import DiscordAdapter
 
     adapter = object.__new__(DiscordAdapter)
+    from plugins.platforms.discord.adapter import _voice_mixer_module
+    from plugins.platforms.discord.voice.progress_lines import VoiceProgressLines
+    adapter.voice_progress_lines = VoiceProgressLines(adapter, _voice_mixer_module)
     adapter.platform = Platform.DISCORD
     adapter.config = PlatformConfig(enabled=True, extra={})
     adapter._client = MagicMock()

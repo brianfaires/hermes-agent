@@ -20,6 +20,7 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.turn_context import TurnContext
+from gateway.voice_progress import MAX_LINES_PER_TURN, progress_line, progress_lines_for, speak_progress_line
 from hermes_cli.config import cfg_get
 from utils import is_truthy_value
 
@@ -1041,6 +1042,38 @@ class GatewayTurnProgressMixin:
             )
         except Exception as err:
             logger.debug("voice ack schedule failed: %s", err)
+
+    def voice_progress_callback(self, text: str) -> None:
+        """Interim commentary in a turn bound to a mixed Discord call: speak it as a short progress
+        line (gateway/voice_progress.py). A line stands in for the generic one-time tool-call ack;
+        the commentary's text delivery is unchanged. Grok Voice owns the speaker on a hand-off turn
+        and while a session is live, as for the ack."""
+        ctx = self._ctx
+        guild = ctx._voice_ack_guild[0]
+        if guild is None or getattr(ctx, "voice_consult_turn", False) or not ctx._run_still_current() \
+                or self._agent_interrupted():
+            return
+        adapter = self._runner._delivery_adapter_for(ctx.source)  # ty: ignore[missing-attribute]
+        _rt_session = getattr(adapter, "voice_realtime_session", None)
+        if _rt_session is not None and _rt_session(guild) is not None:
+            return
+        if progress_lines_for(adapter, guild) is None:
+            return  # lines off or no mixer: the generic ack still plays
+        line = progress_line(adapter, text)
+        spoken = ctx._voice_progress_spoken
+        if not line or spoken[0] >= MAX_LINES_PER_TURN:
+            return
+        spoken[0] += 1
+        ctx._voice_ack_fired[0] = True
+        result_holder = ctx.result_holder
+
+        def still_current() -> bool:
+            return bool(ctx._run_still_current()) and not self._agent_interrupted()
+
+        def turn_working() -> bool:  # False once the agent produced its answer
+            return result_holder[0] is None
+        self._schedule(speak_progress_line(adapter, ctx.source, guild, line, still_current, turn_working),
+                       "voice progress scheduling error", loop=ctx._voice_ack_loop)
 
     # Slack-native task cards ride agent.tool_start_callback / tool_complete_callback so start and
     # completion correlate by the REAL tool-call id; name-correlated progress_callback text events
