@@ -15,6 +15,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal, Optional
 
+from pm import termux_libs
 from pm.elf import ElfError, runpath, set_runpath
 from pm.filesystem import long_root, native, remove_tree, retry_held
 from pm.package import (
@@ -1025,11 +1026,11 @@ class Nodejs(_BionicDebArm, BinaryPackage, DebPackage):
         return self.main_bin_rel
 
     deb_package = "nodejs"
+    known_sha256 = termux_libs.exact_deb_sha256  # the bionic .deb is an exact pool pin
 
     def fetch_url(self, version: str, target: str) -> str:
         if target == "linux-arm64-bionic":
-            # termux's deb carries a -1 revision after the upstream version
-            return f"https://packages.termux.dev/apt/termux-main/pool/main/n/nodejs/nodejs_{version}-1_aarch64.deb"
+            return termux_libs.exact_deb(self, version).url
         plat = _NODE_PLAT[target]
         ext = "zip" if target.startswith("win32") else "tar.xz"
         base = (
