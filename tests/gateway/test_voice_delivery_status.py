@@ -302,6 +302,15 @@ class TestAdapterRecordsOutcomes:
         assert _body(adapter) == '- HEARD in full \u2014 acknowledgement: "On it."'
 
     @pytest.mark.asyncio
+    async def test_event_ack_with_no_turn_is_not_kept(self, decode):
+        adapter = _adapter()
+        decode.pcm = _AnyPcm(0.1)
+        with patch("tools.tts_tool.text_to_speech_tool", side_effect=_tts_ok):
+            assert await adapter.play_ack_in_voice(111, "Joined.", event="join")
+        await asyncio.sleep(0.3)
+        assert not adapter._voice_delivery_ledger().has_pending(111)
+
+    @pytest.mark.asyncio
     async def test_whole_file_reply_heard_or_cut(self, decode):
         adapter = _adapter()
         decode.pcm = _AnyPcm(0.2)

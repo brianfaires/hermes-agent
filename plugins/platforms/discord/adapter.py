@@ -3449,7 +3449,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._cancel_voice_timeout(gid)
         try:
             await self._yield_voice_progress(gid)
-            while (path := await self._next_streamed_clip(clips, stream, ended)) is not None:
+            ran_out = False  # the clip source ended (not a stop, a stall or a failed clip)
+            while True:
+                path = await self._next_streamed_clip(clips, stream, ended)
+                if path is None:
+                    ran_out = not ended and (stream is None or not stream.done)
+                    break
                 pcm = await asyncio.to_thread(decode_to_pcm, path)
                 if not pcm:
                     logger.warning("[%s] Streamed TTS clip did not decode; ending the reply after %d clips",
@@ -3466,7 +3471,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 elif not stream.append(pcm):
                     break  # stopped or left the call: nothing more will play
                 played += 1
-            if not ended and complete is not None and not complete():
+            if ran_out and complete is not None and not complete():
                 ended.append("a later part could not be synthesized")
             await self._close_clip_source(clips)
             if stream is not None:
@@ -3934,6 +3939,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     def _watch_ack_delivery(self, guild_id: int, child: Any, phrase: str, speaker) -> None:
         """Record a played ack once it drains (heard) or is stopped (cut), off the caller's path."""
         from plugins.platforms.discord.voice_delivery import ACK
+        if speaker is None:
+            return  # an event ack (join, model switch, ...): no turn's person will read it
         if not (callable(getattr(child, "heard_seconds", None)) and isinstance(getattr(child, "stopped", None), bool)):
             self._record_spoken_outcome(guild_id, ACK, phrase, False, None, None, reason="", speaker=speaker)
             return
@@ -3947,7 +3954,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         break
                     await asyncio.sleep(0.1)
                 lead = min(getattr(child, "silent_lead", 0.0) or 0.0, child.total_seconds())
-                self._record_spoken_outcome(guild_id, ACK, phrase, bool(child.stopped),
+                cut = bool(child.stopped) or child.heard_seconds() < child.total_seconds()
+                self._record_spoken_outcome(guild_id, ACK, phrase, cut,
                                             max(0.0, child.heard_seconds() - lead), child.total_seconds() - lead,
                                             reason="stopped or interrupted", speaker=speaker)
             except Exception:
