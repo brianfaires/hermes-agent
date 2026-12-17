@@ -21,6 +21,7 @@ from agent.compression_marker import (
     elide_middle,
 )
 from agent.anchors import _LEAN_ANCHOR_HEADING, build_anchor_index
+from agent.compression_speech import fallback_assistant_actions, fallback_turns, speech_view
 from agent.auxiliary_client import (
     CODEX_STREAM_STALL_MARKER,
     AuxiliaryExplicitCancellation,
@@ -3192,7 +3193,7 @@ class ContextCompressor(
         # Lazy import: agent_runtime_helpers pulls heavy transitive imports.
         from agent.agent_runtime_helpers import strip_think_blocks
         parts = []
-        for msg in turns:
+        for msg in speech_view(turns):
             role = msg.get("role", "unknown")
             content = msg.get("content")
             if isinstance(content, list):
@@ -3218,6 +3219,7 @@ class ContextCompressor(
 
     def _fallback_anchors(self, turns_to_summarize: list[dict[str, Any]]) -> dict[str, list[str]]:
         """Locally extractable anchors: user asks, actions, files, blockers, last dropped turns."""
+        turns_to_summarize = fallback_turns(turns_to_summarize)
         user_asks: list[str] = []
         assistant_actions: list[str] = []
         tool_actions: list[str] = []
@@ -3260,10 +3262,7 @@ class ContextCompressor(
             if role == "user" and text and not synthetic_user:
                 user_asks.append(text)
             elif role == "assistant":
-                if tool_names:
-                    assistant_actions.append("Called tool(s): " + ", ".join(tool_names[:6]))
-                elif text:
-                    assistant_actions.append(text)
+                assistant_actions.extend(fallback_assistant_actions(text, tool_names))
             elif role == "tool":
                 tool_name, tool_args = call_id_to_tool.get(str(msg.get("tool_call_id") or ""), ("unknown", ""))
                 tool_actions.append(fallback_tool_action(tool_name, tool_args, msg, text))
@@ -3528,7 +3527,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             # Typed turns (#146750): user, assistant tool_calls and tool output each keep their real role.
             # Typed rows (async-delegation results, notices; not /steer) and flagged nudges are not user input.
             typed_turns = typed_summary_messages(
-                turns_to_summarize, records, slices,
+                speech_view(turns_to_summarize), records, slices,
                 lambda m: self._is_real_user_turn(m) and not is_user_role_scaffolding(m),
                 self._render_tool_args_for_summary,
             )
