@@ -606,7 +606,7 @@ gateway:
     usage: "Uso: `/verbose` alterna l'avanzamento degli strumenti; `/verbose {modes}` lo imposta."
   voice:
     enabled_voice_only: "Modalità vocale attivata.\nRisponderò con la voce quando invii messaggi vocali.\nUsa /voice tts per ricevere risposte vocali per tutti i messaggi."
-    disabled_text: "Modalità vocale disattivata. Risposte solo testuali."
+    disabled_text: "Modalità vocale disattivata. Risposte solo testuali. Anche i riepiloghi vocali sono disattivati."
     reply_failed: "Risposta vocale non riuscita: {error}"
     tts_enabled: "Auto-TTS attivato.\nTutte le risposte includeranno un messaggio vocale."
     status_mode: "Modalità vocale: {label}"

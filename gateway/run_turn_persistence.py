@@ -31,6 +31,7 @@ from gateway.session import (
 from gateway.session_detached import detached_route_of
 from gateway.session_transcript import TranscriptReadError
 from gateway.turn_context import TurnContext
+from gateway.voice_summary import arm_final_summary, current_summary_turn, summary_is_reply_audio
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
@@ -120,6 +121,8 @@ class GatewayTurnPersistenceMixin:
         if _is_gateway_hidden_reasoning_incomplete_turn(agent_result):
             response = ""
         _intentional_silence = self._is_intentional_silence(agent_result, response)
+        if _intentional_silence and (summary_turn := current_summary_turn()) is not None:
+            summary_turn.silent = True  # a silent turn is never summarized, even when its marker is replaced
         # A queued (/queue) chain's TERMINAL turn owns the silence verdict, not the event that
         # opened the chain: an internal follow-up, or a message not addressed to the bot, may go
         # silent; any other human one must not.
@@ -797,6 +800,7 @@ class GatewayTurnPersistenceMixin:
     ):
         """Final delivery decisions: intentional silence, voice reply, streamed-turn media/footer.
         Returns the text for the adapter to send, or ``None`` when already delivered."""
+        summary_turn = current_summary_turn()
         if diagnostic_wake_muted(event):
             return None
         # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).
@@ -827,11 +831,13 @@ class GatewayTurnPersistenceMixin:
                 event.voice_text_mirror = True
             logger.info("[%s] consult reply handed to the realtime voice model (%d chars, text mirror %s)",
                         source.platform.value, len(response or ""), event.voice_text_mirror)
-        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
+        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio
+        # or this reply's spoken summary is its audio (``voice_summary.summary_is_reply_audio``).
         _streaming_tts_done = adapter is not None and bool(
             getattr(adapter, "_streaming_tts_turn_completed", lambda *_a, **_k: False)(session_key, run_generation)
         )
-        if not _rt_consumed and not _streaming_tts_done and self._should_send_voice_reply(
+        _summary_audio = not _rt_consumed and summary_is_reply_audio(self, event, summary_turn, agent_result)
+        if not _rt_consumed and not _streaming_tts_done and not _summary_audio and self._should_send_voice_reply(
             event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),
         ):
             await self._send_voice_reply(event, response)
@@ -864,6 +870,9 @@ class GatewayTurnPersistenceMixin:
                 event._streamed_final_response = str(response or "")
             return None
 
+        if (response and not _intentional_silence and not _rt_consumed and not agent_result.get("failed")
+                and not agent_result.get("interrupted") and summary_turn is not None and not summary_turn.silent):
+            arm_final_summary(self, event, summary_turn)
         return response
 
     # Chat-side next steps keyed by HTTP status; Hermes commands only (/login is the gateway's own

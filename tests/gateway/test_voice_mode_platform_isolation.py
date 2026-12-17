@@ -126,8 +126,12 @@ class TestVoiceModeProfileIsolation:
         from gateway.platforms.base import SessionSource
         from gateway.platforms.event import MessageEvent, MessageType
 
+        from gateway.config import GatewayConfig
+        from gateway.session import SessionStore
+
         runner = _make_runner()
         runner._VOICE_MODE_PATH = tmp_path / "voice.json"
+        runner.session_store = SessionStore(tmp_path / "sessions", GatewayConfig())
         runner._is_user_authorized = lambda source: True
         default_ad = self._discord_adapter()
         bot2_ad = self._discord_adapter(owner="bot2")

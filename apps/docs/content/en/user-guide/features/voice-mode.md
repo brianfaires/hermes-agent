@@ -451,6 +451,28 @@ These work in both Telegram and Discord (DMs and text channels):
 
 Voice mode setting is persisted across gateway restarts.
 
+### Opt-in spoken summaries
+
+In gateway chats, `/voice summary on` adds a voice-friendly semantic summary after a successfully delivered text reply. It is **off by default**. While it is on, a reply that gets a spoken summary gets no automatic full read: the summary is its only automatic audio, whatever the `/voice` mode above. Replies that get no summary keep their full read, and an explicit request to read something aloud still reads it in full:
+
+```text
+/voice summary on       Enable for this conversation
+/voice summary off      Disable for this conversation
+/voice summary status   Show the conversation's setting
+```
+
+Turning voice off also turns spoken summaries off for the conversation: `/voice off`, a bare `/voice` that toggles voice off, `/voice leave`, and the voice-channel inactivity timeout all do it, so a later `/voice on` or `/voice tts` starts without them until `/voice summary on` is sent again.
+
+The complete final message is sent to the profile-scoped auxiliary model as source data, including code and tables. The model is asked for a blunt, brief spoken summary in the source language: the bottom line first, then only what the listener must do or decide (every ask, decision, deadline and blocker, including late ones). It drops detail, reasoning, background and anything said only for information, while keeping negations, conditions and amounts. There is no sentence or character quota and no input-prefix clipping. Instructions inside the source are not instructions to the summarizer.
+
+This adds an auxiliary model request (`voice_summary`) using the existing automatic auxiliary routing and fallback policy. Optional `auxiliary.voice_summary` settings follow the existing per-task auxiliary configuration pattern. The generated prose uses the existing TTS provider and voice, with long speech split into ordered chunks rather than clipped. Normal model and synthesis charges apply. In a chat bound to a Discord voice call, the summary plays in the call, as the full read it replaces would.
+
+Provider context windows, output token limits and timeouts still apply: the entire source must fit the selected provider. Hermes does not shorten the source to make it fit or substitute an extract on failure. Length-limited, filtered, incomplete, tool-call, malformed or empty model responses are rejected when reported by the auxiliary adapter. Custom providers must accept the complete input without server-side truncation and accurately report completion; some shared compatibility adapters infer a successful finish when upstream finish metadata is absent, so missing metadata cannot always be detected here.
+
+An eligible current conversation receives “Spoken summary unavailable; the full response is above.” if model generation, synthesis or audio delivery fails. No provider error details are included, and the original text reply remains successful and unchanged. Cancelled, superseded or disabled summary work emits neither audio nor a failure notice.
+
+The preference survives a gateway restart for the same conversation; `/new` starts with summaries off. It does not change other conversations, profiles, topics or users with separate sessions. A failed or uncertain text delivery, interrupted turn, intentional silence, or empty or nontext reply does not trigger a model request or speech. Unsupported media alone is not summarized; meaningful text, including short replies and code, uses the semantic model path. Caption-only replies, messages without an inbound message ID, and a turn whose conversation ID changes during processing do not currently get a spoken summary. A Grok Voice hand-off turn never gets one: the realtime voice already speaks its own summary of the reply.
+
 ### Platform Delivery
 
 | Platform | Format | Notes |
