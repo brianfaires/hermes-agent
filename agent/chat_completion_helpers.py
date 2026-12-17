@@ -1967,7 +1967,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     from agent.fallback_cooldown import (
         _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
     )
-    from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    from agent.fallback_notice import announce_fallback_switch, emit_fallback_activated, fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
@@ -2016,6 +2016,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             from agent.native_compaction import resolve_native_compaction_capabilities
             agent.runtime_capabilities = resolve_native_compaction_capabilities(
                 model=agent.model, base_url=agent.base_url, provider=fb_provider, is_codex_backend=fb_provider == "openai-codex")
+            emit_fallback_activated(old_provider=old_provider, old_model=old_model, new_provider=agent.provider, new_model=agent.model, stage="agent_turn",
+                                    reason=reason, session_id=getattr(agent, "session_id", ""), platform=getattr(agent, "platform", ""), api_mode=agent.api_mode)
             return True
         except Exception as e:
             if fb_provider == "nous":
