@@ -102,7 +102,7 @@ def test_wal_commit_during_report_preserves_consistent_snapshot(inventory, tmp_p
 
 @pytest.mark.parametrize("when", ["report", "apply"])
 @pytest.mark.parametrize("change,reason", [
-    ("task", "other-owner:"), ("hold", "legacy-prose-hold:"),
+    ("task", "other-owner:"), ("hold", "card-hold:"),
     # An idle card's words yield to the owner's explicit disposition, but still drift the report.
     ("comment", None), ("event", None),
     ("run", "active-or-unknown-run:"), ("unknown-run", "active-or-unknown-run:"),
@@ -124,7 +124,7 @@ def test_concurrent_relevant_write_requires_fresh_apply(
         "task": ("INSERT INTO tasks(id,title,status,created_at,workspace_path) "
                  "VALUES ('new-owner','New owner','done',1,?)", (str(checkout / "pkg"),)),
         "hold": ("INSERT INTO task_comments(task_id,author,body,created_at) "
-                 "VALUES (?,'fixture','Preserve original evidence',1)", (owner,)),
+                 "VALUES (?,'fixture','hold: checkout owner=ops until=2999-12-31 original evidence',1)", (owner,)),
         "comment": ("INSERT INTO task_comments(task_id,author,body,created_at) "
                     "VALUES (?,'fixture',?,1)", (unrelated, f"Keep {checkout}")),
         "event": ("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,'note',?,1)",
@@ -241,7 +241,7 @@ def test_large_board_accounts_for_late_prose_and_complete_history(inventory, tmp
          ("late-metadata", "running", None, json.dumps({"path": str(checkout)}))],
     )
     conn.execute("INSERT INTO task_comments(task_id,author,body,created_at) VALUES (?,'fixture',?,1)",
-                 (owner, "Keep original evidence even though this comment does not name a path"))
+                 (owner, "hold: checkout owner=ops until=2999-12-31 original evidence, no path named"))
     conn.commit()
     value = report(inventory, tmp_path / "large.json", capsys)
     assert value["errors"] == []
@@ -253,7 +253,7 @@ def test_large_board_accounts_for_late_prose_and_complete_history(inventory, tmp
         assert f"other-owner:{record.owner.db}#{task}" in reasons
     for task in ("late-comment", "late-event"):
         assert f"#{task}" not in reasons
-    assert f"legacy-prose-hold:{record.owner.db}#{owner}:" in reasons
+    assert f"card-hold:{record.owner.db}#{owner}:" in reasons
     assert f"active-or-unknown-run:{record.owner.db}#late-summary" in reasons
     assert "checkout-history" not in reasons
     assert report(inventory, tmp_path / "stable.json", capsys)["fingerprint"] == value["fingerprint"]
@@ -334,7 +334,7 @@ def test_late_owners_and_structural_links_survive_large_task_portfolio(inventory
     branch = kb.create_task(conn, title="Branch owner", workspace_kind="worktree", branch_name="wt/feature")
     component = "feature"
     conn.execute("INSERT INTO tasks(id,title,status,created_at) VALUES (?,'Path component','done',1)", (component,))
-    kb.add_comment(conn, former, "fixture", "Preserve former owner's original evidence")
+    kb.add_comment(conn, former, "fixture", "hold: checkout owner=ops until=2999-12-31 former owner's original evidence")
     conn.execute("INSERT INTO task_runs(task_id,status,started_at) VALUES (?,'running',3)", (owner,))
     value = report(inventory, tmp_path / "owners.json", capsys)
     reasons = "\n".join(next(t for t in value["targets"] if t["path"] == str(checkout))["reasons"])
@@ -342,7 +342,7 @@ def test_late_owners_and_structural_links_survive_large_task_portfolio(inventory
                          ("other-owner", holder), ("other-owner", structural),
                          ("other-owner", branch), ("other-owner", component)):
         assert f"{prefix}:{record.owner.db}#{task}" in reasons
-    assert f"legacy-prose-hold:{record.owner.db}#{former}:" in reasons
+    assert f"card-hold:{record.owner.db}#{former}:" in reasons
     assert f"active-or-unknown-run:{record.owner.db}#{owner}" in reasons
 
 

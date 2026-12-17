@@ -959,10 +959,11 @@ def set_checkout_disposition(
 
 def default_shipped_disposition(conn: sqlite3.Connection, task_id: str) -> None:
     """After a card closes, retire a checkout its owner never gave a disposition when the
-    tree holds nothing unrecoverable, the branch has landed, and the card never says not to
-    remove it. Anything else, or any probe failure, keeps the retain receipt the transition
-    already wrote. The reconciler lets this default answer only the owner card's own earlier
-    words, never another card's.
+    tree holds nothing unrecoverable, the branch has landed, and the card carries no active
+    structured hold (``worktree_registry._HOLD``). Anything else, or any probe failure, keeps
+    the retain receipt the transition already wrote; each reconcile report retries it
+    (``worktree_gc.retry_shipped_defaults``). The reconciler lets this default answer only the
+    owner card's own earlier words, never another card's.
     """
     try:
         record = get_checkout(conn, task_id)
