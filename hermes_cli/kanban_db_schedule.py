@@ -225,8 +225,12 @@ def _refresh_park(
         "SELECT run_id, payload FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
         "ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
-    if parked is not None and _kb._json_dict(parked["payload"]).get("reason") == reason \
-            and row["scheduled_until"] == deadline:
+    parked_reason = _kb._json_dict(parked["payload"]).get("reason") if parked is not None else None
+    if not reason and parked_reason:
+        # A deadline-only refresh (``--until`` alone) keeps the stated reason:
+        # Rook's orphan check and kanban-ci-wait read it off the latest park.
+        reason, comment_author = parked_reason, None
+    if parked is not None and parked_reason == reason and row["scheduled_until"] == deadline:
         return True
     conn.execute("UPDATE tasks SET scheduled_until = ? WHERE id = ?", (deadline, task_id))
     _record_park(conn, task_id, reason=reason, deadline=deadline,
