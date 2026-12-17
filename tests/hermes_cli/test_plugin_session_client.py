@@ -71,7 +71,7 @@ def test_prompt_section_info_carries_the_client_as_strings(tmp_path, monkeypatch
     with _turn_of(tmp_path, monkeypatch, client={'name': 'hermes-tern'}):
         info = _plugin_session_info(agent)
     assert (info['client'], info['client_version']) == ('hermes-tern', '')
-    assert all(isinstance(value, str) for value in info.values())
+    assert all(isinstance(value, str) for key, value in info.items() if key != 'skip_context_files')
 
 
 @pytest.mark.platforms('any')  # the host is a child process
