@@ -155,11 +155,12 @@ def _create(authority, actor, params):
 # ``gateway.errors.cron_session_read_only``, rendered in the owning profile's language.
 CRON_SESSION_READ_ONLY_SURFACE = {'layer': 'gateway', 'code': 'cron_session_read_only', 'retryable': False}
 
-# Run-side verdicts run_job stamps on the job dict for the firing scheduler's bookkeeping tail
-# (cron/quota_hold.py parks past a closed usage window; cron/unreachable_retry.py re-runs a
-# never-reached model or a turn the locked store stopped before any tool ran). They cross the
-# authority boundary inside the cron result.
-RUN_JOB_FLAGS = ('_model_unreachable', '_session_storage_busy', '_quota_hold_seconds')
+# Run-side verdicts run_job stamps on the job dict for the firing scheduler's delivery and
+# bookkeeping tail (cron/provider_outage.py alerts once per usage outage; cron/unreachable_retry.py
+# re-runs a never-reached model or a turn the locked store stopped before any tool ran). They cross
+# the authority boundary inside the cron result.
+RUN_JOB_FLAGS = ('_model_unreachable', '_session_storage_busy', '_quota_hold_seconds', '_quota_provider',
+                 '_run_provider')
 
 
 async def operation(authority, name, params, actor=None):
@@ -359,7 +360,7 @@ async def execute(authority, ref, row, policy):
             stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
             result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
                                              extra_prompt=data['extra_prompt'], cancel_event=stop)
-        # run_job stamps run-side verdicts on ITS job copy (quota hold, unreachable model); the
+        # run_job stamps run-side verdicts on ITS job copy (usage outage, unreachable model); the
         # firing scheduler's bookkeeping reads them off its own dict, so they ride the result.
         flags = {key: job[key] for key in RUN_JOB_FLAGS if key in job}
         authority.pending_results[row['admission_id']] = {
