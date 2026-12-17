@@ -57,8 +57,8 @@ def _stall_store(monkeypatch):
         raise AuthorityRefusal('permission_denied')  # ends the request once both reads ran
     workers = SimpleNamespace(claim_origin=claim_origin, verify_claim=verify_claim,
                               publication_target=lambda **kwargs: 's')
-    monkeypatch.setattr(session_worker, 'authority_persistence', lambda authority: SimpleNamespace(
-        worker_executions=workers))
+    store = SimpleNamespace(worker_executions=workers)
+    monkeypatch.setattr(session_worker, 'authority_persistence', lambda authority: store)
     monkeypatch.setattr('gateway.session_authorities.require_serving', lambda authority: None)
     return release, seen
 
@@ -85,6 +85,40 @@ def test_a_stalled_claim_read_leaves_the_owner_loop_running(monkeypatch, live_wo
     assert ticks == 20
     assert seen['claim_thread'] != loop_thread
     assert seen['verify_thread'] != loop_thread
+
+
+def test_the_finish_wake_resolves_its_owner_off_the_loop(monkeypatch, live_worker):
+    """execution.finish wakes the parked FIFO; its logical-owner lookup reads state.db too."""
+    release, seen = _stall_store(monkeypatch)
+    release.set()
+    workers = session_worker.authority_persistence(None).worker_executions
+    workers.verify_claim = lambda **kwargs: None
+    workers.persist_operation = lambda **kwargs: {'value': kwargs['sequence']}
+    lookup = threading.Event()
+    woken = []
+    connection = _connection()
+
+    def logical_owner(session_id):
+        seen['owner_thread'] = threading.get_ident()
+        assert lookup.wait(10), 'test never released the stalled lineage read'
+        return 'root'
+    connection.authority.logical_owner = logical_owner
+    connection.authority.wake_after_worker = lambda session_id, owner=None: woken.append((session_id, owner))
+    pid, birth = live_worker
+
+    async def main():
+        request = asyncio.ensure_future(session_worker.worker_request(
+            connection, SimpleNamespace(session_id='s'), _params(pid, birth, 'execution.finish'),
+            operation='persist'))
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert not request.done() and 'owner_thread' in seen
+        lookup.set()
+        return threading.get_ident(), await request
+    loop_thread, result = asyncio.run(main())
+    assert result == {'value': 3}
+    assert seen['owner_thread'] != loop_thread
+    assert woken == [('s', 'root')]
 
 
 def test_register_claims_off_loop_without_verifying(monkeypatch, live_worker):

@@ -115,6 +115,7 @@ async def worker_request(connection, ref, params, *, operation):
     if set(params) != _SCOPE | extra:
         raise AuthorityRefusal('invalid_params')
     claim = await checked_claim(connection, ref, params, verify=operation != 'register')
+    require_serving(connection.authority)  # the authority may have retired during the off-loop claim
     authority = connection.authority
     if operation == 'register':
         authority._require_admission_open()
@@ -132,6 +133,8 @@ async def worker_request(connection, ref, params, *, operation):
             epoch=authority.epoch, **scope, adoption_secret=claim))
     result = await _persist_timed(authority, params, scope, received)
     if params['operation'] == 'execution.finish':
-        # Queued input parked behind this worker; nothing else would restart its FIFO.
-        authority.wake_after_worker(params['session_id'])
+        # Queued input parked behind this worker; nothing else would restart its FIFO. The owner
+        # lookup reads state.db (compression lineage), so it runs off the loop like the claim.
+        owner = await asyncio.to_thread(authority.logical_owner, params['session_id'])
+        authority.wake_after_worker(params['session_id'], owner=owner)
     return result
