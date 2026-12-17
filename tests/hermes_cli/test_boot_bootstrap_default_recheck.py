@@ -245,3 +245,100 @@ def test_settled_marker_fast_path_holds_for_every_profile_copy(install, tmp_path
         t.join(5.0)
     monkeypatch.setattr(default_plugins, "installer_lock", lambda _w: (_ for _ in ()).throw(OSError("ro")))
     default_plugins._note_home_settled(home, [], "sig")
+
+
+def _profile_with_own_cache(tmp_path, monkeypatch, entries):
+    """The default root settled by ANOTHER home's pass, and the profile running this start with its own
+    fresh ``cache/plugin-catalog.json`` (same content, different file, so a different signature)."""
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "sunny"
+    profile.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    names = [e["name"] for e in entries if e.get("default")]
+    recorded = "_default_plugins_installed:\n" + "".join(f"  - {n}\n" for n in names) if names else "{}\n"
+    for home in (root, profile):
+        (home / "config.yaml").write_text(recorded, encoding="utf-8")
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+    monkeypatch.delenv("HERMES_CONFIG_BACKEND", raising=False)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "aaaa1111")
+    monkeypatch.setattr(pm.plugins_state, "dependency_homes", lambda: [root, profile])
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path / "empty-in-tree")
+    monkeypatch.setattr(pc, "_in_tree_catalog_time", None)
+    payload = json.dumps({"generated_at": "2099-01-01T00:00:00+00:00", "entries": entries, "removed": []})
+    for home in (root, profile):
+        (home / "cache").mkdir(parents=True, exist_ok=True)
+        (home / "cache" / "plugin-catalog.json").write_text(payload, encoding="utf-8")
+    other = time.time() - 30  # the settling home's copy was fetched at another moment
+    os.utime(root / "cache" / "plugin-catalog.json", (other, other))
+
+    monkeypatch.setenv("HERMES_HOME", str(root))  # the pass ran from the default root
+    cached = default_plugins._cached_default_entries()
+    assert cached is not None
+    default_plugins._write_settled(
+        root / "cache" / "default-plugins.settled", "aaaa1111", default_plugins._defaults_hash(cached),
+        default_names=[e.name for e in cached], live_cache_sig=default_plugins._live_cache_signature())
+    monkeypatch.setenv("HERMES_HOME", str(profile))  # ...and this start is the profile's
+    monkeypatch.setattr(default_plugins, "spawn_install", lambda h=None: pytest.fail("settled: nothing to spawn"))
+    return root, profile
+
+
+_SECURITY = {"name": "hermes-security", "repo": "https://github.com/NousResearch/hermes-official-plugins",
+             "sha": "a" * 40, "description": "security plugin", "maintainer": "NousResearch",
+             "tier": "official", "default": True}
+
+
+@pytest.mark.parametrize("entries", [[{**_SECURITY, "default": False}], [_SECURITY]],
+                         ids=["no-defaults", "one-default"])
+def test_profile_with_its_own_cache_checks_the_catalog_once_not_every_start(tmp_path, monkeypatch, entries):
+    """Each profile keeps its own catalog cache, so the settled marker's signature (the settling home's)
+    never matches it. The profile parses the catalog once, records its copy's signature, and later starts
+    take the fast path instead of re-parsing on every ``hermes`` call (the 5-8 s per call behind slow
+    `hermes send`). Also holds when the catalog names a default, not only for an empty default set."""
+    root, profile = _profile_with_own_cache(tmp_path, monkeypatch, entries)
+    assert default_plugins._fast_settled_hit(root, [root, profile]) is False
+
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+    assert default_plugins._fast_settled_hit(root, [root, profile]) is True
+
+    monkeypatch.setattr(default_plugins, "_cached_default_entries",
+                        lambda *_a: pytest.fail("a verified start must not parse the catalog again"))
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+
+
+def test_profile_verdict_lapses_when_its_cache_or_the_settled_pass_changes(tmp_path, monkeypatch):
+    root, profile = _profile_with_own_cache(tmp_path, monkeypatch, [_SECURITY])
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+    assert default_plugins._fast_settled_hit(root, [root, profile]) is True
+
+    # This profile's cache is refreshed: its recorded signature was for the old file, so it is checked again.
+    cache = profile / "cache" / "plugin-catalog.json"
+    later = time.time() + 5
+    os.utime(cache, (later, later))
+    assert default_plugins._fast_settled_hit(root, [root, profile]) is False
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+    assert default_plugins._fast_settled_hit(root, [root, profile]) is True
+
+    # A later pass from the default root settles a different default set: the profile's signature does
+    # not carry over to it.
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    default_plugins._write_settled(
+        root / "cache" / "default-plugins.settled", "aaaa1111", "f" * 64,
+        default_names=["hermes-security"], live_cache_sig=default_plugins._live_cache_signature())
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    assert default_plugins._fast_settled_hit(root, [root, profile]) is False
+
+
+def test_profile_with_different_defaults_still_spawns(tmp_path, monkeypatch):
+    """A signature is recorded only when this home's cache yields the settled default set: a profile whose
+    cache names a default the pass never settled keeps spawning the installer and stays off the fast path."""
+    root, profile = _profile_with_own_cache(tmp_path, monkeypatch, [_SECURITY])
+    extra = {**_SECURITY, "name": "langfuse", "sha": "b" * 40}
+    (profile / "cache" / "plugin-catalog.json").write_text(
+        json.dumps({"generated_at": "2099-01-01T00:00:00+00:00", "entries": [_SECURITY, extra], "removed": []}),
+        encoding="utf-8")
+    spawned: list = []
+    monkeypatch.setattr(default_plugins, "spawn_install", lambda h=None: spawned.append(h) or True)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    record = json.loads((root / "cache" / "default-plugins.settled").read_text(encoding="utf-8"))
+    assert str(profile / "cache" / "plugin-catalog.json") not in record["live_cache_sig"]
+    assert default_plugins._fast_settled_hit(root, [root, profile]) is False
