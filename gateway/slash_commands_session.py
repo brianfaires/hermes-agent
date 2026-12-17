@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shlex
+from datetime import datetime
 from typing import Literal, Optional, Union
 
 from agent.i18n import t
@@ -22,6 +23,7 @@ from agent.turn_context import extract_api_content_sidecar
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_common import _csv_or_list_to_set
 from gateway.run_topics import TopicLinkedElsewhere
 from gateway.session import SessionSource, build_session_key, is_shared_multi_user_session
 from gateway.session_transcript import TranscriptReadError
@@ -36,6 +38,9 @@ logger = logging.getLogger("gateway.run")  # log-record parity with gateway/run.
 # Bound on the off-loop agent cleanup during /new; past it the reset proceeds and the teardown
 # finishes (or leaks) in its worker thread rather than blocking the event loop.
 _RESET_CLEANUP_TIMEOUT_S = 30.0
+# Thread a Discord ``/new`` opens for the fresh session (strftime, local time); matches the voice
+# session threads ("Voice - ...") the discord-auto-voice plugin opens under the same channel.
+NEW_SESSION_THREAD_NAME = "Chat - %Y-%m-%d %H:%M"
 # chat_type values whose session key is per-user (DM-like). A blank chat_type is NOT here: it could
 # be either scope, so ownership proofs require both the DM and the non-DM reading to hold.
 _DM_CHAT_TYPES = {"dm", "direct", "private"}
@@ -417,6 +422,8 @@ class GatewaySessionCommandsMixin:
             body += t("gateway.reset.paused_left", count=paused_count, discard=discard_command_for(source),
                       session_id=active_authority(self).logical_owner(_old_sid))
         reply = EphemeralReply(f"{body}{_tip_line}")
+        if (thread := await self._open_new_session_thread(event)) is not None:
+            return await self._start_new_session_in_thread(event, thread, reply, prompt)
         if prompt:
             return await self._run_new_session_prompt(event, reply, prompt)
         return reply
@@ -429,6 +436,31 @@ class GatewaySessionCommandsMixin:
             return None
         self._hm_drop_held_input(event)
         return True, await self._handle_reset_command(event)
+
+    async def _open_new_session_thread(self, event: MessageEvent) -> Optional[SessionSource]:
+        """Fork: ``/new`` (never ``/reset``) moves the fresh session into a new thread when the chat's
+        channel is listed in the adapter's ``new_session_thread_channels`` and the adapter can open one
+        (Discord); None keeps it in this chat. A message that just auto-created its thread is in a new one."""
+        source = event.source
+        if event.get_command() != "new" or source.auto_thread_created:
+            return None
+        opted_in = _csv_or_list_to_set(self._adapter_extra_for_source(source).get("new_session_thread_channels"))
+        if branch_thread_parent(source) not in opted_in:
+            return None
+        return await self._branch_open_thread(source, datetime.now().astimezone().strftime(NEW_SESSION_THREAD_NAME))
+
+    async def _start_new_session_in_thread(self, event: MessageEvent, thread: SessionSource, banner: str,
+                                           prompt: str) -> EphemeralReply:
+        """Banner first in the thread, then ``/new <prompt>`` runs there as if typed in it, so its reply
+        lands in the thread; the first message there opens the thread's own fresh session. The chat
+        ``/new`` came from gets a link to the thread."""
+        await self._send_command_ack(thread, banner, "/new")
+        if prompt:
+            turn = MessageEvent(text=prompt, message_type=MessageType.TEXT, source=thread,
+                                channel_prompt=event.channel_prompt)
+            await self._delivery_adapter_for(thread).handle_message(turn)
+        return EphemeralReply(t("gateway.reset.thread_opened",
+                                thread=format_thread_ref(thread.platform, thread.thread_id)))
 
     async def _run_new_session_prompt(self, event: MessageEvent, banner: EphemeralReply, prompt: str):
         """Fork: send the reset banner, then run *prompt* as the first turn of the new session. Like the

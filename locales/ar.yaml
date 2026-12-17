@@ -341,6 +341,7 @@ gateway:
     title_error_untitled: "\n⚠️ {error} — بدأت الجلسة دون عنوان."
     title_empty_untitled: "\n⚠️ العنوان فارغ بعد التنظيف — بدأت الجلسة دون عنوان."
     tip: "\n✦ نصيحة: {tip}"
+    thread_opened: "🧵 بدأت جلسة جديدة في {thread}"
     paused_left: "\n⚠️ {count} رسالة أرسلتها أثناء إيقاف المحادثة السابقة مؤقتًا ما زالت محفوظة في المحادثة السابقة ولم يُرد عليها. لتشغيلها: /resume {session_id} ثم {discard}."
   restart:
     in_progress: "⏳ إعادة تشغيل البوابة قيد التنفيذ بالفعل..."
