@@ -77,18 +77,28 @@ def test_fires_once_for_failed_run_with_error(manager, pipeline):
 
 
 def test_raising_hook_does_not_break_the_run(manager, pipeline):
+    calls = []
+
     def boom(**_kw):
+        calls.append(1)
         raise RuntimeError("plugin blew up")
 
     manager._hooks["post_cron_run"] = [boom]
 
     assert s.run_one_job(dict(JOB)) is True
+    assert calls == [1]
     assert ("mark", True) in pipeline["events"]
 
 
 def test_hanging_hook_is_bounded_by_hook_callback_timeout(manager, pipeline):
     release = threading.Event()
-    manager._hooks["post_cron_run"] = [lambda **_kw: release.wait(10)]
+    entered = threading.Event()
+
+    def hang(**_kw):
+        entered.set()
+        release.wait(10)
+
+    manager._hooks["post_cron_run"] = [hang]
 
     started = time.monotonic()
     try:
@@ -97,6 +107,7 @@ def test_hanging_hook_is_bounded_by_hook_callback_timeout(manager, pipeline):
         release.set()
 
     assert time.monotonic() - started < 5
+    assert entered.is_set()
     assert ("mark", True) in pipeline["events"]
 
 
