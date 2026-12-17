@@ -209,9 +209,9 @@ def test_a_gateway_start_retries_inside_the_failure_backoff_and_agent_starts_do_
     assert lcm.recover_at_startup(gateway_start=True) == ["standin"]
 
 
-def test_catalog_platform_credentials_install_a_default_entry_and_point_to_any_other(tmp_path, monkeypatch):
+def test_catalog_platform_credentials_install_a_default_and_point_to_selected_other(tmp_path, monkeypatch):
     """A catalog platform that never shipped in core, its credentials set: a default (official/verified)
-    entry is installed at gateway start; a community one gets the command that installs it, never an
+    entry is installed at gateway start; a selected community one gets the command that installs it, never an
     unattended install."""
     import hermes_cli.plugin_catalog as catalog
     from hermes_cli import catalog_platforms, default_plugins
@@ -226,6 +226,7 @@ def test_catalog_platform_credentials_install_a_default_entry_and_point_to_any_o
     home = tmp_path / "home"
     home.mkdir()
     (home / ".env").write_text("CHATONE_TOKEN=a\nCHATTWO_TOKEN=b\n", encoding="utf-8")
+    (home / "config.yaml").write_text("plugins:\n  enabled: [chattwo]\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
     monkeypatch.setattr(catalog, "load_catalog_live", lambda: entries)
@@ -245,7 +246,7 @@ def test_catalog_platform_credentials_install_a_default_entry_and_point_to_any_o
     assert catalog_platforms.recover_in(home, report=said.append) == ["chatone"]
     assert calls == ["chatone"]
     told = [line for line in said if "chattwo" in line]
-    assert len(told) == 1 and "`hermes plugins install chattwo`" in told[0] and "CHATTWO_TOKEN" in told[0]
+    assert len(told) == 1 and "`hermes plugins install chattwo`" in told[0] and "enabled 'chattwo'" in told[0]
     assert not any("chatthree" in line for line in said)
 
 
@@ -259,6 +260,7 @@ def test_a_catalog_platform_whose_credentials_another_platform_serves_is_not_rep
     home = tmp_path / "home"
     home.mkdir()
     (home / ".env").write_text("FEISHU_APP_ID=a\nFEISHU_APP_SECRET=b\nFLUXER_BOT_TOKEN=c\n", encoding="utf-8")
+    (home / "config.yaml").write_text("plugins:\n  enabled: [hermes-tag, fluxer-platform]\n", encoding="utf-8")
     for name in ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "FLUXER_BOT_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -357,13 +359,15 @@ def test_catalog_platforms_makes_no_network_fetch_when_lazy_installs_off(tmp_pat
     home = tmp_path / "home"
     home.mkdir()
     (home / ".env").write_text("FLUXER_BOT_TOKEN=tok\n", encoding="utf-8")
+    (home / "config.yaml").write_text("plugins:\n  enabled: [fluxer-platform]\n", encoding="utf-8")
     monkeypatch.delenv("FLUXER_BOT_TOKEN", raising=False)
     monkeypatch.setenv("HERMES_HOME", str(home))
     if gate == "env":
         monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
     else:
         monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
-        (home / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n", encoding="utf-8")
+        (home / "config.yaml").write_text(
+            "security:\n  allow_lazy_installs: false\nplugins:\n  enabled: [fluxer-platform]\n", encoding="utf-8")
     catalog_platforms._attempted.clear()
 
     def _forbid_fetch(**kwargs):
