@@ -356,6 +356,8 @@ hermes curator status          # lists locked skills
 
 In Desktop, open **Capabilities → Skills**, select the skill and use its lock switch.
 
+You can also ask the agent in a live session ("lock release-execution on ang"). It asks you to confirm in the normal approval prompt, with only **Approve once** and **Deny**, then records exactly what `hermes -p ang curator lock release-execution` records: on the named profile (or the session's own profile when none is named), never another one. An already locked skill is reported without a prompt; an unknown skill or profile is refused. The prompt ignores `--yolo`, `approvals.mode: off` and session/always grants; in a chat only the person whose message started the turn, or an admin of that chat, can answer it, never a bot. Cron jobs, `-q`, Kanban workers, subagents, API/webhook turns, turns Hermes started by itself and the background review cannot lock. The agent can only lock: unlocking stays yours.
+
 Once a skill is locked, every way the agent can write refuses it, in normal turns, cron jobs, subagents, the background self-improvement review and the curator pass alike, and even under `--yolo`:
 
 - **`skill_manage`** refuses `patch`, `edit`, `write_file`, `remove_file` and `delete`, for the single-op and the batch form. In a normal turn (not the background review or curator) the change is **staged for your approval** instead: the agent gets a pending id, `/skills diff <id>` shows the exact change and `/skills approve <id>` applies exactly that change, leaving the skill locked. A bot sender cannot approve, and a later edit needs a new approval.
