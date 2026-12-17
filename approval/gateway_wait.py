@@ -25,8 +25,8 @@ logger = logging.getLogger("approval.gate")
 
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
-    __slots__ = ("authority", "cancelled", "card_deny_only", "data", "event", "expired", "identity", "observers",
-                 "owner", "reason", "result", "settle", "text_deny_only")
+    __slots__ = ("answered_by", "authority", "cancelled", "card_deny_only", "data", "event", "expired", "identity",
+                 "observers", "owner", "reason", "result", "settle", "text_deny_only")
 
     def __init__(self, data: dict):
         self.owner = None
@@ -55,6 +55,8 @@ class _ApprovalEntry:
         self.result: str | None = None  # "once"|"session"|"always"|"deny"
         # Free-text reason from ``/deny <reason>`` so the agent can adapt, not just hear "denied".
         self.reason: str | None = None
+        # Chat id of whoever answered, when the resolving surface knows it (audit for locked-skill edits).
+        self.answered_by: str | None = None
         # Why the prompt was withdrawn with nobody answering (interrupt cause, session teardown);
         # followers and teardown read it so a withdrawn prompt never renders as a user deny.
         self.cancelled: str | None = None
@@ -170,7 +172,7 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
 
 
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *, surface: str = "gateway",
-                            identity: str | None = None) -> dict:
+                            identity: str | None = None, authority: dict | None = None) -> dict:
     """Enqueue *approval_data*, notify the user, and block until resolved or timed
     out. Shared by the terminal command guard, the execute_code guard, the plugin
     escalation gate, and MCP elicitation. Returns ``{"resolved", "choice",
@@ -182,7 +184,10 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     displayed ``command`` — and pattern-key set) are coalesced: parallel tool calls would
     otherwise fire N identical prompts the user must /approve N times while the agent sits wedged. Followers adopt
     the leader's ``session``/``always``/``deny``/timeout; a ``once`` covers only
-    the leader, so the followers fall through to ONE fresh prompt they coalesce on."""
+    the leader, so the followers fall through to ONE fresh prompt they coalesce on.
+
+    *authority* (fork) overrides fields of who may answer (default: the turn's ``prompt_authority()``
+    and the pinned ``approvers_only``); a decision resolved by a known answerer carries ``answered_by``."""
     from approval import gate as _approval
     from agent.terminal_approval_batch import approval_published, preparing_terminal_approval, register_prepared_approval
 
@@ -204,6 +209,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         # Two commands that render alike after redaction must not share one session/always answer.
         entry.identity = _identity_digest(identity)
     entry.owner = owner
+    if authority is not None:
+        entry.authority = {**entry.authority, **authority}
     # Captured before the entry is published: a coalesced follower can find it while the pre-request
     # hooks still run, and must wait this same timeout rather than re-read a since-edited config.
     timeout_s = entry.data["timeout_s"] = _ctx._get_approval_timeout()
@@ -312,4 +319,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         logger.info(
             "Approval wait ended (state=%s, resolved=%s, choice=%s, request_id=%s, session=%s)",
             state, resolved, choice, entry.data.get("request_id"), session_key)
-        return _finish(payload, resolved, choice, entry.reason, **extra)
+        decision = _finish(payload, resolved, choice, entry.reason, **extra)
+        if entry.answered_by:
+            decision["answered_by"] = entry.answered_by
+        return decision

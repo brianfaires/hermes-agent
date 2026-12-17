@@ -113,6 +113,16 @@ def skill_refusal(name: str) -> str:
             f"`hermes curator unlock {name}` or the lock switch in Desktop.")
 
 
+_PROPOSE = ("To change it, propose the exact edit with skill_manage: in a live session the user is asked "
+            "to approve that one edit, otherwise it is staged for their review with /skills approve.")
+
+
+def edit_refusal(name: str) -> str:
+    """write_file/patch/terminal refusal (fork): steer to skill_manage, whose write the user can approve once."""
+    return (f"Skill '{name}' is locked by the user, so write_file, patch and terminal cannot change it. "
+            f"Don't retry or work around it (no copying it under another name). {_PROPOSE}")
+
+
 RECORD_REFUSAL = ("skills/.usage.json holds the user's skill locks, so the agent cannot change it "
                   "while any skill is locked.")
 UNREADABLE_RECORD_REFUSAL = (
@@ -120,8 +130,7 @@ UNREADABLE_RECORD_REFUSAL = (
     "agent cannot tell which skills are locked and refuses to change any of them. Don't retry or work "
     "around it (no copying a skill under another name); tell the user their lock record is damaged — "
     "repairing or deleting that file restores the guards.")
-UNLOCK_REFUSAL = ("Only the user can unlock a skill. Ask them to run `hermes curator unlock <skill>` "
-                  "themselves or use the lock switch in Desktop.")
+UNLOCK_REFUSAL = ("Only the user can unlock a skill. " + _PROPOSE)
 
 
 def _skills_roots() -> list[str]:
@@ -138,10 +147,10 @@ def _hit(path: str, locked: list[tuple[str, str]], record: str, *, ancestor: str
         return RECORD_REFUSAL
     for name, root in locked:
         if _inside(real, root):
-            return skill_refusal(name)
+            return edit_refusal(name)
         if ancestor and real != os.sep and _inside(root, real) and (
                 ancestor == "any" or any(_inside(real, r) for r in _skills_roots())):
-            return skill_refusal(name)
+            return edit_refusal(name)
     return None
 
 
@@ -420,7 +429,7 @@ def _code_refusal(code: str, locked, record, cwd: str = "") -> str | None:
     for name, root in locked:
         rel = os.path.relpath(root, skills_root) if skills_root and _inside(root, skills_root) else ""
         if root in text or (rel and f"skills/{rel}" in text) or f"skills/{os.path.basename(root)}" in text:
-            return skill_refusal(name)
+            return edit_refusal(name)
     return None
 
 
