@@ -40,13 +40,10 @@ def delegation_limits(authority, execution_id, session_id):
 async def worker_child_request(connection, ref, params):
     """worker.persist ``child.reserve``: the parent's full claim and assignment are verified first."""
     import asyncio
-    from gateway.session_worker import _SCOPE, _claim, _verify
+    from gateway.session_worker import _SCOPE, checked_claim
     if set(params) != _SCOPE | {'epoch', 'sequence', 'operation', 'payload'}:
         raise AuthorityRefusal('invalid_params')
-    claim = _claim(connection, ref, params)
-    if 'worker:adopt' not in connection.actor.capabilities:
-        raise AuthorityRefusal('permission_denied')
-    _verify(connection, ref, params, claim)
+    await checked_claim(connection, ref, params)
     authority = connection.authority
     workers = authority_persistence(authority).worker_executions
 

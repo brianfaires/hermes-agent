@@ -60,9 +60,25 @@ def _verify(connection, ref, params, claim):
                          adoption_secret=claim)
 
 
+async def checked_claim(connection, ref, params, *, verify=True):
+    """The worker's claim, and unless ``verify=False`` (register) its capability and claim check,
+    run off the event loop. Both read state.db (``claim_origin``, ``publication_target``,
+    ``verify_claim``) and /proc (psutil): indexed and fast, but under cgroup memory reclaim one read
+    blocked the owner loop for 10-200 s, every worker missed its receipt and the shutdown watchdog
+    restarted the gateway (2026-12-16/17). #312 moved only the persist write off-loop."""
+    def check():
+        claim = _claim(connection, ref, params)
+        if verify:
+            if 'worker:adopt' not in connection.actor.capabilities:
+                raise AuthorityRefusal('permission_denied')
+            _verify(connection, ref, params, claim)
+        return claim
+    return await asyncio.to_thread(check)
+
+
 async def _persist_timed(authority, params, scope, received):
-    """Run the persist off-loop and log where a slow one spent its time: ``verify`` is the on-loop
-    claim check, ``queue`` the wait for a default-executor thread, ``run`` the write itself
+    """Run the persist off-loop and log where a slow one spent its time: ``verify`` is the
+    off-loop claim check (``checked_claim``), ``queue`` the wait for a default-executor thread, ``run`` the write itself
     (state.db lock wait included). Attributes owner-side receipt timeouts (2026-12-09)."""
     queued = time.monotonic()
     started = []
@@ -98,7 +114,7 @@ async def worker_request(connection, ref, params, *, operation):
     extra = {'register': {'kind'}, 'adopt': set(), 'persist': {'epoch', 'sequence', 'operation', 'payload'}}[operation]
     if set(params) != _SCOPE | extra:
         raise AuthorityRefusal('invalid_params')
-    claim = _claim(connection, ref, params)
+    claim = await checked_claim(connection, ref, params, verify=operation != 'register')
     authority = connection.authority
     if operation == 'register':
         authority._require_admission_open()
@@ -111,9 +127,6 @@ async def worker_request(connection, ref, params, *, operation):
             raise AuthorityRefusal('unsupported_producer')
         return asdict(await authority_persistence(authority).aio.worker_executions.register(
             epoch=authority.epoch, **scope, kind='compute', adoption_secret=claim, require_idle=True))
-    if 'worker:adopt' not in connection.actor.capabilities:
-        raise AuthorityRefusal('permission_denied')
-    _verify(connection, ref, params, claim)
     if operation == 'adopt':
         return asdict(await authority_persistence(authority).aio.worker_executions.adopt(
             epoch=authority.epoch, **scope, adoption_secret=claim))

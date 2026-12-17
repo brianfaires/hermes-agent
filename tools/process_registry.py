@@ -412,6 +412,38 @@ def scoped_spawn_lost_user_bus(spawn_env: dict[str, str]) -> bool:
     return True
 
 
+_LOAD_DEGRADED_CONSEQUENCE = (
+    "managed session workers and their tools run inside the gateway's cgroup, where their memory "
+    "and CPU load can throttle and stall the gateway's event loop"
+)
+
+
+def load_isolated_gateway_child(
+    command: list[str], *, unit_suffix: str, env: Optional[dict[str, str]],
+) -> tuple[list[str], Optional[dict[str, str]]]:
+    """``(argv, env)`` placing a supervised gateway's child, and every process it starts, in its
+    own transient user scope, so their load is not charged to the gateway service's cgroup.
+
+    For children that never outlive the gateway (managed session workers): unlike
+    :func:`restart_safe_gateway_child_argv` it never refuses. Outside a systemd-supervised
+    gateway, or with no usable ``systemd-run --user --scope``, it returns ``command`` and ``env``
+    unchanged and the child runs where it always did. The scope is the same one cron and Kanban
+    children get (``_systemd_scope_argv``); ``env`` gains the user-bus variables systemd-run needs
+    (``None`` means the gateway's own environment).
+    Call it off the event loop: the first call per TTL runs the availability probe.
+    """
+    if not _IS_LINUX or not os.environ.get("INVOCATION_ID") or not _is_supervised_gateway_process():
+        return command, env
+    if not _systemd_run_user_scope_available():
+        _warn_scope_degraded_once(
+            "managed gateway: systemd-run --user --scope is unavailable", consequence=_LOAD_DEGRADED_CONSEQUENCE)
+        return command, env
+    scoped = _build_systemd_scope_argv(command, unit_suffix=unit_suffix)
+    if scoped == command:
+        return command, env
+    return scoped, systemd_user_bus_env(env)
+
+
 def restart_safe_gateway_child_argv(
     command: list[str], *, unit_suffix: str, require_restart_safe_scope: bool,
     outlives_parent: bool = False,
