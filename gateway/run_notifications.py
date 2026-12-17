@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seam: spoken-summary hooks on the queued-lane final (V4); the logic lives in gateway/voice_summary.py; split belongs upstream
 """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner.
 
 Split out of ``gateway/run.py``; bound onto ``GatewayRunner`` via the MRO.
@@ -24,6 +25,7 @@ from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry, SessionSource, SessionStore
+from gateway.voice_summary import certain_stream, speak_summary
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
@@ -317,7 +319,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         self, response: str, source: SessionSource, adapter,
         metadata: Optional[dict[str, Any]] = None, event_message_id: Optional[str] = None,
         text_already_delivered: bool = False, deliver_media: bool = True, stream_consumer=None,
-        session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
+        session_key: Optional[str] = None, inbound_message_id: Optional[str] = None, summary_turn=None,
     ) -> bool:
         """Deliver a queued response using the normal text+attachment split.
 
@@ -339,6 +341,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             await self._ledger_uncertain_streamed_final(
                 self._queued_ledger_event(source, inbound_message_id, session_key),
                 session_key, response, adapter)
+        if text_already_delivered and deliver_media and certain_stream(stream_consumer, response):
+            await speak_summary(self, adapter, source, summary_turn, response, metadata, event_message_id)
         if not text_already_delivered:
             text_content = _strip_response_attachments_for_direct_send(response, adapter)
             if text_content:
@@ -362,6 +366,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                             return True
                         if getattr(_edit_res, "success", False):
                             _reconciled = True
+                            if deliver_media and _edit_res.success is True:
+                                await speak_summary(self, adapter, source, summary_turn, text_content, metadata, event_message_id)
                             logger.info(
                                 "Queued-lane final reconciled by editing message %s in place (no duplicate send).",
                                 _sc_msg_id,
@@ -384,7 +390,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 if not _reconciled:
                     _sent = await self._send_queued_final_text(
                         adapter, source, text_content, metadata, event_message_id, session_key,
-                        inbound_message_id)
+                        inbound_message_id, summary_turn=summary_turn if deliver_media else None)
                     if not getattr(_sent, "success", False):
                         # The text never landed. Report it undelivered and skip the attachments too:
                         # the caller's normal completion send replays the whole response (text and
@@ -411,7 +417,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     async def _send_queued_final_text(
         self, adapter, source: SessionSource, text_content: str, metadata: Optional[dict[str, Any]],
         event_message_id: Optional[str], session_key: Optional[str],
-        inbound_message_id: Optional[str] = None,
+        inbound_message_id: Optional[str] = None, summary_turn=None,
     ):
         """Send a queued-lane final through the same ledger bracket as the normal final
         (``send_final_ledgered``). This lane used to call ``adapter.send`` bare and discard the
@@ -422,11 +428,13 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         inbound id the ledger falls back to the event's own (empty) message id. Adapters without
         the base contract and sends without a session key keep the plain send."""
         if session_key and isinstance(adapter, BasePlatformAdapter):
-            result, _ = await adapter.send_final_ledgered(
+            result, adapter = await adapter.send_final_ledgered(
                 self._queued_ledger_event(source, inbound_message_id, session_key),
                 session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id)
         else:
             result = await adapter.send(source.chat_id, text_content, metadata=metadata)
+        if getattr(result, "success", False) is True:
+            await speak_summary(self, adapter, source, summary_turn, text_content, metadata, event_message_id)
         if not getattr(result, "success", False):
             logger.warning(
                 "Queued-lane final send to %s failed: %s", getattr(source, "chat_id", "?"),

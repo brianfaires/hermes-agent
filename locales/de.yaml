@@ -606,7 +606,7 @@ gateway:
     usage: "Verwendung: `/verbose` wechselt die Tool-Fortschrittsanzeige; `/verbose {modes}` setzt sie."
   voice:
     enabled_voice_only: "Sprachmodus aktiviert.\nIch antworte mit Sprache, wenn Sie Sprachnachrichten senden.\nVerwenden Sie /voice tts für Sprachantworten auf alle Nachrichten."
-    disabled_text: "Sprachmodus deaktiviert. Nur Textantworten."
+    disabled_text: "Sprachmodus deaktiviert. Nur Textantworten. Gesprochene Zusammenfassungen sind ebenfalls aus."
     reply_failed: "Sprachantwort fehlgeschlagen: {error}"
     tts_enabled: "Auto-TTS aktiviert.\nAlle Antworten enthalten eine Sprachnachricht."
     status_mode: "Sprachmodus: {label}"

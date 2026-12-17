@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 from agent.redact_phone_policy import redact_for_chat_egress
 from gateway.platforms.base import _thread_metadata_for_source
+from gateway.voice_summary import armed_final_summary, summary_replaces_auto_tts
 
 logger = logging.getLogger(__name__)
 
@@ -139,11 +140,14 @@ async def speak_reply(adapter, event, session_key: str, generation: Optional[int
     task (``_process_message_background``) and ``session_ingress.deliver_response`` (busy follow-ups,
     recovered replies sent by ``deliver_settled``, relay consumer replies). The runner skips its own
     voice reply for voice input on the premise that this runs, so a sender without it leaves the
-    reply silent. ``(synthesized, caption_delivered)``; generated files are removed afterwards."""
+    reply silent. A reply whose spoken summary will run speaks only that summary, after its text.
+    ``(synthesized, caption_delivered)``; generated files are removed afterwards."""
     text_content = extracted.text_content
     paths, requested_path = [], None
+    runner = getattr(adapter, "gateway_runner", None)
     if adapter._wants_auto_tts(event, session_key, generation, text_content, extracted.media_files) \
-            and not await voice_ack_played(response):
+            and not await voice_ack_played(response) \
+            and not summary_replaces_auto_tts(runner, armed_final_summary(runner, event, session_key)):
         paths, requested_path = await adapter._synthesize_auto_tts(text_content, event.source)
     caption_delivered = False
     for index, path in enumerate(paths):

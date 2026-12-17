@@ -606,7 +606,7 @@ gateway:
     usage: "Kullanım: `/verbose` araç ilerleme görünümünü döndürür; `/verbose {modes}` doğrudan ayarlar."
   voice:
     enabled_voice_only: "Sesli mod etkinleştirildi.\nSesli mesaj gönderdiğinizde sesli yanıt vereceğim.\nTüm mesajlara sesli yanıt almak için /voice tts kullanın."
-    disabled_text: "Sesli mod devre dışı. Yalnızca metin yanıtları."
+    disabled_text: "Sesli mod devre dışı. Yalnızca metin yanıtları. Sesli özetler de kapatıldı."
     reply_failed: "Sesli yanıt başarısız oldu: {error}"
     tts_enabled: "Otomatik TTS etkinleştirildi.\nTüm yanıtlar bir sesli mesaj içerecek."
     status_mode: "Sesli mod: {label}"
