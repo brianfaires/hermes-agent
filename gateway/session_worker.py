@@ -65,7 +65,8 @@ async def checked_claim(connection, ref, params, *, verify=True):
     run off the event loop. Both read state.db (``claim_origin``, ``publication_target``,
     ``verify_claim``) and /proc (psutil): indexed and fast, but under cgroup memory reclaim one read
     blocked the owner loop for 10-200 s, every worker missed its receipt and the shutdown watchdog
-    restarted the gateway (2026-12-16/17). #312 moved only the persist write off-loop."""
+    restarted the gateway (2026-12-16/17). #312 moved only the persist write off-loop. Serving is
+    rechecked after the hop: a retired authority's epoch still passes the store fence."""
     def check():
         claim = _claim(connection, ref, params)
         if verify:
@@ -73,7 +74,10 @@ async def checked_claim(connection, ref, params, *, verify=True):
                 raise AuthorityRefusal('permission_denied')
             _verify(connection, ref, params, claim)
         return claim
-    return await asyncio.to_thread(check)
+    claim = await asyncio.to_thread(check)
+    from gateway.session_authorities import require_serving
+    require_serving(connection.authority)  # the authority may have retired during the hop
+    return claim
 
 
 async def _persist_timed(authority, params, scope, received):
@@ -115,7 +119,6 @@ async def worker_request(connection, ref, params, *, operation):
     if set(params) != _SCOPE | extra:
         raise AuthorityRefusal('invalid_params')
     claim = await checked_claim(connection, ref, params, verify=operation != 'register')
-    require_serving(connection.authority)  # the authority may have retired during the off-loop claim
     authority = connection.authority
     if operation == 'register':
         authority._require_admission_open()

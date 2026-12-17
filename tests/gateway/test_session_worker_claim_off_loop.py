@@ -87,6 +87,26 @@ def test_a_stalled_claim_read_leaves_the_owner_loop_running(monkeypatch, live_wo
     assert seen['verify_thread'] != loop_thread
 
 
+@pytest.mark.parametrize('operation', ['transcript.append', 'delegation.dispatch', 'child.reserve'])
+def test_retirement_during_the_claim_hop_refuses_before_writing(monkeypatch, live_worker, operation):
+    release, _seen = _stall_store(monkeypatch)
+    release.set()
+    workers = session_worker.authority_persistence(None).worker_executions
+    workers.verify_claim = lambda **kwargs: None
+    calls = []
+
+    def require_serving(authority):
+        calls.append(authority)
+        if len(calls) > 1:  # serving at dispatch, retired once the off-loop claim returns
+            raise AuthorityRefusal('runtime_retired')
+    monkeypatch.setattr('gateway.session_authorities.require_serving', require_serving)
+    pid, birth = live_worker
+    with pytest.raises(AuthorityRefusal) as refused:
+        asyncio.run(session_worker.worker_request(_connection(), SimpleNamespace(session_id='s'),
+                                                  _params(pid, birth, operation), operation='persist'))
+    assert refused.value.reason == 'runtime_retired' and len(calls) == 2
+
+
 def test_the_finish_wake_resolves_its_owner_off_the_loop(monkeypatch, live_worker):
     """execution.finish wakes the parked FIFO; its logical-owner lookup reads state.db too."""
     release, seen = _stall_store(monkeypatch)
