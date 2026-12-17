@@ -25,6 +25,16 @@ def isolated_machine_home(request, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # Belt and braces for the install-state collector's gio trash: this home, never the user's.
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local" / "share"))
+
+
+@pytest.fixture(autouse=True)
+def install_states_are_deleted_not_trashed(monkeypatch):
+    """Whether gio is on PATH must not change what a collector test sees; trash tests opt in."""
+    from pm import install_states
+
+    monkeypatch.setattr(install_states, "_trash_command", lambda: None)
 
 
 @pytest.fixture
