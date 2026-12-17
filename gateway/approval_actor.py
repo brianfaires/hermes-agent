@@ -131,13 +131,14 @@ def runner_answer_policy(source: Any):
 def answerable_request_ids(session_key: str, actor_id: Any, *, admin_ids: Any = (),
                            request_id: Optional[str] = None, resolve_all: bool = False,
                            extra: Any = None, choice: Optional[str] = None,
-                           admitted: bool = True) -> tuple[list[str], Optional[str]]:
+                           admitted: bool = True, sender_is_bot: bool = False) -> tuple[list[str], Optional[str]]:
     """The pending approvals ``resolve_gateway_approval`` would select (the one matching
     *request_id*, every one with *resolve_all*, else the oldest) and whether *actor_id* may
     answer them: ``(request_ids, None)``, or ``([], requester_name)`` for the first selected one
     they may not. Only the selected entries are checked, so another requester's queued approval
     never blocks this one. Resolving the returned ids (not "the oldest" again) keeps a refused
-    entry that became the oldest in between from being answered unchecked."""
+    entry that became the oldest in between from being answered unchecked. A bot sender
+    (*sender_is_bot*) never answers a human-only prompt (a locked-skill edit), even as its requester."""
     from approval.gate import list_gateway_approval_authority
 
     pending = list_gateway_approval_authority(session_key)
@@ -147,6 +148,8 @@ def answerable_request_ids(session_key: str, actor_id: Any, *, admin_ids: Any = 
         pending = pending[:1]
     commands = approval_commands(choice)
     for entry in pending:
+        if sender_is_bot and entry.get("human_only"):
+            return [], _NO_REQUESTER
         refused = _refusal(entry, actor_id, admin_ids, extra, commands, admitted)
         if refused is not None:
             return [], refused
