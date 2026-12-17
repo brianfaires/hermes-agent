@@ -31,6 +31,10 @@ just test tests/agent/test_foo.py -k test_x             # same runner; refuses t
 
 `just test-all` is the explicit full-suite form.
 
+For restricted filesystems, set `HERMES_TEST_SCRATCH_ROOT` to an absolute, writable
+base directory outside the test HOME's `.hermes`. The runner creates and sweeps only its
+`hermes-pytest[-uid]` child there; unset keeps the default (`/var/tmp` on POSIX).
+
 - **Flake policy:** a failing FILE is retried once in a fresh subprocess (`--file-retries`;
   `HERMES_TEST_FILE_RETRIES=0` disables); a worker killed by signal or the file timeout is never
   retried (relaunching a runaway doubles the damage). Pass-on-retry is green but printed under `⚠ FLAKY`
