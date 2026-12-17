@@ -88,6 +88,8 @@ async def worker_request(connection, ref, params, *, operation):
         epoch=params['epoch'], **scope, sequence=params['sequence'], operation=params['operation'],
         payload=params['payload'])
     if params['operation'] == 'execution.finish':
-        # Queued input parked behind this worker; nothing else would restart its FIFO.
-        authority.wake_after_worker(params['session_id'])
+        # Queued input parked behind this worker; nothing else would restart its FIFO. The owner
+        # lookup reads state.db (compression lineage), so it runs off the loop like the claim.
+        owner = await authority_persistence(authority).aio.call(authority.logical_owner, params['session_id'])
+        authority.wake_after_worker(params['session_id'], owner=owner)
     return result
