@@ -604,6 +604,26 @@ async def _settle_lost(authority, row, scope, recording):
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
 
 
+def _scope_suffix(session_id, generation):
+    """Unit suffix naming the worker's scope: ``hermes-worker-managed-<session>-g<gen>-<nonce>``."""
+    import re
+    import uuid
+    session = re.sub(r'[^A-Za-z0-9_-]', '_', str(session_id))[:24]
+    return f'managed-{session}-g{generation}-{uuid.uuid4().hex[:8]}'
+
+
+def _popen_in_own_scope(argv, *, unit_suffix, env, **kwargs):
+    """Popen the worker in its own transient user scope under a systemd gateway, outside the
+    gateway service's cgroup: the worker and every tool process it starts (pytest, scripts/check,
+    claude -p) used to load the gateway's cgroup up to MemoryHigh, and the reclaim throttling
+    stalled the owner loop (2026-12-16/17). ``systemd-run --scope`` execs the command, so the handle
+    is still the worker itself (same PID and birth for the hello check). Without a usable scope it
+    spawns exactly as before. Runs on acquire_process's thread (the first call probes systemd)."""
+    from gateway.systemd_scope import load_isolated_gateway_child
+    argv, env = load_isolated_gateway_child(argv, unit_suffix=unit_suffix, env=env)
+    return subprocess.Popen(argv, env=env, **kwargs)
+
+
 async def _spawn_registered_worker(authority, ref, row):
     """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
     interrupted result is already recorded). The generation stays marked spawning until registration."""
@@ -615,7 +635,8 @@ async def _spawn_registered_worker(authority, ref, row):
         from gateway.session_worker_spawn import acquire_process
         from gateway.session_managed_worker_log import worker_log_path
         log_path = worker_log_path(authority.profile_id)
-        process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
+        process = await acquire_process(_popen_in_own_scope, [sys.executable, '-m', 'agent.managed_worker'],
+            unit_suffix=_scope_suffix(ref.session_id, generation),
             cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
     except asyncio.CancelledError:

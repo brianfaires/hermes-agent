@@ -734,10 +734,10 @@ class SessionAuthority:
             from gateway.session_runtime_workers import persist_work_count
             live.task.add_done_callback(lambda task: persist_work_count(self, task))
 
-    def wake_after_worker(self, session_id):
+    def wake_after_worker(self, session_id, owner=None):
         """A worker execution on ``session_id`` (a logical owner or its compression continuation)
-        ended: a drain that parked behind it re-runs. A no-op while a drain is running."""
-        for sid in dict.fromkeys((session_id, self.logical_owner(session_id))):
+        ended: a parked drain re-runs (no-op while one runs). ``owner``: logical_owner, read off-loop."""
+        for sid in dict.fromkeys((session_id, self.logical_owner(session_id) if owner is None else owner)):
             if sid in self.sessions:
                 self._schedule(SessionRef(self.profile_id, sid))
 

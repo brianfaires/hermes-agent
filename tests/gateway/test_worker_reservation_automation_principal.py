@@ -29,7 +29,9 @@ def reserved(tmp_path):
         seed_session(db, 'owned', 'cli')
         epoch = db.runtime.begin_epoch(instance_id='owner')
         authority = SimpleNamespace(persistence=db, epoch=epoch, profile_id=str(tmp_path),
-                                    _require_admission_open=lambda: None, wake_after_worker=lambda session_id: None)
+                                    _require_admission_open=lambda: None,
+                                    wake_after_worker=lambda session_id, owner=None: None,
+                                    logical_owner=lambda session_id: session_id)
         admitted, _ = db.admissions.admit(epoch=epoch, principal_id=AUTOMATION, session_id='owned',
                                           request_id='bot:dm', payload={})
         db.admissions.claim(epoch=epoch, session_id='owned')
