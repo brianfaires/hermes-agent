@@ -1310,6 +1310,7 @@ platform:
     command:
       new:
         description: "Démarrer une nouvelle conversation"
+        arg_prompt: "Premier message facultatif pour la nouvelle conversation"
         followup: "Nouvelle conversation démarrée~"
       reset:
         description: "Réinitialiser votre session Hermes"

@@ -245,6 +245,12 @@ async def _compress_codex_app_server_outcome(
     return ManualCompressionOutcome(t("gateway.compress.codex_incomplete"), "noop")
 
 
+def new_session_prompt(event: MessageEvent) -> str:
+    """Fork: messaging ``/new <prompt>`` starts a fresh session with *prompt* as its first turn;
+    ``/reset <title>`` keeps upstream's titled reset. Empty for a bare ``/new`` and any ``/reset``."""
+    return event.get_command_args().strip() if event.get_command() == "new" else ""
+
+
 class GatewaySessionCommandsMixin:
     """Session-transcript slash commands (/new, /resume, /branch, /title, /save, /undo, /retry, /topic, /compress)."""
 
@@ -330,6 +336,7 @@ class GatewaySessionCommandsMixin:
 
     async def _handle_reset_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /new or /reset command."""
+        prompt = new_session_prompt(event)
         event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         source = event.source
         session_key = self._session_key_for_source(source)
@@ -386,7 +393,7 @@ class GatewaySessionCommandsMixin:
             new_entry = await self.async_session_store.get_or_create_session(source, force_new=True)
             default_header = t("gateway.reset.header_new")
         header = await asyncio.to_thread(self._telegram_topic_new_header, source) or default_header
-        _title_arg = event.get_command_args().strip()
+        _title_arg = "" if prompt else event.get_command_args().strip()
         if _title_arg and self.persistence is not None and new_entry:
             header = await self._reset_titled_header(header, new_entry.session_id, _title_arg)
         # Telegram DM topic lane: rebind (chat_id, thread_id) → session_id so the next message uses
@@ -409,7 +416,30 @@ class GatewaySessionCommandsMixin:
             from gateway.session_authorities import active_authority
             body += t("gateway.reset.paused_left", count=paused_count, discard=discard_command_for(source),
                       session_id=active_authority(self).logical_owner(_old_sid))
-        return EphemeralReply(f"{body}{_tip_line}")
+        reply = EphemeralReply(f"{body}{_tip_line}")
+        if prompt:
+            return await self._run_new_session_prompt(event, reply, prompt)
+        return reply
+
+    async def _run_prompted_new(self, event: MessageEvent) -> Optional[tuple[bool, Optional[str]]]:
+        """Fork: run ``/new <prompt>`` now → ``(True, reply)``, the reply None when the first turn
+        streamed it; None for a bare ``/new`` or any ``/reset``, which ask first. A typed first
+        prompt is the confirmation, so held input is dropped as a confirmed ``/new`` drops it."""
+        if not new_session_prompt(event):
+            return None
+        self._hm_drop_held_input(event)
+        return True, await self._handle_reset_command(event)
+
+    async def _run_new_session_prompt(self, event: MessageEvent, banner: EphemeralReply, prompt: str):
+        """Fork: send the reset banner, then run *prompt* as the first turn of the new session. Like the
+        /retry re-send, the turn is the command event's own, on its authenticated source and callback."""
+        await self._send_command_ack(event.source, banner, "/new")
+        from gateway.session_ingress_context import carry_callback
+        turn = MessageEvent(
+            text=prompt, message_type=MessageType.TEXT, source=event.source,
+            raw_message=event.raw_message, channel_prompt=event.channel_prompt)
+        carry_callback(event, turn)
+        return await self._handle_message(turn)
 
     async def _reset_titled_header(self, header: str, session_id: str, title_arg: str) -> str:
         """``/new <title>``: titled header on success, else the header plus a rejection note."""

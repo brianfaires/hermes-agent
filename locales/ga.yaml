@@ -1115,6 +1115,7 @@ platform:
     command:
       new:
         description: "Tosaigh comhrá nua"
+        arg_prompt: "Céad teachtaireacht roghnach don chomhrá nua"
         followup: "Comhrá nua tosaithe~"
       reset:
         description: "Athshocraigh do sheisiún Hermes"
