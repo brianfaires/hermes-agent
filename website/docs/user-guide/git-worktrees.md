@@ -304,13 +304,23 @@ Task status or age alone never authorizes lifecycle retirement.
 
 When a card closes (completion or archive) and its owner never chose a disposition, the
 checkout defaults to `--physical trash --source retire` only if it holds nothing
-unrecoverable, its branch has landed on both `main` and `origin/main`, and the card never
-gives an instruction about the checkout itself (a negated delete/remove/prune/touch, a bare
-"preserve", or keep/retain/hold/park within a few words of a worktree, checkout or branch).
-Otherwise it stays retained; record an explicit disposition. The default only requests
-retirement: the reconciler re-verifies every gate, retains with
-`owner-preservation-over-default` if the owner card carries such an instruction, and lets
-the default answer only the owner card's own earlier words, never another card's hold.
+unrecoverable, its branch has landed on both `main` and `origin/main`, and the card carries
+no active hold line (below). Otherwise it stays retained, and every later `reconcile` report
+retries the default first, so a checkout whose PR merged after its card closed is still
+retired. The default only requests retirement: the reconciler re-verifies every gate,
+retains with `owner-preservation-over-default` if the owner card carries an active hold, and
+lets the default answer only the owner card's own earlier words, never another card's hold.
+
+Words such as "preserve", "keep" or "don't touch" in card prose are not holds. A hold is one
+line on a card (body, result, comment, run summary or event) naming the object, an owner
+and, optionally, an expiry:
+
+```text
+hold: wt/t_example owner=ops until=2027-01-15 Brian reviews the screenshots first
+```
+
+Without `until=` the hold lapses 24 hours after it was written. With it, the hold lasts
+through that local date. Renew by writing a new line.
 
 All commands below run in a controller/Ops context. A delegated or task-pinned worker
 cannot run cross-board reconciliation or custody CLI commands. Paths are absolute, and
@@ -341,12 +351,11 @@ structured hold with the supplied reason. Source retention and physical retentio
 independent: `--physical trash --source retain` can retire an unused clean checkout while
 keeping its exact feature branch. An active owner or worker still blocks physical removal.
 
-Legacy preservation prose in task bodies, results, comments, run summaries/metadata and
-events remains evidence. A report includes `legacy-prose-hold:DB#TASK:DIGEST` for matching
-hold-bearing prose. Its owner can acknowledge that exact digest using
-`disposition --resolve-legacy-hold DIGEST` with a concrete reason. This neither edits prose
-nor releases another task's hold. New hold-bearing prose invalidates the acknowledgment.
-An owner's explicit trash disposition also answers prose and path mentions from done or
+A report includes `card-hold:DB#TASK:DIGEST` for a card with active hold lines that mentions
+the checkout. Its owner can acknowledge that exact digest using
+`disposition --resolve-legacy-hold DIGEST` with a concrete reason. This neither edits the
+card nor releases another task's hold. A new hold line invalidates the acknowledgment.
+An owner's explicit trash disposition also answers holds and path mentions from done or
 archived cards whose every word predates it (ordered by the owner board's event log;
 across boards, a strictly earlier second). Words written after it retain again, and
 structured holders always block.
@@ -364,7 +373,8 @@ hermes worktree reconcile --repo /repos/project --root /trees \
 ```
 
 Repeat `--root`, `--board-root`, `--board-db` and `--select` as needed. Report mode is the
-default and writes only its requested receipt, outside every candidate. It refuses to
+default. Besides its requested receipt, outside every candidate, it writes only the retried
+closeout default above. It refuses to
 overwrite an existing receipt. It does not fetch, deepen, migrate boards, populate merge
 caches, archive content or expire archives. A fresh filename produces a new report.
 
@@ -397,10 +407,12 @@ The reconciler's own open files (its lifecycle lock) are not consumers. Where th
 hides a process's cwd and files (another user namespace, as under the gateway sandbox, or
 a process with capabilities), world-readable facts bound it: argv naming the checkout
 blocks, and a process in this user's terminal session, or one whose terminal session
-leader is gone, retains as unknown. A daemon leading its own tty-less session or another
-user's console does not block. Residual: a hidden same-UID tty-less process with a live
-session leader (an editor server, a non-pty `ssh host cmd`, a `setsid`/`systemd-run` job)
-is not seen unless its argv names the checkout; run the reconciler outside the sandbox for
+leader is gone, retains as unknown for 24 hours from its start (the default hold expiry; a
+forgotten SSH shell otherwise blocked every candidate for days). A daemon leading its own
+tty-less session or another user's console does not block. Residual: a hidden same-UID
+tty-less process with a live session leader (an editor server, a non-pty `ssh host cmd`, a
+`setsid`/`systemd-run` job), or a terminal process older than 24 hours, is not seen unless
+its argv names the checkout; run the reconciler outside the sandbox for
 full visibility, and weigh this before automating apply. Other unreadable process or
 store state fails closed. Session retention uses authoritative cwd
 bindings and the native maintenance predicates: history in a bound interactive session

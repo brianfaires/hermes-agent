@@ -19,8 +19,10 @@ import os
 import re
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from hermes_platform.resolver import locate_command
@@ -290,16 +292,18 @@ def _merge_gives_back(repo: str | Path, into: str, tip: str, expected: str) -> b
 SHIPPED_DEFAULT_REASON = ("Default at card close: clean checkout, branch landed on main and origin/main; "
                           "trash checkout and retire branch (reconciler re-verifies every gate)")
 
-# An instruction about the checkout itself stops the closeout default: a negated removal verb,
-# a bare "preserve", or a keep/retain/hold/park word within a few words of a worktree,
-# checkout or branch (paths under hermes-worktrees/ included). Scope boilerplate such as
-# "Keep it small; retain nothing beyond scope" names no checkout. A false match only keeps one.
-_OBJECT = r"(worktrees?|checkouts?|branch(es)?)"
-_KEEP = r"(keep\w*|kept|retain\w*|hold\w*|held|park\w*|preserv\w*)"
-_PRESERVATION = re.compile(
-    rf"\b(do\s+not|don'?t|never)\s+(delete|remove|trash|clean|prune|retire|touch)\b|\bpreserv(e|ed|es|ing)\b"
-    rf"|\b{_KEEP}\b(\W+\w+){{0,4}}?\W+{_OBJECT}\b|\b{_OBJECT}\b(\W+\w+){{0,4}}?\W+{_KEEP}\b",
-    re.IGNORECASE)
+# Retention policy (t_8c3d3275): "preserve", "keep" or "don't touch" in card prose is not a
+# hold. Free-text matching held 6 of 13 recent cards on incidental phrases ("preserving all
+# 13 assertions") and nothing ever expired. A hold is one structured line on a card naming
+# the object, its owner and an expiry:
+#     hold: <object> owner=<owner> [until=YYYY-MM-DD] [reason...]
+# Without ``until`` it lapses DEFAULT_HOLD_SECONDS after the text was written (ORG's default
+# 24h hold expiry); ``until`` holds through that local date. Renewing means writing a new line.
+_HOLD = re.compile(
+    r"^[ \t>*-]*hold:[ \t]*(?P<object>\S+)[ \t]+owner=(?P<owner>[\w.@-]+)"
+    r"(?:[ \t]+(?:until|expires?)=(?P<until>\d{4}-\d{2}-\d{2}))?(?![^\s])[^\n]*",
+    re.IGNORECASE | re.MULTILINE)
+DEFAULT_HOLD_SECONDS = 24 * 3600
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
@@ -326,13 +330,39 @@ def _prose(value) -> str:
     return "\n".join(leaves).replace("\u2019", "'")
 
 
-def explicit_preservation(task: dict, related: list[dict]) -> bool:
-    texts = [str(task.get(key) or "") for key in ("body", "result")]
+def _card_texts(task: dict, related: list[dict]) -> list[tuple[str, float | None]]:
+    """Every stored card text a hold may live in, with when it was written."""
+    written = task.get("created_at")
+    texts = [(str(task.get(key) or ""), written) for key in ("body", "result")]
     for row in related:
-        texts.extend(str(row.get(key) or "") for key in ("body", "summary", "metadata"))
+        when = row.get("created_at") or row.get("started_at") or written
+        texts.extend((str(row.get(key) or ""), when) for key in ("body", "summary", "metadata"))
         if not str(row.get("kind", "")).startswith("checkout_"):
-            texts.append(str(row.get("payload") or ""))
-    return any(_PRESERVATION.search(_prose(text)) for text in texts)
+            texts.append((str(row.get("payload") or ""), when))
+    return texts
+
+
+def active_holds(task: dict, related: list[dict], *, now: float | None = None) -> list[str]:
+    """Unexpired structured hold lines on a card (see ``_HOLD``); prose never counts."""
+    now = time.time() if now is None else now
+    held = set()
+    for text, written in _card_texts(task, related):
+        for match in _HOLD.finditer(_prose(text)):
+            try:
+                until = date.fromisoformat(match["until"]) if match["until"] else None
+            except ValueError:
+                until = None  # an impossible date falls back to the default expiry
+            if until is not None:
+                active = until >= datetime.fromtimestamp(now, tz=UTC).astimezone().date()
+            else:
+                active = written is None or now < float(written) + DEFAULT_HOLD_SECONDS
+            if active:
+                held.add(match.group(0).strip())
+    return sorted(held)
+
+
+def explicit_preservation(task: dict, related: list[dict]) -> bool:
+    return bool(active_holds(task, related))
 
 
 def lifecycle_common(repo: str | Path) -> Path:
@@ -410,14 +440,8 @@ def protect_checkout_registration(record: Checkout) -> str:
 
 
 def legacy_hold_fingerprint(task: dict, related: list[dict]) -> str:
-    """Fingerprint exact preservation prose; acknowledgment never edits the original evidence."""
-    texts = [str(task.get(key) or "") for key in ("body", "result")]
-    for row in related:
-        texts.extend(str(row.get(key) or "") for key in ("body", "summary", "metadata"))
-        if not str(row.get("kind", "")).startswith("checkout_"):
-            texts.append(str(row.get("payload") or ""))
-    pattern = r"\b(hold|retain\w*|preserv\w*|do not (delete|remove)|successor|keep|ownership|parked)\b"
-    held = sorted({text for text in texts if re.search(pattern, text, re.IGNORECASE)})
+    """Fingerprint a card's active hold lines; acknowledgment never edits the original evidence."""
+    held = active_holds(task, related)
     return hashlib.sha256(json.dumps(held, ensure_ascii=True).encode()).hexdigest() if held else ""
 
 

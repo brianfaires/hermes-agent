@@ -140,13 +140,13 @@ def test_legacy_event_hold_survives_structured_disposition(inventory, tmp_path, 
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
     task = kb.create_task(conn, title="legacy event owner", initial_status="blocked")
     inventory = (repo, trees, checkout, conn, task)
-    assert kb.block_task(conn, task, kind="needs_input", reason="Preserve checkout for independent review")
+    assert kb.block_task(conn, task, kind="needs_input", reason="hold: checkout owner=ops until=2999-12-31 independent review")
     assert kb.unblock_task(conn, task)
     request_retirement(inventory)
     report = saved_report(inventory, tmp_path / "held.json", capsys)
     target = next(t for t in report["targets"] if t["path"] == str(checkout))
     assert target["action"] == "retain"
-    assert any(r.startswith("legacy-prose-hold:") for r in target["reasons"])
+    assert any(r.startswith("card-hold:") for r in target["reasons"])
 
 
 @pytest.mark.parametrize("change,reason", [
@@ -294,18 +294,18 @@ def test_legacy_hold_requires_exact_explicit_acknowledgment(inventory, tmp_path,
     from hermes_cli.kanban_db_workspace import get_checkout, set_checkout_disposition
     _repo, _trees, checkout, conn, task = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
-    kb.add_comment(conn, task, "fixture", "Preserve checkout until review")
+    kb.add_comment(conn, task, "fixture", "hold: checkout owner=ops until=2999-12-31 review")
     request_retirement(inventory)
     report = saved_report(inventory, tmp_path / "hold-before.json", capsys)
     target = next(t for t in report["targets"] if t["path"] == str(checkout))
-    hold = next(r for r in target["reasons"] if r.startswith("legacy-prose-hold:"))
+    hold = next(r for r in target["reasons"] if r.startswith("card-hold:"))
     record = get_checkout(conn, task)
     set_checkout_disposition(conn, task, expected_revision=record.revision,
                              physical="trash", source="retain", reason="Review evidence released explicitly",
                              resolve_legacy_hold=hold.rsplit(":", 1)[1])
     report = saved_report(inventory, tmp_path / "hold-released.json", capsys)
     assert next(t for t in report["targets"] if t["path"] == str(checkout))["action"] == "trash-checkout"
-    kb.add_comment(conn, task, "fixture", "New hold: preserve for a second review")
+    kb.add_comment(conn, task, "fixture", "hold: checkout owner=ops until=2999-12-31 second review")
     report = saved_report(inventory, tmp_path / "new-hold.json", capsys)
     assert next(t for t in report["targets"] if t["path"] == str(checkout))["action"] == "retain"
 

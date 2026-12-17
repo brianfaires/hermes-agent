@@ -7,6 +7,7 @@ disposition answered, and ended worker sessions. Unsafe variants of each still r
 
 import json
 import os
+import time
 from pathlib import Path
 
 import psutil
@@ -30,8 +31,11 @@ def target_for(report, checkout):
 class HiddenProcess:
     """A process whose cwd, exe and fds the kernel hides, like one in another user namespace."""
 
-    def __init__(self, pid, argv, cwd=None):
-        self.pid, self._argv, self._cwd = pid, argv, cwd
+    def __init__(self, pid, argv, cwd=None, age=60.0):
+        self.pid, self._argv, self._cwd, self._age = pid, argv, cwd, age
+
+    def create_time(self):
+        return time.time() - self._age
 
     def cwd(self):
         if self._cwd is None:
@@ -51,6 +55,8 @@ class HiddenProcess:
 @pytest.mark.parametrize("case,expected", [
     ("daemon", None),
     ("interactive", "unknown-process-state:4242:AccessDenied:interactive"),
+    # A terminal left open past the default hold expiry no longer holds every checkout.
+    ("interactive-stale", None),
     ("argv", "live-process:4242"),
     ("cwd-visible", "live-process:4242"),
     ("stat-unreadable", "unknown-process-state:4242:FileNotFoundError"),
@@ -58,13 +64,14 @@ class HiddenProcess:
 def test_hidden_process_state_is_bounded_by_readable_facts(inventory, tmp_path, monkeypatch, capsys, case, expected):
     checkout = inventory[2]
     argv = ["/usr/bin/daemon", str(checkout / "pkg")] if case == "argv" else ["/usr/bin/daemon", "--session"]
-    process = HiddenProcess(4242, argv, str(checkout / "pkg") if case == "cwd-visible" else None)
+    process = HiddenProcess(4242, argv, str(checkout / "pkg") if case == "cwd-visible" else None,
+                            age=3 * 86400 if case == "interactive-stale" else 60.0)
     monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter([process]))
 
     def tty(pid):
         if case == "stat-unreadable":
             raise FileNotFoundError(f"/proc/{pid}/stat")
-        return case == "interactive"
+        return case.startswith("interactive")
 
     monkeypatch.setattr(worktree_gc, "_interactive", tty)
     request_retirement(inventory)
@@ -168,15 +175,15 @@ def test_finished_card_holds_yield_to_the_owners_later_disposition(inventory, tm
     repo, _trees, checkout, conn, owner = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
     audit = kb.create_task(conn, title="Cleanup audit")
-    kb.add_comment(conn, audit, "fixture", f"Retain {checkout} until its feature ships")
+    kb.add_comment(conn, audit, "fixture", f"hold: {checkout} owner=ops until=2999-12-31 until its feature ships")
     assert kb.complete_task(conn, audit, result="Audit done", fire_lifecycle_hook=False)
-    kb.add_comment(conn, owner, "fixture", "Keep the checkout until review finishes")
+    kb.add_comment(conn, owner, "fixture", "hold: checkout owner=ops until=2999-12-31 review finishes")
     record = adopt_checkout(conn, owner, checkout)
     (checkout / "work.txt").write_text("unlanded\n")  # stops the completion default disposition
     assert kb.complete_task(conn, owner, result="Shipped", fire_lifecycle_hook=False)
     (checkout / "work.txt").unlink()
     held = target_for(saved_report(inventory, tmp_path / "held.json", capsys), checkout)
-    assert any(r.startswith("legacy-prose-hold:") and owner in r for r in held["reasons"])
+    assert any(r.startswith("card-hold:") and owner in r for r in held["reasons"])
     assert not any(audit in r for r in held["reasons"])  # a finished card's words never hold
 
     set_checkout_disposition(conn, owner, expected_revision=get_checkout(conn, owner).revision,
@@ -185,7 +192,7 @@ def test_finished_card_holds_yield_to_the_owners_later_disposition(inventory, tm
     assert released["action"] == "trash-checkout", released["reasons"]
 
     # A finished card never resumes, so its later words no longer hold; a working one still does.
-    kb.add_comment(conn, audit, "fixture", f"Preserve {checkout} for a second audit")
+    kb.add_comment(conn, audit, "fixture", f"hold: {checkout} owner=ops until=2999-12-31 second audit")
     finished = target_for(saved_report(inventory, tmp_path / "finished.json", capsys), checkout)
     assert finished["action"] == "trash-checkout", finished["reasons"]
     second = kb.create_task(conn, title="Second audit", body=f"Preserve {checkout} for a second audit")
@@ -280,7 +287,7 @@ def test_ended_worker_sessions_do_not_bind_the_checkout(inventory, tmp_path, mon
     assert target["action"] == ("retain" if bound else "trash-checkout")
 
 
-@pytest.mark.parametrize("state", ["shipped", "dirty", "unlanded", "explicit-retain", "preserve"])
+@pytest.mark.parametrize("state", ["shipped", "prose", "dirty", "unlanded", "explicit-retain", "preserve"])
 def test_completion_defaults_shipped_clean_checkout_to_retirement(inventory, tmp_path, monkeypatch, capsys, state):
     repo, _trees, checkout, conn, task = inventory
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
@@ -293,10 +300,12 @@ def test_completion_defaults_shipped_clean_checkout_to_retirement(inventory, tmp
                                           source="retain", reason="Owner keeps it for a follow-up")
     kb.add_comment(conn, task, "fixture", "Keep it small; retain nothing beyond scope")
     if state == "preserve":
-        kb.add_comment(conn, task, "fixture", "Do not delete this worktree; Brian wants to inspect it")
+        kb.add_comment(conn, task, "fixture", "hold: checkout owner=ops until=2999-12-31 Brian wants to inspect it")
+    if state == "prose":  # retention policy: card prose is not a hold
+        kb.add_comment(conn, task, "fixture", "Do not delete this worktree; preserve it for review")
     assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
     after = get_checkout(conn, task)
-    if state != "shipped":
+    if state not in ("shipped", "prose"):
         assert (after.physical, after.source) == ("retain", "retain")
         assert after.revision == record.revision
         return
@@ -340,7 +349,7 @@ def test_a_default_mark_never_overrides_the_owners_own_preservation(inventory, t
     monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
     land(repo, checkout, "squash")
     record = adopt_checkout(conn, task, checkout)
-    kb.add_comment(conn, task, "fixture", "Don\u2019t delete it yet")
+    kb.add_comment(conn, task, "fixture", "hold: checkout owner=ops until=2999-12-31 not yet")
     set_checkout_disposition(conn, task, expected_revision=record.revision, physical="trash",
                              source="retire", reason=SHIPPED_DEFAULT_REASON)
     assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
@@ -403,21 +412,36 @@ def test_conflicted_merge_never_counts_as_landed(tmp_path, case):
 
 
 @pytest.mark.parametrize("text,preserves", [
-    ("Keep this worktree until Brian reviews the screenshots", True),
-    ("Preservation: keep checkout", True),
-    ("retain the checkout for the successor card", True),
-    ("Don\u2019t delete it yet", True),
-    (json.dumps({"note": "Do not\ndelete this"}), True),
-    ("Keep it small; retain nothing beyond scope", False),
-    ("Keep both worktrees until review", True),
-    ("keep /home/brian/hermes-worktrees/foo for now", True),
-    ("dont delete", True),
-    ("please preserve it until review", True),
-    ("Shipped; removal left to custody reconcile", False),
+    # Retention policy: prose is never a hold, however it is phrased.
+    ("Keep this worktree until Brian reviews the screenshots", False),
+    ("Preservation: keep checkout", False),
+    ("Don\u2019t delete it yet", False),
+    (json.dumps({"note": "Do not\ndelete this"}), False),
+    ("preserving all 13 assertions", False),
+    ("New hold: preserve for a second review", False),
+    ("hold: wt/t_1 owner=ops", False),  # no expiry: lapses 24h after it was written
+    # A structured line names the object, owner and expiry.
+    ("hold: wt/t_1 owner=ops until=2999-12-31 Brian reviews the screenshots", True),
+    ("Notes first.\n- HOLD: /home/brian/hermes-worktrees/foo owner=ang until=2999-01-01", True),
+    (json.dumps({"note": "hold: checkout owner=ops expires=2999-01-01"}), True),
+    ("hold: wt/t_1 owner=ops until=2000-01-01", False),  # expired
+    ("hold: wt/t_1 until=2999-12-31", False),  # no owner
+    ("We put a hold: owner=ops until=2999-12-31 on it", False),  # not a hold line
 ])
-def test_closeout_default_recognises_instructions_about_the_checkout(text, preserves):
+def test_only_unexpired_structured_hold_lines_hold(text, preserves):
     from hermes_cli.worktree_registry import explicit_preservation
-    assert explicit_preservation({"body": ""}, [{"kind": "note", "payload": text}]) is preserves
+    long_ago = 1_000_000_000
+    assert explicit_preservation({"body": "", "created_at": long_ago},
+                                 [{"kind": "note", "payload": text, "created_at": long_ago}]) is preserves
+
+
+def test_a_hold_without_expiry_lapses_after_a_day():
+    from hermes_cli.worktree_registry import DEFAULT_HOLD_SECONDS, active_holds
+    written = 1_800_000_000
+    row = [{"kind": "comment", "body": "hold: checkout owner=ops waiting on review", "created_at": written}]
+    assert active_holds({"body": ""}, row, now=written + DEFAULT_HOLD_SECONDS - 1) == [
+        "hold: checkout owner=ops waiting on review"]
+    assert active_holds({"body": ""}, row, now=written + DEFAULT_HOLD_SECONDS) == []
 
 
 def test_content_only_a_merge_commit_carries_is_not_landed(tmp_path):
@@ -445,3 +469,71 @@ def test_content_only_a_merge_commit_carries_is_not_landed(tmp_path):
     git(repo, "cherry-pick", "side", "feature~1")
     assert all(line.startswith("- ") for line in git(repo, "cherry", "main", "feature").splitlines())
     assert source_landed(repo, git(repo, "rev-parse", "feature"), "refs/heads/main") is False
+
+
+def test_stale_terminal_naming_a_checkout_still_retains(inventory, tmp_path, monkeypatch, capsys):
+    checkout = inventory[2]
+    process = HiddenProcess(4242, ["nano", str(checkout / "notes.md")], age=3 * 86400)
+    monkeypatch.setattr(worktree_gc.psutil, "process_iter", lambda: iter([process]))
+    monkeypatch.setattr(worktree_gc, "_interactive", lambda pid: True)
+    request_retirement(inventory)
+    target = target_for(saved_report(inventory, tmp_path / "named.json", capsys), checkout)
+    assert "live-process:4242" in target["reasons"]
+    assert target["action"] == "retain"
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_report_retries_the_closeout_default_once_the_doubt_clears(inventory, tmp_path, monkeypatch, capsys, held):
+    """The default ran once at card close and gave up on a scratch file; nothing retried it,
+    so the checkout stayed forever. Each report now retries it; an active hold still wins."""
+    from hermes_cli.worktree_registry import SHIPPED_DEFAULT_REASON
+    repo, _trees, checkout, conn, task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    land(repo, checkout, "squash")
+    adopt_checkout(conn, task, checkout)
+    (checkout / "scratch.txt").write_text("left over\n")
+    if held:
+        kb.add_comment(conn, task, "fixture", "hold: checkout owner=ops until=2999-12-31 review first")
+    assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
+    assert get_checkout(conn, task).physical == "retain"
+    (checkout / "scratch.txt").unlink()
+    receipt = tmp_path / "retry.json"
+    report = saved_report(inventory, receipt, capsys)
+    after = get_checkout(conn, task)
+    if held:
+        assert (after.physical, after.source) == ("retain", "retain")
+        assert target_for(report, checkout)["action"] == "retain"
+        return
+    assert (after.physical, after.source, after.reason) == ("trash", "retire", SHIPPED_DEFAULT_REASON)
+    assert target_for(report, checkout)["action"] == "trash-checkout", target_for(report, checkout)["reasons"]
+    assert apply_saved(inventory, receipt, report) == 0
+    assert not checkout.exists()
+
+
+def test_report_never_retries_the_default_for_an_open_card(inventory, tmp_path, monkeypatch, capsys):
+    repo, _trees, checkout, conn, task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    land(repo, checkout, "squash")
+    adopt_checkout(conn, task, checkout)
+    saved_report(inventory, tmp_path / "open.json", capsys)
+    assert get_checkout(conn, task).physical == "retain"
+
+
+@pytest.mark.parametrize("branch,eligible", [
+    ("feat/feature", True), ("fix/feature", True), ("perf/feature", True), ("dev/feature", False)])
+def test_delivery_pr_branch_prefixes_are_retirable(inventory, tmp_path, monkeypatch, capsys, branch, eligible):
+    repo, _trees, checkout, _conn, _task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    land(repo, checkout, "squash")
+    git(checkout, "branch", "-m", branch)
+    request_retirement(inventory, source="retire")
+    receipt = tmp_path / "prefix.json"
+    report = saved_report(inventory, receipt, capsys)
+    target = target_for(report, checkout)
+    assert ("not-eligible-feature-ref" not in target["reasons"]) == eligible
+    if not eligible:
+        assert target["action"] == "retain"
+        return
+    assert target["action"] == "trash-checkout", target["reasons"]
+    assert apply_saved(inventory, receipt, report) == 0
+    assert branch not in git(repo, "branch", "--format=%(refname:short)").splitlines()

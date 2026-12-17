@@ -33,8 +33,8 @@ from agent.delegation_context import explicit_board_intent_is_pinned, kanban_pat
 from hermes_cli.sqlite_safe_read import connect_tracked
 
 from hermes_cli.worktree_registry import (
-    SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation, filesystem_identity,
-    lifecycle_common,
+    DEFAULT_HOLD_SECONDS, SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation,
+    filesystem_identity, lifecycle_common,
     lifecycle_git, lifecycle_lock, observe_checkout, save_checkout_records, legacy_hold_fingerprint, lifecycle_blocker,
     source_landed, unrecoverable_content,
 )
@@ -855,7 +855,7 @@ def _board_reasons(record: Checkout, boards: list[dict]) -> list[str]:
                 reasons.append(f"active-former-owner:{label}")
             digest = legacy_hold_fingerprint(task, related)
             if digest and not superseded and dict(record.legacy_releases).get(label) != digest:
-                reasons.append(f"legacy-prose-hold:{label}:{digest}")
+                reasons.append(f"card-hold:{label}:{digest}")
     if not owner_seen:
         reasons.append("owner-task-missing")
     return reasons
@@ -899,12 +899,17 @@ def _strict_checkout_reasons(record: Checkout, registration: dict) -> list[str]:
     return reasons
 
 
+# Feature-branch namespaces the reconciler may retire once landed. ``feat/``, ``fix/`` and
+# ``perf/`` are the delivery path's PR branches; without them no landed PR branch ever retired.
+_RETIRABLE_PREFIXES = ("wt/", "ang/", "hermes/", "pr-", "feature/", "feat/", "fix/", "perf/")
+
+
 def _source_retirement_reasons(repo: Path, record: Checkout) -> list[str]:
     if record.source != "retire":
         return []
     reasons = []
     short = record.branch.removeprefix("refs/heads/")
-    if not short.startswith(("wt/", "ang/", "hermes/", "pr-", "feature/")):
+    if not short.startswith(_RETIRABLE_PREFIXES):
         reasons.append("not-eligible-feature-ref")
     if record.source_hold:
         reasons.append("source-hold:" + record.source_hold)
@@ -923,6 +928,10 @@ def _source_proof(repo: Path, record: Checkout) -> dict[str, str]:
         return {}
     return {ref: lifecycle_git(repo, "rev-parse", "--verify", ref + "^{commit}").strip()
             for ref in (record.branch, "refs/heads/main", "refs/remotes/origin/main")}
+
+
+# An unreadable terminal process holds candidates no longer than an unstated hold (ORG: 24h).
+_INTERACTIVE_HOLD_SECONDS = DEFAULT_HOLD_SECONDS
 
 
 def _interactive(pid: int) -> bool:
@@ -969,10 +978,16 @@ def _opaque_process_hits(process: psutil.Process, paths: list[str], error: Excep
     leader is alive (an editor or VS Code server, a non-pty ``ssh host cmd``, a ``setsid`` or
     ``systemd-run`` job) is not seen unless its argv names the checkout. Kanban, session, job
     and install bindings cover agent use, and Trash keeps such a miss recoverable.
+
+    An unreadable terminal process is an implicit hold on every candidate, so it lapses like
+    any hold without an expiry (ORG default, 24h): one forgotten SSH shell or ``nano`` left
+    open for days retained every checkout and the nightly backstop applied nothing. Past
+    ``_INTERACTIVE_HOLD_SECONDS`` of process age only argv naming a checkout still retains.
     """
     try:
         arguments = process.cmdline()
         interactive = _interactive(process.pid)
+        recent = interactive and time.time() - process.create_time() < _INTERACTIVE_HOLD_SECONDS
     except psutil.NoSuchProcess:
         return {}
     except (psutil.Error, OSError, ValueError, IndexError) as exc:
@@ -981,7 +996,7 @@ def _opaque_process_hits(process: psutil.Process, paths: list[str], error: Excep
     for path in paths:
         if any(path in argument for argument in arguments):
             hits[path] = f"live-process:{process.pid}"
-        elif interactive:
+        elif recent:
             hits[path] = f"unknown-process-state:{process.pid}:{type(error).__name__}:interactive"
     return hits
 
@@ -1260,7 +1275,49 @@ def reconcile_report(scope: ReconcileScope) -> dict:
     return report
 
 
+def retry_shipped_defaults(scope: ReconcileScope) -> list[str]:
+    """Retry the closeout default for finished cards whose checkout still has no disposition.
+
+    The default ran once at card close and kept the registry's retain receipt on any doubt (a
+    PR not merged yet, a probe error, a since-removed hold), and nothing ever asked again, so
+    those checkouts stayed forever (retention policy t_8c3d3275: dispose by default once a
+    card closes). Each reconcile report retries it first, on the owner's existing board. Every gate
+    in ``default_shipped_disposition`` still applies, and the report re-verifies them all.
+    Returns the checkout features that now carry the default.
+    """
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_workspace import default_shipped_disposition, get_checkout
+    if explicit_board_intent_is_pinned():
+        raise PermissionError("Cross-board reconciliation requires a controller context")
+    try:
+        records = checkout_records(lifecycle_common(scope.repo))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Shipped-default retry skipped: %s", exc)
+        return []
+    recorded = []
+    for record in sorted(records.values(), key=lambda r: r.path):
+        db = Path(record.owner.db)
+        if (record.state != "ready" or record.holders or record.source_hold or record.physical_hold
+                or (record.physical, record.source, record.reason) != ("retain", "retain", Checkout.reason)
+                or not db.is_absolute() or db.is_symlink() or not db.is_file()):  # never create a board
+            continue
+        try:
+            with contextlib.closing(connect(db)) as conn:
+                row = conn.execute("SELECT status FROM tasks WHERE id = ?", (record.owner.task_id,)).fetchone()
+                if row is None or row["status"] not in {"done", "archived"}:
+                    continue
+                default_shipped_disposition(conn, record.owner.task_id)
+                after = get_checkout(conn, record.owner.task_id)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            logger.warning("Shipped-default retry for %s failed: %s", record.feature, exc)
+            continue
+        if after is not None and after.reason == SHIPPED_DEFAULT_REASON:
+            recorded.append(record.feature)
+    return recorded
+
+
 def write_reconcile_report(scope: ReconcileScope, receipt: Path) -> dict:
+    retry_shipped_defaults(scope)
     report = reconcile_report(scope)
     destination = receipt.resolve()
     if any(destination.is_relative_to(Path(row["path"])) for row in report["targets"]):
