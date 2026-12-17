@@ -22,7 +22,7 @@ from dataclasses import asdict, replace
 
 from hermes_cli.worktree_registry import (
     SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation, lifecycle_git,
-    lifecycle_lock, observe_checkout, save_checkout_records, protect_checkout_registration,
+    lifecycle_common, lifecycle_lock, observe_checkout, save_checkout_records, protect_checkout_registration,
     legacy_hold_fingerprint, source_landed, unrecoverable_content,
 )
 
@@ -638,6 +638,60 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+def preflight_worktree_path(workspace_path: str, branch_name: Optional[str]) -> None:
+    """Refuse at creation a worktree path the dispatcher could never resolve.
+
+    The creating controller still holds the context to fix the path; a dispatch-time
+    failure lands on a worker that cannot (spawn_failed, then gave_up). Mirrors the
+    branches of ``_resolve_worktree_workspace`` without touching git state."""
+    requested = Path(workspace_path).expanduser()
+    if not requested.is_absolute():
+        raise ValueError(f"worktree path {workspace_path!r} must be absolute")
+    if requested.exists() and _is_linked_worktree_checkout(requested):
+        # Compare as create_task stores it; a detached checkout matches no branch.
+        wanted = (branch_name or "").strip() or None
+        actual = _git_current_branch(requested)
+        if actual and wanted == actual:
+            _refuse_owned_checkout(requested)
+            return
+        if _repo_root_for_worktree_target(requested.parent) is not None:
+            return
+        if not actual:
+            raise ValueError(
+                f"worktree path {requested} is a detached checkout; switch it to a branch "
+                "first, or point workspace_path at its repo root for a fresh worktree"
+            )
+        raise ValueError(
+            f"worktree path {requested} is an existing checkout of branch {actual!r}; "
+            f"pass branch_name={actual!r} to reuse it, or point workspace_path at its "
+            "repo root for a fresh worktree"
+        )
+    repo_root = _git_toplevel(requested) if requested.exists() else None
+    if repo_root is not None and _path_key(requested.resolve(strict=False)) == _path_key(repo_root):
+        return
+    if _repo_root_for_worktree_target(requested.parent) is None:
+        raise ValueError(
+            f"worktree path {workspace_path!r} is not inside a git repo and is not a repo "
+            "root or existing checkout; point it at the repo root, or prepare the checkout first"
+        )
+
+
+def _refuse_owned_checkout(checkout: Path) -> None:
+    """A checkout another task holds in custody can't be reused by a new task: dispatch's
+    ``adopt_checkout`` refuses any record with a different owner. Read-only, no lock."""
+    try:
+        records = checkout_records(lifecycle_common(checkout))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return  # unreadable custody is dispatch's to judge; don't refuse on a guess
+    resolved = str(checkout.resolve())
+    record = records.get(resolved)
+    if record is not None:
+        raise ValueError(
+            f"worktree path {checkout} is already in another task's custody; transfer or "
+            "share it explicitly, or point workspace_path at its repo root for a fresh worktree"
+        )
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
@@ -869,6 +923,33 @@ def adopt_checkout(conn: sqlite3.Connection, task_id: str, path: Path | str, *,
         records[ready.path] = ready
         save_checkout_records(common, records)
     return ready
+
+
+def adopt_task_checkout(conn: sqlite3.Connection, task_id: str, path: Path | str, *,
+                        expected_run_id: int | None = None) -> Checkout:
+    """Bind an existing linked checkout to a worktree task: custody, then its path and branch.
+
+    For a task whose worker could not start on its own path (not a repo, branch ownership
+    conflict): the next dispatch reuses this checkout because path and branch now agree.
+    Refuses a live-claimed task and a checkout another task owns (``adopt_checkout``). Passing
+    ``expected_run_id`` skips the live-claim refusal: only that run's own worker may pass it."""
+    task = _kb.get_task(conn, task_id)
+    if task is None:
+        raise ValueError(f"Unknown task {task_id}")
+    if task.workspace_kind != "worktree":
+        raise ValueError("only a worktree task can adopt a checkout")
+    checkout = Path(path).expanduser()
+    # A subdirectory of a checkout also reads as linked; custody needs the checkout root.
+    if not (checkout.is_absolute() and checkout.exists() and _is_linked_worktree_checkout(checkout)
+            and _path_key(_git_toplevel(checkout)) == _path_key(checkout.resolve())):
+        raise ValueError("path must be an existing linked git checkout (absolute)")
+    if not _git_current_branch(checkout):
+        raise ValueError("checkout has no current branch; switch it to a branch first")
+    record = adopt_checkout(conn, task_id, checkout, expected_run_id=expected_run_id)
+    set_workspace_path(conn, task_id, record.path)
+    # The branch custody observed, not a second read that a concurrent switch could move.
+    set_branch_name(conn, task_id, record.branch.removeprefix("refs/heads/"))
+    return record
 
 
 def set_checkout_disposition(
