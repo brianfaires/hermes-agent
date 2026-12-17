@@ -33,6 +33,15 @@ def _pcm(seconds: float) -> bytes:
 # ── the ledger ────────────────────────────────────────────────────────────────────────────────
 
 class TestLedger:
+    def test_two_people_in_one_call_never_read_each_other(self):
+        ledger = VoiceDeliveryLedger()
+        ledger.record(1, "555", PROGRESS, DROPPED, "for alice", speaker="alice")
+        ledger.record(1, "555", REPLY, CUT, speaker="bob", heard_seconds=2, total_seconds=8)
+        alice = ledger.take(1, "555", "alice")
+        assert "for alice" in alice and "previous reply" not in alice
+        assert ledger.take(1, "555", "alice") is None
+        assert "previous reply" in ledger.take(1, "555", "bob")
+
     def test_each_status_reaches_the_reader_exactly_once_and_is_labeled(self):
         ledger = VoiceDeliveryLedger()
         ledger.record(1, "555", PROGRESS, SPOKEN, "Checking the logs.")
@@ -77,8 +86,8 @@ class TestLedger:
         ledger = VoiceDeliveryLedger()
         ledger.record(1, "555", PROGRESS, DROPPED, "for 555")
         ledger.record(2, "777", PROGRESS, DROPPED, "for 777 on another call")
-        assert ledger.take(1, "999") is None  # a rebound call: 555's entry is discarded, not shown
-        assert ledger.take(1, "555") is None
+        assert ledger.take(1, "999") is None  # a rebound call never sees 555's entry...
+        assert "for 555" in ledger.take(1, "555")  # ...which stays for 555's own turn
         ledger.clear(2)  # the call ended
         assert ledger.take(2, "777") is None
         assert ledger.take(None, "555") is None and ledger.take(1, None) is None
@@ -192,7 +201,7 @@ def _adapter(gid=111, chat="555"):
 
 
 def _speak(adapter, line, **kw):
-    source = SessionSource(platform=Platform.DISCORD, chat_id="555", chat_type="group")
+    source = SessionSource(platform=Platform.DISCORD, chat_id="555", chat_type="group", user_id=kw.pop("user", "42"))
     return voice_progress.speak_progress_line(adapter, source, 111, line, kw.pop("still_current", lambda: True), **kw)
 
 
@@ -217,8 +226,8 @@ class _AnyPcm(dict):
         return _pcm(self.seconds)
 
 
-def _body(adapter):
-    notice = adapter.take_voice_delivery_notice(111, "555")
+def _body(adapter, speaker="42"):
+    notice = adapter.take_voice_delivery_notice(111, "555", speaker)
     assert notice is not None and notice.startswith(NOTICE_HEADER)
     return notice.split("\n", 1)[1]
 
@@ -287,7 +296,9 @@ class TestAdapterRecordsOutcomes:
         adapter = _adapter()
         decode.pcm = _AnyPcm(0.2)
         with patch("tools.tts_tool.text_to_speech_tool", side_effect=_tts_ok):
-            assert await adapter.play_ack_in_voice(111, "On it.", event="tool_call")
+            assert await adapter.play_ack_in_voice(111, "On it.", event="tool_call", speaker="42")
+        assert adapter.take_voice_delivery_notice(111, "555", "42") is None  # still playing
+        await asyncio.sleep(0.5)
         assert _body(adapter) == '- HEARD in full \u2014 acknowledgement: "On it."'
 
     @pytest.mark.asyncio
@@ -295,14 +306,21 @@ class TestAdapterRecordsOutcomes:
         adapter = _adapter()
         decode.pcm = _AnyPcm(0.2)
         adapter._playback_timeout_for_audio = lambda path: asyncio.sleep(0, result=30.0)
-        assert await asyncio.wait_for(adapter.play_in_voice_channel(111, "reply.mp3"), 5)
+        with adapter.voice_reply_speaker(SimpleNamespace(user_id="42")):
+            assert await asyncio.wait_for(adapter.play_in_voice_channel(111, "reply.mp3"), 5)
         assert _body(adapter) == "- HEARD in full \u2014 your previous reply (the last assistant message)"
         decode.pcm = _AnyPcm(3.0)
-        play = asyncio.ensure_future(adapter.play_in_voice_channel(111, "reply.mp3"))
+
+        async def reply():
+            with adapter.voice_reply_speaker(SimpleNamespace(user_id="42")):
+                return await adapter.play_in_voice_channel(111, "reply.mp3")
+
+        play = asyncio.ensure_future(reply())
         await asyncio.sleep(0.3)
         adapter._voice_mixers[111].streams[-1].abort()  # /stop or barge-in
         assert await asyncio.wait_for(play, 5)
         assert _body(adapter).startswith("- CUT OFF after about 0s of 3s (stopped or interrupted)")
+        assert adapter.take_voice_delivery_notice(111, "555", "someone-else") is None
 
     @pytest.mark.asyncio
     async def test_streamed_reply_heard(self, decode):
@@ -313,9 +331,24 @@ class TestAdapterRecordsOutcomes:
             yield "a"
             yield "b"
 
-        result = await asyncio.wait_for(adapter.play_tts_clips("555", clips()), 5)
+        with adapter.voice_reply_speaker(SimpleNamespace(user_id="42")):
+            result = await asyncio.wait_for(adapter.play_tts_clips("555", clips(), complete=lambda: True), 5)
         assert result.success
         assert "HEARD in full \u2014 your previous reply" in _body(adapter)
+
+    @pytest.mark.asyncio
+    async def test_streamed_reply_whose_producer_gave_up_is_not_heard_in_full(self, decode):
+        adapter = _adapter()
+        decode.pcm = _AnyPcm(0.2)
+
+        async def clips():
+            yield "a"
+
+        with adapter.voice_reply_speaker(SimpleNamespace(user_id="42")):
+            assert (await asyncio.wait_for(adapter.play_tts_clips("555", clips(), complete=lambda: False), 5)).success
+        body = _body(adapter)
+        assert body.startswith("- CUT OFF (a later part could not be synthesized); the rest was not heard")
+        assert "HEARD in full" not in body
 
     @pytest.mark.asyncio
     async def test_leaving_the_call_clears_pending_outcomes(self, decode, tts):
@@ -332,7 +365,8 @@ class TestTextOnly:
         adapter.voice_progress_enabled = lambda gid: True
         adapter.prepare_tts_text = lambda t: t
         ctx = SimpleNamespace(_voice_ack_fired=[False], _voice_ack_guild=[111], _voice_progress_spoken=[0],
-                              _run_still_current=lambda: True, _voice_ack_loop=None, source=SimpleNamespace())
+                              _run_still_current=lambda: True, _voice_ack_loop=None,
+                              source=SimpleNamespace(user_id="42"))
         progress = SimpleNamespace(
             _ctx=ctx, _runner=SimpleNamespace(_delivery_adapter_for=lambda source: adapter),
             _schedule=lambda coro, msg, loop=None: coro.close(), _agent_interrupted=lambda: False,
@@ -372,6 +406,28 @@ class TestModelDelivery:
         assert not _maybe_inject_turn_notice(agent, history)  # once
         assert history[-1]["content"] == tool
 
+    def test_rides_the_tool_result_before_it_is_persisted(self):
+        """Gateway turns persist each tool result as it lands: the notice is added just before."""
+        from agent.context_compressor import _DB_PERSISTED_MARKER
+        from agent.tool_executor import _flush_session_db_after_tool_progress
+        ledger = VoiceDeliveryLedger()
+        ledger.record(111, "555", PROGRESS, CUT, "Reading it.", heard_seconds=1, total_seconds=2, reason="x")
+        flushed = []
+
+        def flush(messages):
+            flushed.append(messages[-1]["content"])
+            messages[-1][_DB_PERSISTED_MARKER] = True
+            return True
+
+        agent = SimpleNamespace(turn_notice_callback=lambda: ledger.take(111, "555"), _interrupt_requested=False,
+                                _flush_messages_to_session_db=flush)
+        history = [{"role": "tool", "tool_call_id": "1", "content": "ok"}]
+        assert _flush_session_db_after_tool_progress(agent, history, stage="test")
+        assert flushed[0].startswith("ok\n\n" + NOTICE_HEADER) and '"Reading it."' in flushed[0]
+        history.append({"role": "tool", "tool_call_id": "2", "content": "next"})
+        _flush_session_db_after_tool_progress(agent, history, stage="test")
+        assert flushed[1] == "next"  # once
+
     def test_no_open_slot_keeps_it_pending(self):
         from agent.context_compressor import _DB_PERSISTED_MARKER
         from agent.turn_iteration_prep import _maybe_inject_turn_notice
@@ -391,11 +447,13 @@ class TestModelDelivery:
     def test_turn_reader_is_bound_to_its_call_and_chat(self):
         from gateway.run_turn_runner import voice_delivery_reader
         adapter = _adapter()
-        adapter.record_voice_delivery(111, REPLY, CUT, heard_seconds=3, total_seconds=20)
+        adapter.record_voice_delivery(111, REPLY, CUT, speaker="42", heard_seconds=3, total_seconds=20)
         runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter)
-        ctx = SimpleNamespace(_voice_ack_guild=[None], source=SimpleNamespace(chat_id="555"))
+        ctx = SimpleNamespace(_voice_ack_guild=[None], source=SimpleNamespace(chat_id="555", user_id="42"))
         assert voice_delivery_reader(ctx, runner) is None  # not a call-bound turn
-        ctx = SimpleNamespace(_voice_ack_guild=[111], source=SimpleNamespace(chat_id="555"))
+        other = SimpleNamespace(_voice_ack_guild=[111], source=SimpleNamespace(chat_id="555", user_id="7"))
+        assert voice_delivery_reader(other, runner)() is None  # another person's session in the call
+        ctx = SimpleNamespace(_voice_ack_guild=[111], source=SimpleNamespace(chat_id="555", user_id="42"))
         read = voice_delivery_reader(ctx, runner)
         notice = read()
         assert "CUT OFF after about 3s of 20s" in notice and "your previous reply" in notice
@@ -405,14 +463,14 @@ class TestModelDelivery:
         from gateway.run_turn_runner import turn_sidecar_notes
         runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter,
                                  _consume_pending_turn_sidecar_notes=lambda key: ["[other note]"])
-        ctx = SimpleNamespace(_voice_ack_guild=[guild], source=SimpleNamespace(chat_id="555"),
+        ctx = SimpleNamespace(_voice_ack_guild=[guild], source=SimpleNamespace(chat_id="555", user_id="42"),
                               session_key="discord:555")
         return turn_sidecar_notes(ctx, runner, agent)
 
     def test_turn_start_puts_pending_outcomes_on_the_user_message_sidecar_once(self):
         from gateway.session_surface import arm_surface_turn
         adapter = _adapter()
-        adapter.record_voice_delivery(111, REPLY, SPOKEN)
+        adapter.record_voice_delivery(111, REPLY, SPOKEN, speaker="42")
         agent = SimpleNamespace(turn_notice_callback=None)
         notes = self._notes(adapter, 111, agent)
         assert notes[0] == "[other note]" and notes[1].startswith(NOTICE_HEADER)

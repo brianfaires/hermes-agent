@@ -242,8 +242,8 @@ def voice_delivery_reader(ctx, runner):
     take = getattr(adapter, "take_voice_delivery_notice", None)
     if not callable(take):
         return None
-    chat_id = ctx.source.chat_id
-    return lambda: take(guild, chat_id)
+    chat_id, speaker = ctx.source.chat_id, getattr(ctx.source, "user_id", None)
+    return lambda: take(guild, chat_id, speaker)
 
 
 def turn_sidecar_notes(ctx, runner, agent) -> list:

@@ -44,6 +44,9 @@ _DISCORD_MARKDOWN_LINK_LABEL_RE = re.compile(r"([\\\[\]])")
 _DISCORD_URL_LABEL_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 
 
+_VOICE_DELIVERY_INIT_LOCK = threading.Lock()
+
+
 def _voice_mixer_module():
     """Sibling ``voice_mixer`` module: flat import (plugin dir on sys.path) else package-relative."""
     try:
@@ -3381,7 +3384,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # How long a started reply may sit silent on a stalled clip synthesis before it ends there.
     STREAMED_TTS_STALL_SECONDS = 12.0
 
-    async def _next_streamed_clip(self, clips: AsyncIterator[str], stream: Any) -> Optional[str]:
+    async def _next_streamed_clip(self, clips: AsyncIterator[str], stream: Any,
+                                  ended: Optional[list] = None) -> Optional[str]:
         """The next clip path, or None: no more clips, the stream ended (call left, ``stop_speech``)
         or it sat silent ``STREAMED_TTS_STALL_SECONDS`` waiting on a stalled synthesis. Watches the
         stream while it waits, so leaving the call never waits out a slow provider request."""
@@ -3406,6 +3410,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 elif time.monotonic() - silent_since > self.STREAMED_TTS_STALL_SECONDS:
                     logger.warning("[%s] Streamed TTS: the next clip stalled for %.0fs; ending the reply there",
                                    self.name, self.STREAMED_TTS_STALL_SECONDS)
+                    if ended is not None:
+                        ended.append("a later part stalled")
                     return None
         finally:
             if not nxt.done():
@@ -3420,14 +3426,17 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             with suppress(Exception):
                 await aclose()
 
-    async def play_tts_clips(self, chat_id: str, clips: AsyncIterator[str]) -> SendResult:
+    async def play_tts_clips(self, chat_id: str, clips: AsyncIterator[str], *,
+                             complete: Optional[Callable[[], bool]] = None) -> SendResult:
         """Speak a reply whose audio arrives as ordered clip files: the first plays as soon as it
         decodes and each later one queues gaplessly behind it on one mixer speech stream. Returns
         once everything queued has played. The clip files stay the caller's to delete; the clip
         source is closed as soon as no more clips will play.
 
         Leaving the call (the mixer closes), a mixer ``stop_speech`` or a stalled clip ends it
-        early; a cancelled caller drops the unplayed rest. ``success`` means a clip played."""
+        early end; a cancelled caller drops the unplayed rest. ``success`` means a clip played.
+        ``complete`` (the producer's word that every clip arrived) tells a reply that played out from
+        one whose producer gave up partway, for the delivery status the model sees."""
         gid = self._streaming_voice_guild(chat_id)
         mixer = (getattr(self, "_voice_mixers", None) or {}).get(gid) if gid is not None else None
         if mixer is None:
@@ -3436,14 +3445,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         decode_to_pcm = _voice_mixer_module().decode_to_pcm
         speech_gain = float(self._voice_fx_cfg.get("speech_gain", 1.0))
         stream, played = None, 0
+        ended: list[str] = []  # why the reply ended before its last clip, when it did
         self._cancel_voice_timeout(gid)
         try:
             await self._yield_voice_progress(gid)
-            while (path := await self._next_streamed_clip(clips, stream)) is not None:
+            while (path := await self._next_streamed_clip(clips, stream, ended)) is not None:
                 pcm = await asyncio.to_thread(decode_to_pcm, path)
                 if not pcm:
                     logger.warning("[%s] Streamed TTS clip did not decode; ending the reply after %d clips",
                                    self.name, played)
+                    ended.append("a later part could not be played")
                     break
                 if stream is None:
                     if self._voice_mixers.get(gid) is not mixer:
@@ -3455,6 +3466,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 elif not stream.append(pcm):
                     break  # stopped or left the call: nothing more will play
                 played += 1
+            if not ended and complete is not None and not complete():
+                ended.append("a later part could not be synthesized")
             await self._close_clip_source(clips)
             if stream is not None:
                 stream.close()
@@ -3472,7 +3485,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if getattr(mixer, "closed", False):
                     logger.info("Streamed speech ended early: the mixer closed (voice left or player stopped; "
                                 "guild=%d)", gid)
-                self._record_reply_delivery(gid, *self._stream_delivery(stream))
+                cut, heard, total = self._stream_delivery(stream)
+                # A producer that gave up partway leaves no full length to compare against.
+                self._record_reply_delivery(gid, cut or bool(ended), heard, total if cut else None,
+                                            reason="stopped or interrupted" if cut else ended[0] if ended else "")
             return SendResult(success=played > 0)
         finally:
             if stream is not None and not stream.done:
@@ -3621,7 +3637,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
                                 event: str = "tool_call", user_turn_count: int | None = None, model: str = "",
-                                report_skips: bool = False) -> bool:
+                                report_skips: bool = False, speaker=None) -> bool:
         """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks.
         ``report_skips`` logs every reason it did not play at WARNING (voice joins); otherwise DEBUG."""
         level = logging.WARNING if report_skips else logging.DEBUG
@@ -3671,14 +3687,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return skip("speech started during synthesis")
             if event == "tool_call" and self.voice_progress_line_playing(guild_id):
                 return skip("a progress line started during synthesis")
-            if mixer.play_speech(
+            if (child := mixer.play_speech(
                 self._lead_silence_bytes() + pcm,
                 gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
-            ) is None and getattr(mixer, "closed", False):
+            )) is None and getattr(mixer, "closed", False):
                 return skip("the voice call closed")
             self._reset_voice_timeout(guild_id)
-            from plugins.platforms.discord.voice_delivery import ACK, SPOKEN
-            self.record_voice_delivery(guild_id, ACK, SPOKEN, phrase)
+            self._watch_ack_delivery(guild_id, child, phrase, speaker)
             return True
         except Exception:
             logger.log(level, "Voice %s ack failed (guild=%s)", event, guild_id, exc_info=True)
@@ -3837,7 +3852,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             ticket.heard = self._stream_delivery(stream)
             if getattr(ticket, "cut_reason", None) is None and getattr(stream, "cut", False):
                 ticket.cut_reason = ("your reply started" if state.get("yield_cut") is stream
-                                     else "the voice call ended")
+                                     else "the voice call ended" if getattr(mixer, "closed", False)
+                                     else "it was stopped")
             if getattr(ticket, "cut_reason", None):
                 ticket.heard = (True, *ticket.heard[1:])
             if state["epoch"] == ticket.epoch and self._voice_mixers.get(gid) is mixer:
@@ -3854,44 +3870,97 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     @staticmethod
     def _stream_delivery(stream: Any) -> tuple[bool, Optional[float], Optional[float]]:
         """``(cut, heard_seconds, total_seconds)`` for a speech stream that ended."""
+        cut = bool(getattr(stream, "cut", False))
         try:
-            total = float(stream.queued_seconds())
-            return bool(stream.cut), max(0.0, total - float(stream.remaining_seconds())), total
+            queued = float(stream.queued_seconds())
+            lead = min(float(getattr(stream, "silent_lead", 0.0) or 0.0), queued)
+            played = queued - float(stream.remaining_seconds())
+            return cut, max(0.0, played - lead), queued - lead  # audible speech, not the gap padding
         except Exception:
-            return bool(getattr(stream, "cut", False)), None, None
+            return cut, None, None
 
     def _voice_delivery_ledger(self):
         ledger = getattr(self, "_voice_delivery", None)
-        if ledger is None:
+        if ledger is None:  # written on the loop and read from the agent thread: create it once
             from plugins.platforms.discord.voice_delivery import VoiceDeliveryLedger
-            ledger = self._voice_delivery = VoiceDeliveryLedger()
+            with _VOICE_DELIVERY_INIT_LOCK:
+                ledger = getattr(self, "_voice_delivery", None)
+                if ledger is None:
+                    ledger = self._voice_delivery = VoiceDeliveryLedger()
         return ledger
 
-    def record_voice_delivery(self, guild_id: int, kind: str, status: str, text: str = "", **detail) -> None:
-        """Note what the call heard of one spoken item (voice_delivery.py), for the call's
-        bound text channel at this moment. Never raises."""
+    def record_voice_delivery(self, guild_id: int, kind: str, status: str, text: str = "", *,
+                              speaker=None, **detail) -> None:
+        """Note what the call heard of one spoken item (voice_delivery.py), for the call's bound
+        text channel at this moment and the person it answered. Never raises."""
         try:
             chat_id = (getattr(self, "_voice_text_channels", None) or {}).get(guild_id)
-            self._voice_delivery_ledger().record(guild_id, chat_id, kind, status, text, **detail)
+            self._voice_delivery_ledger().record(guild_id, chat_id, kind, status, text, speaker=speaker, **detail)
         except Exception:
             logger.debug("[%s] Could not record voice delivery", self.name, exc_info=True)
 
-    def take_voice_delivery_notice(self, guild_id: Optional[int], chat_id) -> Optional[str]:
-        """The call's pending delivery notice for ``chat_id``, once (safe from the agent thread)."""
+    def take_voice_delivery_notice(self, guild_id: Optional[int], chat_id, speaker=None) -> Optional[str]:
+        """This chat's and speaker's pending delivery notice on the call, once (safe from the agent
+        thread)."""
         try:
-            return self._voice_delivery_ledger().take(guild_id, chat_id)
+            return self._voice_delivery_ledger().take(guild_id, chat_id, speaker)
         except Exception:
             logger.debug("[%s] Could not read voice delivery", self.name, exc_info=True)
             return None
 
-    def _record_reply_delivery(self, guild_id: int, cut: bool, heard: Optional[float],
-                               total: Optional[float]) -> None:
-        from plugins.platforms.discord.voice_delivery import CUT, REPLY, SPOKEN
-        if cut:
-            self.record_voice_delivery(guild_id, REPLY, CUT, heard_seconds=heard, total_seconds=total,
-                                       reason="stopped or interrupted")
+    def voice_reply_speaker(self, source: Any):
+        """Context for playing a reply to ``source``: its delivery outcome is kept for that person."""
+        from plugins.platforms.discord.voice_delivery import reply_speaker
+        return reply_speaker(getattr(source, "user_id", None))
+
+    def _record_spoken_outcome(self, guild_id: int, kind: str, text: str, cut: bool, heard: Optional[float],
+                               total: Optional[float], *, reason: str, speaker=None) -> None:
+        """Heard in full, cut off partway, or (stopped before anything audible) dropped."""
+        from plugins.platforms.discord.voice_delivery import CUT, DROPPED, SPOKEN
+        if not cut:
+            self.record_voice_delivery(guild_id, kind, SPOKEN, text, speaker=speaker)
+        elif heard is not None and heard < self.VOICE_DELIVERY_AUDIBLE_SECONDS:
+            self.record_voice_delivery(guild_id, kind, DROPPED, text, speaker=speaker, reason=reason)
         else:
-            self.record_voice_delivery(guild_id, REPLY, SPOKEN)
+            self.record_voice_delivery(guild_id, kind, CUT, text, speaker=speaker, heard_seconds=heard,
+                                       total_seconds=total, reason=reason)
+
+    def _record_reply_delivery(self, guild_id: int, cut: bool, heard: Optional[float],
+                               total: Optional[float], *, reason: str = "stopped or interrupted") -> None:
+        from plugins.platforms.discord.voice_delivery import REPLY, current_reply_speaker
+        self._record_spoken_outcome(guild_id, REPLY, "", cut, heard, total, reason=reason,
+                                    speaker=current_reply_speaker())
+
+    def _watch_ack_delivery(self, guild_id: int, child: Any, phrase: str, speaker) -> None:
+        """Record a played ack once it drains (heard) or is stopped (cut), off the caller's path."""
+        from plugins.platforms.discord.voice_delivery import ACK
+        if not (callable(getattr(child, "heard_seconds", None)) and isinstance(getattr(child, "stopped", None), bool)):
+            self._record_spoken_outcome(guild_id, ACK, phrase, False, None, None, reason="", speaker=speaker)
+            return
+
+        async def watch():
+            try:
+                limit = time.monotonic() + child.total_seconds() + 5.0
+                mixer = self._voice_mixers.get(guild_id)
+                while time.monotonic() < limit:
+                    if child.stopped or child.heard_seconds() >= child.total_seconds() or getattr(mixer, "closed", True):
+                        break
+                    await asyncio.sleep(0.1)
+                lead = min(getattr(child, "silent_lead", 0.0) or 0.0, child.total_seconds())
+                self._record_spoken_outcome(guild_id, ACK, phrase, bool(child.stopped),
+                                            max(0.0, child.heard_seconds() - lead), child.total_seconds() - lead,
+                                            reason="stopped or interrupted", speaker=speaker)
+            except Exception:
+                logger.debug("[%s] Could not record the ack's delivery", self.name, exc_info=True)
+        task = asyncio.ensure_future(watch())
+        tasks = getattr(self, "_voice_delivery_tasks", None)
+        if tasks is None:
+            tasks = self._voice_delivery_tasks = set()
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    # A cut item with less audible speech than this was not heard at all: reported as dropped.
+    VOICE_DELIVERY_AUDIBLE_SECONDS = 0.1
 
     async def _yield_voice_progress(self, guild_id: int) -> None:
         """A reply is about to play in the call: drop progress lines that have not started, and let
@@ -4038,8 +4107,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             break
                         await asyncio.sleep(0.05)
                     if child is not None and hasattr(child, "heard_seconds"):
+                        lead = min(getattr(child, "silent_lead", 0.0) or 0.0, child.total_seconds())
                         self._record_reply_delivery(guild_id, bool(getattr(child, "stopped", False)),
-                                                    child.heard_seconds(), child.total_seconds())
+                                                    max(0.0, child.heard_seconds() - lead),
+                                                    child.total_seconds() - lead)
                     if getattr(mixer, "closed", False):
                         logger.info("Mixer speech playback ended early: the mixer closed "
                                     "(voice left or player stopped; guild=%d)", guild_id)

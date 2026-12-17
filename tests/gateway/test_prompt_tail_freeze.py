@@ -311,7 +311,7 @@ class _AckAdapter:
     def voice_mixer_active(self, guild_id):
         return guild_id in self._voice_text_channels
 
-    async def play_ack_in_voice(self, guild_id, model=""):
+    async def play_ack_in_voice(self, guild_id, model="", **_kw):
         self.acks.append((guild_id, model))
 
 

@@ -12,16 +12,18 @@ apart from the conversation text:
 - otherwise at the start of the next turn, on that turn's user-message sidecar notes (never the
   chat display).
 
-Bounded (``MAX_PENDING`` newest entries, text clipped), deduped, scoped to one call's bound text
-channel (an entry recorded for another channel is never shown and is discarded on read), and
-cleared when the call ends. No model call.
+Bounded (``MAX_PENDING`` newest entries per call, text clipped), deduped, scoped to the call's bound
+text channel and the person the item answered (``speaker``: in a channel with per-user sessions two
+people in one call never read each other's entries), and cleared when the call ends. No model call.
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import threading
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterator, Optional
 
 SPOKEN, CUT, DROPPED, TEXT_ONLY = "spoken", "cut", "dropped", "text_only"
 STATUSES = frozenset({SPOKEN, CUT, DROPPED, TEXT_ONLY})
@@ -39,9 +41,28 @@ NOTICE_HEADER = (
 )
 
 
+# The person a reply being played answers: set around reply playback by the caller that knows the
+# turn's source (``DiscordAdapter.voice_reply_speaker``), read by the adapter's play paths.
+_REPLY_SPEAKER: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("voice_reply_speaker", default=None)
+
+
+@contextlib.contextmanager
+def reply_speaker(user_id) -> Iterator[None]:
+    token = _REPLY_SPEAKER.set(None if user_id is None else str(user_id))
+    try:
+        yield
+    finally:
+        _REPLY_SPEAKER.reset(token)
+
+
+def current_reply_speaker() -> Optional[str]:
+    return _REPLY_SPEAKER.get()
+
+
 @dataclass(frozen=True)
 class Delivery:
     chat_id: str
+    speaker: Optional[str]
     kind: str
     status: str
     text: str = ""
@@ -81,29 +102,32 @@ class VoiceDeliveryLedger:
         self._pending: dict[int, list[Delivery]] = {}
 
     def record(self, guild_id: int, chat_id, kind: str, status: str, text: str = "", *,
-               heard_seconds: Optional[float] = None, total_seconds: Optional[float] = None,
+               speaker=None, heard_seconds: Optional[float] = None, total_seconds: Optional[float] = None,
                reason: str = "") -> None:
         if status not in STATUSES or chat_id is None:
             return
-        entry = Delivery(str(chat_id), kind, status, _clip(text),
+        entry = Delivery(str(chat_id), None if speaker is None else str(speaker), kind, status, _clip(text),
                          None if heard_seconds is None else max(0.0, float(heard_seconds)),
                          None if total_seconds is None else max(0.0, float(total_seconds)), reason)
+        same = (entry.chat_id, entry.speaker, entry.kind, entry.status, entry.text)
         with self._lock:
             pending = [e for e in self._pending.get(guild_id, ())
-                       if (e.chat_id, e.kind, e.status, e.text) != (entry.chat_id, entry.kind, entry.status, entry.text)]
+                       if (e.chat_id, e.speaker, e.kind, e.status, e.text) != same]
             pending.append(entry)
             self._pending[guild_id] = pending[-MAX_PENDING:]
 
-    def take(self, guild_id: Optional[int], chat_id) -> Optional[str]:
-        """The notice for ``chat_id``'s pending entries on this call, once; None when there are none.
-        Entries recorded for another channel are discarded, never shown."""
+    def take(self, guild_id: Optional[int], chat_id, speaker=None) -> Optional[str]:
+        """The notice for the entries this chat and speaker have pending on this call, once; None
+        when there are none. Everyone else's entries stay where they are."""
         if guild_id is None or chat_id is None:
             return None
+        key = (str(chat_id), None if speaker is None else str(speaker))
         with self._lock:
-            pending = self._pending.pop(guild_id, [])
-        mine = [e for e in pending if e.chat_id == str(chat_id)]
-        if not mine:
-            return None
+            pending = self._pending.get(guild_id, [])
+            mine = [e for e in pending if (e.chat_id, e.speaker) == key]
+            if not mine:
+                return None
+            self._pending[guild_id] = [e for e in pending if (e.chat_id, e.speaker) != key]
         return "\n".join([NOTICE_HEADER, *(e.render() for e in mine)])
 
     def clear(self, guild_id: int) -> None:

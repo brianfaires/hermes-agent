@@ -1011,7 +1011,8 @@ class GatewayTurnProgressMixin:
         agent = ctx.agent_holder[0] if ctx.agent_holder else None
         try:
             self._schedule(
-                adapter.play_ack_in_voice(ctx._voice_ack_guild[0], model=getattr(agent, "model", "") or ""),
+                adapter.play_ack_in_voice(ctx._voice_ack_guild[0], model=getattr(agent, "model", "") or "",
+                                          speaker=getattr(ctx.source, "user_id", None)),
                 "voice ack scheduling error", loop=ctx._voice_ack_loop,
             )
         except Exception as err:
@@ -1034,11 +1035,12 @@ class GatewayTurnProgressMixin:
         )
         line = progress_line(adapter, text)
         spoken = ctx._voice_progress_spoken
+        speaker = getattr(ctx.source, "user_id", None)
         if not line:  # too long to be a progress line (or nothing speakable): the chat has it
-            record_text_only(adapter, guild, text, "too long or not speakable as a progress line")
+            record_text_only(adapter, guild, text, "too long or not speakable as a progress line", speaker=speaker)
             return
         if spoken[0] >= MAX_LINES_PER_TURN:
-            record_text_only(adapter, guild, line, "past the spoken-line limit for this turn")
+            record_text_only(adapter, guild, line, "past the spoken-line limit for this turn", speaker=speaker)
             return
         spoken[0] += 1
         ctx._voice_ack_fired[0] = True

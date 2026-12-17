@@ -42,7 +42,7 @@ class MixerChild:
     """One 48 kHz / stereo / s16le PCM stream feeding :class:`VoiceMixer`; ``read_frame``
     yields 20 ms frames, optionally looping, with per-child gain and linear fade-in."""
 
-    __slots__ = ("_fade_done", "_finished", "_pcm", "_pos", "fade_frames", "gain", "loop", "stopped")
+    __slots__ = ("_fade_done", "_finished", "_pcm", "_pos", "fade_frames", "gain", "loop", "silent_lead", "stopped")
 
     def __init__(self, pcm: bytes, *, loop: bool = False, gain: float = 1.0, fade_in_ms: int = 0):
         # Pad to whole frames so looping is seamless and the final partial frame doesn't click.
@@ -52,6 +52,7 @@ class MixerChild:
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._finished = False
         self.stopped = False  # dropped unfinished (``stop_speech``, the mixer closed)
+        self.silent_lead = 0.0  # seconds of silence at the front (gap padding + lead silence)
 
     def heard_seconds(self) -> float:
         """Audio already sent (silence padding included)."""
@@ -98,6 +99,7 @@ class SpeechStream:
         self._clips: deque[bytes] = deque()
         self._head = self._queued = self._fade_done = 0  # offset into _clips[0]; unplayed bytes
         self._pushed = 0  # every byte ever queued
+        self.silent_lead = 0.0  # seconds of silence at the front (gap padding + lead silence)
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._closed = self._aborted = self._finished = False
 
@@ -265,6 +267,11 @@ class VoiceMixer(discord.AudioSource):
         pad = need - (lead - lead % (CHANNELS * SAMPLE_WIDTH))
         return b"\x00" * pad + pcm if pad > 0 else pcm
 
+    @staticmethod
+    def _silent_lead_seconds(pcm: bytes) -> float:
+        head = pcm[:5000 * BYTES_PER_MS]
+        return (len(head) - len(head.lstrip(b"\x00"))) / (BYTES_PER_MS * 1000)
+
     def _mark_speech_ended_locked(self) -> None:
         self._speech_ended_at = self._clock()
 
@@ -280,6 +287,7 @@ class VoiceMixer(discord.AudioSource):
             child = MixerChild(
                 pcm, gain=self._speech_gain if gain is None else float(gain), fade_in_ms=fade_in_ms,
             )
+            child.silent_lead = self._silent_lead_seconds(pcm)
             self._speech.append(child)
             self._speech_active = True
             self._duck_release_left = 0
@@ -301,7 +309,9 @@ class VoiceMixer(discord.AudioSource):
                 return None
             stream = SpeechStream(self, gain=self._speech_gain if gain is None else float(gain),
                                   fade_in_ms=fade_in_ms)
-            stream._push_locked(self._gap_padded_locked(pcm))
+            pcm = self._gap_padded_locked(pcm)
+            stream.silent_lead = self._silent_lead_seconds(pcm)
+            stream._push_locked(pcm)
             self._speech.append(stream)
             self._speech_active = True
             self._duck_release_left = 0

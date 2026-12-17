@@ -21,6 +21,7 @@
     ["Say `/stop` to cut me off.", [], ["Say slash stop to cut me off"]],
     ["Use /voice join, then /new.", ["/voice", "/new"], ["Use slash voice join", "then slash new."]],
     ["Logs are in /home/brian/x.log and ~/.hermes/logs now.", ["slash", "/home", "x.log", "~/.hermes", "brian"], ["Logs are in", "and", "now"]],
-    ["Check /tmp/build then /x2 and /averyveryverylongname here.", ["slash", "/tmp", "build", "/x2", "averyveryverylongname"], ["Check", "then", "and", "here"]]
+    ["Check /tmp/build then /x2 and /averyveryverylongname here.", ["slash", "/tmp", "build", "/x2", "averyveryverylongname"], ["Check", "then", "and", "here"]],
+    ["Notes are in ~/Downloads now.", ["slash", "Downloads", "about", "~"], ["Notes are in", "now"]]
   ]
 }

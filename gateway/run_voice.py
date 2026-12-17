@@ -685,8 +685,10 @@ class GatewayVoiceMixin:
         play = getattr(adapter, "play_in_voice_channel", None)
         is_in_vc = getattr(adapter, "is_in_voice_channel", None)
         if guild_id and callable(play) and callable(is_in_vc) and is_in_vc(guild_id):
-            for path in audio_paths:
-                await play(guild_id, path)
+            from gateway.platforms.base_auto_tts import _reply_speaker
+            with _reply_speaker(adapter, event.source):
+                for path in audio_paths:
+                    await play(guild_id, path)
             return
         if not callable(send_voice := getattr(adapter, "send_voice", None)):
             return
