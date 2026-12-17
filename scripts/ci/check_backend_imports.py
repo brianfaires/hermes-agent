@@ -38,6 +38,10 @@ _OWNERS = ("persistence/", "persistence_assembly.py")
 _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "tests"}
 _ALLOWED: dict[str, str] = {
     "hermes_state_loop_guard.py": "the debug loop guard wraps the backend holder's two choke points",
+    # Fork (W1): offline worktree reconcile reads each named profile's state.db read-only
+    # (mode=ro, query_only, budgeted) with the backend's own tree predicates; the
+    # persistence_assembly doors would hydrate an ambient profile, migrations and secrets.
+    "hermes_cli/worktree_gc.py": "offline worktree reconcile shares the backend's read-only tree predicates",
 }
 _BACKEND_DIR = "persistence/sqlite"
 _HOME_READERS = frozenset({

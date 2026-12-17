@@ -19,9 +19,11 @@ def run_git(
     env: Mapping[str, str] | None,
     timeout: float,
     git: str = "git",
+    errors: str = "replace",
 ) -> subprocess.CompletedProcess[str]:
     """Run ``git *args`` with output captured as UTF-8 text and stdin closed.
 
+    *errors* is the decode error handler (``surrogateescape`` keeps a printed path reusable).
     A non-zero exit is returned, not raised. ``OSError`` (git missing, ``cwd`` gone) and
     ``subprocess.TimeoutExpired`` propagate to the caller.
     """
@@ -32,7 +34,7 @@ def run_git(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors=errors,
         timeout=timeout,
         stdin=subprocess.DEVNULL,
         check=False,

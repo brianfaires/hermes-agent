@@ -45,8 +45,12 @@ def _cprint(text: str) -> None:
 
 def _git(args, cwd, timeout: float = 10, **kwargs):
     """Run ``git *args`` in *cwd* capturing UTF-8 text; raises like ``subprocess.run``."""
-    return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8",  # noqa: PLW1510 -- forwarding wrapper: callers pass subprocess kwargs via **kwargs (check may arrive through it); an explicit check=False would raise TypeError
-                          errors="replace", timeout=timeout, cwd=cwd, **kwargs)
+    from hermes_cli.worktree_registry import legacy_mutation_guard
+    with legacy_mutation_guard(cwd, args) as why:
+        if why:
+            return subprocess.CompletedProcess(args, 1, "", why)
+        return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8",  # noqa: PLW1510 -- forwarding wrapper: callers pass subprocess kwargs via **kwargs (check may arrive through it); an explicit check=False would raise TypeError
+                              errors="replace", timeout=timeout, cwd=cwd, **kwargs)
 
 
 def _git_out(args, cwd, timeout: float = 10, **kwargs) -> Optional[str]:
@@ -1406,6 +1410,12 @@ def _prune_orphaned_branches(repo_root: str, protect: Optional[set] = None,
     if kept:
         logger.debug("Keeping %d orphaned branch(es) holding commits no remote or trunk has", len(kept))
     reapable = [b for b in stale if b not in kept]
+    if reapable:
+        from hermes_cli.worktree_registry import lifecycle_held_branches
+        held = lifecycle_held_branches(repo_root, reapable)
+        if held:
+            logger.debug("Keeping %d orphaned branch(es) under checkout lifecycle custody", len(held))
+        reapable = [b for b in reapable if b not in held]
     git, env = (workspace_git(repo_root) if reapable else None) or (None, None)
     if env is None:
         return
