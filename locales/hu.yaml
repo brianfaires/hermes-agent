@@ -756,6 +756,7 @@ gateway:
     workspace_recreated: "⚠️ Ennek a csevegésnek a worktree-je eltűnt, ezért a Hermes újat hozott létre itt: {path}. A régi nem commitolt módosításai nincsenek benne."
     launch_credentials_unavailable: "⚠️ Ez a csevegés már nem tudja használni azt az API-kulcsot, amellyel elindult{detail}, ezért semmi sem futhat benne. Egy nyitott csevegés soha nem vált magától másik kulcsra, így a /retry ugyanígy hibázik. A /new paranccsal indíts új csevegést a jelenlegi kulcsoddal."
   skills:
+    human_only: "Várakozó skillírást csak ember hagyhat jóvá."
     disabled: "A(z) **{name}** skill telepítve van, de ki van kapcsolva.\nBekapcsolás: `hermes skills config`"
     not_installed: "A(z) **{name}** skill elérhető, de nincs telepítve.\nTelepítés: `hermes skills install {install_name}`"
     disabled_for_platform: "A(z) **{name}** skill ki van kapcsolva ezen a platformon: {platform}.\nBekapcsolás: `hermes skills config`"

@@ -746,6 +746,7 @@ gateway:
     workspace_recreated: "⚠️ 此聊天的 worktree 已不存在，Hermes 已在 {path} 新建了一个。旧 worktree 中未提交的更改不在其中。"
     launch_credentials_unavailable: "⚠️ 此聊天无法再使用它开始时的 API 密钥{detail}，因此无法在其中运行任何内容。打开的聊天不会自行切换到其他密钥，所以 /retry 也会以同样方式失败。请使用 /new 以当前密钥开始新聊天。"
   skills:
+    human_only: "只有真人可以批准暂存的技能写入。"
     disabled: "**{name}** 技能已安装但被禁用。\n启用方式：`hermes skills config`"
     not_installed: "**{name}** 技能可用但尚未安装。\n安装方式：`hermes skills install {install_name}`"
     disabled_for_platform: "**{name}** 技能在 {platform} 上已被禁用。\n启用方式：`hermes skills config`"

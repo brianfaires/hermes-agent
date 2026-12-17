@@ -746,6 +746,7 @@ gateway:
     workspace_recreated: "⚠️ このチャットの worktree が見つからなかったため、Hermes が {path} に新しく作成しました。以前の worktree のコミットされていない変更は含まれていません。"
     launch_credentials_unavailable: "⚠️ このチャットは開始時の API キーをもう使えないため{detail}、このチャットでは何も実行できません。開いているチャットが自動で別のキーに切り替わることはないので、/retry でも同じように失敗します。/new で現在のキーを使う新しいチャットを始めてください。"
   skills:
+    human_only: "ステージされたスキル書き込みを承認できるのは人間だけです。"
     disabled: "**{name}** スキルはインストールされていますが無効です。\n有効化するには: `hermes skills config`"
     not_installed: "**{name}** スキルは利用可能ですがインストールされていません。\nインストールするには: `hermes skills install {install_name}`"
     disabled_for_platform: "**{name}** スキルは {platform} では無効です。\n有効化するには: `hermes skills config`"
