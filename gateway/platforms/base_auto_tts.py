@@ -1,4 +1,5 @@
-"""Post-handler auto-TTS synthesis for ``BasePlatformAdapter`` (voice reply to a voice note).
+"""Post-handler auto-TTS for ``BasePlatformAdapter`` (voice reply to a voice note): synthesis and
+the speak-before-text step every reply sender runs.
 
 Runs after the message handler returned, so the routed profile's secret scope that wrapped the
 turn is gone. Under a multiplexed gateway an unscoped provider read (``GEMINI_BASE_URL``, a plugin
@@ -10,8 +11,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from agent.i18n import t
 from agent.redact_phone_policy import redact_for_chat_egress
@@ -129,3 +131,29 @@ async def report_voice_reply(adapter, source, error: Optional[str]) -> None:
     except Exception as e:
         told.discard(chat_id)
         logger.warning("[%s] voice reply failure notice not delivered: %s", adapter.name, e, exc_info=True)
+
+
+async def speak_reply(adapter, event, session_key: str, generation: Optional[int], response: Any,
+                      extracted, metadata: dict, record_delivery: Callable) -> tuple[bool, bool]:
+    """Synthesize and play a voice-input reply before its text, for every reply sender: the adapter
+    task (``_process_message_background``) and ``session_ingress.deliver_response`` (busy follow-ups,
+    recovered replies sent by ``deliver_settled``, relay consumer replies). The runner skips its own
+    voice reply for voice input on the premise that this runs, so a sender without it leaves the
+    reply silent. ``(synthesized, caption_delivered)``; generated files are removed afterwards."""
+    text_content = extracted.text_content
+    paths, requested_path = [], None
+    if adapter._wants_auto_tts(event, session_key, generation, text_content, extracted.media_files) \
+            and not await voice_ack_played(response):
+        paths, requested_path = await adapter._synthesize_auto_tts(text_content, event.source)
+    caption_delivered = False
+    for index, path in enumerate(paths):
+        try:
+            caption_delivered |= await adapter._play_tts_file(
+                event, text_content, path, index == 0, metadata, record_delivery)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+    if not paths and requested_path is not None:
+        with contextlib.suppress(OSError):
+            os.remove(requested_path)
+    return bool(paths), caption_delivered

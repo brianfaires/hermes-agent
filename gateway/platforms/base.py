@@ -3958,11 +3958,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         from gateway.platforms.base_auto_tts import synthesize_auto_tts
         return await synthesize_auto_tts(self, text_content, source, build_auto_tts_output_path)
 
-    def _wants_auto_tts(self, event: MessageEvent, session_key: str, interrupt_event: asyncio.Event,
+    def _wants_auto_tts(self, event: MessageEvent, session_key: str, generation: Optional[int],
                         text_content: str, media_files: list) -> bool:
         """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts; skipped when streaming
         TTS already delivered audio this turn or the reply carries audio (an image or a file still speaks)."""
-        generation = getattr(interrupt_event, "_hermes_run_generation", None)
         return bool(
             self._should_auto_tts_for_chat(event.source.chat_id) and event.message_type == MessageType.VOICE
             and text_content and not any(os.path.splitext(p)[1].lower() in _AUDIO_EXTS for p, _ in media_files)
@@ -4287,26 +4286,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             else:
                 extracted = await self._extract_response_content(
                     response, event, session_key, is_ephemeral_response=is_ephemeral_response, cleanup=cleanup)
-                text_content, media_files = extracted.text_content, extracted.media_files
+                text_content = extracted.text_content
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
-                _tts_paths, _tts_requested_path = [], None
-                from gateway.platforms.base_auto_tts import voice_ack_played  # a spoken /model's phrase replaces the read
-                if self._wants_auto_tts(event, session_key, interrupt_event, text_content, media_files) and not await voice_ack_played(response):
-                    _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content, event.source)
+                from gateway.platforms.base_auto_tts import speak_reply  # it imports this module
                 # TTS plays before text; generated files are removed afterwards.
-                _tts_caption_delivered = False
-                for _tts_index, _tts_path in enumerate(_tts_paths):
-                    try:
-                        _tts_caption_delivered |= await self._play_tts_file(
-                            event, text_content, _tts_path, _tts_index == 0, _final_thread_metadata,
-                            _record_delivery)
-                    finally:
-                        with contextlib.suppress(OSError):
-                            os.remove(_tts_path)
-                if not _tts_paths and _tts_requested_path is not None:
-                    with contextlib.suppress(OSError):
-                        os.remove(_tts_requested_path)
+                _tts_spoken, _tts_caption_delivered = await speak_reply(
+                    self, event, session_key, generation, response, extracted, _final_thread_metadata,
+                    _record_delivery)
                 # Suspend the typing refresh before the first delivery attempt, not just in
                 # the turn's finally (#117300): if the final send stalls (platform accepted it
                 # but the HTTP ack never returns), control never reaches the finally, and
@@ -4317,7 +4304,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 # turn. No new await on the delivery path (a fire-and-forget stop task was
                 # measured to have no effect).
                 if text_content or extracted.images or extracted.media_files or extracted.local_files \
-                        or _tts_paths or _tts_caption_delivered:
+                        or _tts_spoken or _tts_caption_delivered:
                     self.pause_typing_for_chat(event.source.chat_id)
                 if text_content and not _tts_caption_delivered and not voice_only:
                     await self._send_final_text(
