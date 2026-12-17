@@ -854,7 +854,8 @@ def get_checkout(conn: sqlite3.Connection, task_id: str) -> Checkout | None:
     if row is None:
         return None
     value = json.loads(row["payload"])
-    return checkout_records(Path(value["common"]))[value["path"]]
+    # A settled record (checkout, registration and branch all gone) is pruned from the ledger.
+    return checkout_records(Path(value["common"])).get(value["path"])
 
 
 def adopt_checkout(conn: sqlite3.Connection, task_id: str, path: Path | str, *,

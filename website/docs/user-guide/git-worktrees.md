@@ -374,7 +374,8 @@ hermes worktree reconcile --repo /repos/project --root /trees \
 
 Repeat `--root`, `--board-root`, `--board-db` and `--select` as needed. Report mode is the
 default. Besides its requested receipt, outside every candidate, it writes only the retried
-closeout default above. It refuses to
+closeout default above and drops ledger records whose checkout, registration, admin
+directory and branch are all gone (they protect nothing). It refuses to
 overwrite an existing receipt. It does not fetch, deepen, migrate boards, populate merge
 caches, archive content or expire archives. A fresh filename produces a new report.
 

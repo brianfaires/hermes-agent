@@ -1316,8 +1316,43 @@ def retry_shipped_defaults(scope: ReconcileScope) -> list[str]:
     return recorded
 
 
+def prune_settled_records(scope: ReconcileScope) -> list[str]:
+    """Drop custody records that protect nothing any more.
+
+    A record whose checkout directory, Git registration, admin directory and branch are all
+    gone (trashed and retired by this reconciler, or by a manual cleanup) stayed in the ledger
+    forever and reappeared in every report as a retained target. Anything still present keeps
+    its record. Returns the dropped checkout paths.
+    """
+    from hermes_cli.worktree_registry import _lifecycle_run
+    if explicit_board_intent_is_pinned():
+        raise PermissionError("Cross-board reconciliation requires a controller context")
+    common = lifecycle_common(scope.repo)
+    dropped = []
+    try:
+        with lifecycle_lock(common):
+            records = checkout_records(common)
+            registered = registered_checkouts(scope.repo)
+            for path, record in sorted(records.items()):
+                if (os.path.lexists(path) or path in registered or os.path.lexists(record.admin)
+                        or _lifecycle_run(scope.repo, "rev-parse", "--verify", "--quiet",
+                                          record.branch + "^{commit}").returncode != 1):
+                    continue
+                del records[path]
+                dropped.append(path)
+            if dropped:
+                save_checkout_records(common, records)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        logger.warning("Settled custody prune skipped: %s", exc)
+        return []
+    for path in dropped:
+        logger.info("Dropped settled custody record %s", path)
+    return dropped
+
+
 def write_reconcile_report(scope: ReconcileScope, receipt: Path) -> dict:
     retry_shipped_defaults(scope)
+    prune_settled_records(scope)
     report = reconcile_report(scope)
     destination = receipt.resolve()
     if any(destination.is_relative_to(Path(row["path"])) for row in report["targets"]):

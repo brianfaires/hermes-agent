@@ -537,3 +537,24 @@ def test_delivery_pr_branch_prefixes_are_retirable(inventory, tmp_path, monkeypa
     assert target["action"] == "trash-checkout", target["reasons"]
     assert apply_saved(inventory, receipt, report) == 0
     assert branch not in git(repo, "branch", "--format=%(refname:short)").splitlines()
+
+
+def test_settled_custody_records_leave_the_ledger(inventory, tmp_path, monkeypatch, capsys):
+    """A trashed checkout whose branch is still there keeps its record; once the branch is
+    gone too, the next report drops it instead of listing it as retained forever."""
+    from hermes_cli.worktree_registry import checkout_records, lifecycle_common
+    repo, _trees, checkout, conn, task = inventory
+    monkeypatch.setattr(worktree_gc, "_process_consumers", lambda paths: {p: [] for p in paths})
+    request_retirement(inventory)  # trash the checkout, keep the branch
+    receipt = tmp_path / "trash.json"
+    assert apply_saved(inventory, receipt, saved_report(inventory, receipt, capsys)) == 0
+    capsys.readouterr()  # the apply journal
+    assert not checkout.exists()
+    kept = saved_report(inventory, tmp_path / "kept.json", capsys)
+    assert str(checkout) in checkout_records(lifecycle_common(repo))
+    assert target_for(kept, checkout)["action"] == "retain"
+    git(repo, "branch", "-D", "wt/feature")
+    settled = saved_report(inventory, tmp_path / "settled.json", capsys)
+    assert str(checkout) not in checkout_records(lifecycle_common(repo))
+    assert all(t["path"] != str(checkout) for t in settled["targets"])
+    assert get_checkout(conn, task) is None
