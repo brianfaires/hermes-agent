@@ -3091,9 +3091,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         calls = getattr(self, "_voice_live_calls", None)
         return calls.session(guild_id) if calls is not None else None
 
-    async def join_voice_channel(self, channel, *, text_channel_id: int | None = None, source: dict | None = None) -> bool:
+    async def acknowledge_voice_join(self, guild_id: int, *, source: dict, restarted: bool = False) -> bool:
+        """Hand a successful plugin join, with the binding it admitted, to the gateway runner."""
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            logger.warning("Voice join ack not played (guild=%s): no gateway runner is attached", guild_id)
+            return False
+        return await runner._acknowledge_voice_join(self, guild_id, source, restarted=restarted)
+
+    async def join_voice_channel(self, channel, *, text_channel_id: int | None = None, source: dict | None = None,
+                                 only_if_disconnected: bool = False) -> bool:
         """Join a voice channel; returns True on success. ``text_channel_id`` stores the
         transcription-routing binding so programmatic joins work without ``/voice join``.
+        ``only_if_disconnected`` refuses (False) under the guild lock when the bot is already
+        connected, so an automatic join never moves or rebinds a live call.
         A receiver that cannot start leaves the channel and raises: a bot that cannot hear
         must not report that it joined and is listening."""
         if not self._client or not DISCORD_AVAILABLE:
@@ -3102,6 +3113,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
             existing = self._voice_clients.get(guild_id)
             if existing and existing.is_connected():
+                if only_if_disconnected:
+                    return False
                 if existing.channel.id != channel.id:
                     await existing.move_to(channel)
                 self._reset_voice_timeout(guild_id)
