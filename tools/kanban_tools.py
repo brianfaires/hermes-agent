@@ -1135,8 +1135,12 @@ def _handle_create(args: dict, **kw) -> str:
     _reject_delegated_child_mutation("kanban_create")
     title = _require_text(args, "title")
     assignee = args.get("assignee")
-    _check(assignee, "assignee is required — name the profile that should execute this "
-                     "task (the dispatcher will only spawn tasks with an assignee)")
+    # Only non-worker controllers may record an unassigned request (a human or Rook routes it
+    # later); a dispatched worker must name the profile that executes its child.
+    _check(assignee is None or (isinstance(assignee, str) and assignee.strip()),
+           "assignee must be a non-empty profile name or null")
+    if assignee is None:
+        _require_orchestrator_tool("kanban_create without assignee")
     # Workspace sharing is always explicit: omitted fields mean a fresh scratch workspace
     # even for a dispatcher-spawned creator (reusing the parent's path would let a child
     # mutate review evidence or race its checkout). Project identity is the one safe thing
@@ -1182,7 +1186,7 @@ def _handle_create(args: dict, **kw) -> str:
                 project_id, project_source_task_id = self_task.project_id, self_task.id
         new_tid = kb.create_task(
             conn, title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),
-            assignee=str(assignee),
+            assignee=None if assignee is None else str(assignee),
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
             priority=_opt_int(args.get("priority"), 0),
             workspace_kind=workspace_kind, workspace_path=workspace_path, branch_name=branch_name,
