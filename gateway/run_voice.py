@@ -41,6 +41,21 @@ _JOIN_ACK_PUBLISH_WAIT_SECONDS = 180.0
 
 _event_ack_tasks: set[asyncio.Task] = set()
 _captured_event_acks: ContextVar[list | None] = ContextVar("captured_voice_event_acks", default=None)
+_transcript_echo_tasks: set[asyncio.Task] = set()
+
+
+async def _send_transcript_echo(channel, text: str) -> None:
+    """Post a voice transcript echo; best effort, as the inline send was."""
+    try:
+        await channel.send(text)
+    except Exception:  # the turn already started; a lost echo only costs the channel its transcript line
+        logger.debug("voice transcript echo failed", exc_info=True)
+
+
+def _track_echo(task: asyncio.Task) -> None:
+    """Hold a strong reference until the background echo finishes (the loop keeps only weak ones)."""
+    _transcript_echo_tasks.add(task)
+    task.add_done_callback(_transcript_echo_tasks.discard)
 
 
 def play_voice_event_ack(runner, source: SessionSource, event: str, *,
@@ -638,14 +653,20 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
             logger.info("Suppressing duplicate voice transcript for guild=%s user=%s (%d chars)",
                         guild_id, user_id, len(transcript))
             return
-        # Echo the transcript into the text channel (after auth, with mention sanitization).
+        # Echo the transcript into the text channel (after auth, with mention sanitization). A spoken
+        # turn does not wait on that Discord round-trip: the reply comes seconds later, so the echo
+        # still lands first. A command reply is near-instant, so a command keeps its echo in order.
         if not consult:
             with suppress(Exception):
                 channel = adapter._client.get_channel(text_ch_id)
                 if channel:
                     safe_text = transcript[:2000].replace("@everyone", "@\u200beveryone")
                     safe_text = safe_text.replace("@here", "@\u200bhere")
-                    await channel.send(t("gateway.voice.transcript_echo", user=user_id, text=safe_text))
+                    echo = _send_transcript_echo(channel, t("gateway.voice.transcript_echo", user=user_id, text=safe_text))
+                    if transcript.lstrip().startswith("/"):
+                        await echo
+                    else:
+                        _track_echo(asyncio.get_running_loop().create_task(echo))
         # Bound text channel's channel_prompt and skills: voice input (consults included) gets the
         # same per-channel context, and a first spoken turn opens the session, the only point skills load.
         # A thread inherits its parent's bindings, as its typed messages do.

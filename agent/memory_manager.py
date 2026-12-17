@@ -504,21 +504,27 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn"):
             return
-        clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
-            clean_user_content, assistant_content, messages)
-        optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author}
+        # Redaction walks the whole transcript (0.2-0.8 s on a 100-message voice session), so it runs
+        # on the worker, never in the turn's tail. Each row is copied now: the next turn may edit the
+        # live list while this sync waits in the queue. Unchanged: what a provider receives.
+        snapshot = None if messages is None else [dict(m) if isinstance(m, dict) else m for m in messages]
 
-        def _sync(provider: MemoryProvider) -> None:
-            kwargs: dict[str, Any] = {"session_id": session_id}
-            for keyword, value in optional_kwargs.items():
-                if value is not None and self._provider_sync_accepts(provider, keyword):
-                    kwargs[keyword] = value
-            self._call_unless_stalled(
-                provider, lambda: provider.sync_turn(clean_user_content, assistant_content, **kwargs))
+        def _sync_redacted() -> None:
+            user, assistant, redacted_messages = _redact_for_provider(
+                clean_user_content, assistant_content, snapshot)
+            optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author}
 
-        self._submit_background(
-            lambda: self._each_provider("sync_turn failed", _sync, level=logging.WARNING, providers=providers)
-        )
+            def _sync(provider: MemoryProvider) -> None:
+                kwargs: dict[str, Any] = {"session_id": session_id}
+                for keyword, value in optional_kwargs.items():
+                    if value is not None and self._provider_sync_accepts(provider, keyword):
+                        kwargs[keyword] = value
+                self._call_unless_stalled(
+                    provider, lambda: provider.sync_turn(user, assistant, **kwargs))
+
+            self._each_provider("sync_turn failed", _sync, level=logging.WARNING, providers=providers)
+
+        self._submit_background(_sync_redacted)
 
     def _submit_background(self, fn, *, kind: str = "write") -> None:
         """Queue ``fn`` on the serialized worker (created lazily; None once shutting down) and track its
