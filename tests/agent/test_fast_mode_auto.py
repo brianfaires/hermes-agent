@@ -194,3 +194,52 @@ def test_recovery_retries_at_standard_speed_before_classification():
     assert (retry, prompt) == (True, "sys")
     assert agent._fast_mode_unavailable_models == {"claude-opus-5"}
     assert any("standard speed" in line for line in printed)
+
+
+class _CreditsRequiredError(Exception):
+    """Live 2026-12-06 subscription (OAuth) shape: a fast 429 with no limit headers whose body
+    says fast mode needs usage credits."""
+
+    def __init__(self, error_code="credits_required"):
+        super().__init__("Usage credits are required for fast mode.")
+        self.status_code = 429
+        self.body = {"type": "error", "error": {
+            "type": "rate_limit_error", "message": str(self), "details": {"error_code": error_code},
+        }}
+        self.response = SimpleNamespace(headers={})
+
+
+def test_credits_required_429_counts_as_unprovisioned():
+    assert fast_mode.fast_mode_unprovisioned(_CreditsRequiredError(), _FAST_KWARGS) is True
+    # The message alone is enough when the code is missing or renamed.
+    assert fast_mode.fast_mode_unprovisioned(_CreditsRequiredError(error_code=""), _FAST_KWARGS) is True
+    # Only for a fast request.
+    assert fast_mode.fast_mode_unprovisioned(_CreditsRequiredError(), {"model": "claude-opus-5"}) is False
+
+
+def test_credits_required_recovery_retries_same_model_without_speed():
+    from agent.turn_recovery import recover_before_classification
+
+    agent = _agent(
+        service_tier="priority", model="claude-opus-5-5", provider="anthropic",
+        api_mode="anthropic_messages", request_overrides={"speed": "fast"},
+        log_prefix="", _fast_mode_unavailable_models=set(), _vprint=lambda *a, **k: None,
+    )
+    retry, _ = recover_before_classification(
+        agent, _CreditsRequiredError(), messages=[], api_messages=[],
+        api_kwargs={"model": "claude-opus-5-5", "extra_body": {"speed": "fast"}}, active_system_prompt="sys",
+    )
+    assert retry is True
+    assert agent.model == "claude-opus-5-5"
+    assert "speed" not in fast_mode.effective_request_overrides(agent)
+
+
+def test_speed_never_reaches_a_non_anthropic_transport():
+    """A static Anthropic /fast pin survives a fallback in request_overrides; the
+    chat-completions / codex routes must not receive the Anthropic-only ``speed``."""
+    for provider, api_mode in (("xai-oauth", "chat_completions"), ("openrouter", "chat_completions")):
+        agent = _agent(
+            service_tier="priority", model="grok-4.5", provider=provider, api_mode=api_mode,
+            request_overrides={"speed": "fast", "extra_body": {"keep": 1}},
+        )
+        assert fast_mode.effective_request_overrides(agent) == {"extra_body": {"keep": 1}}
