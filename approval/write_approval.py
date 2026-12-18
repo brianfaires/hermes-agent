@@ -414,3 +414,51 @@ def _batch_pending_diff(payload: dict[str, Any]) -> str:
         parts.append(f"## op {i + 1}/{total}: {gist}\n\n{diff}")
         _fold_staged(staged, op_action, op_name, op)
     return "\n\n".join(parts) or "(empty batch)"
+
+
+def _fold_patch_op(text: str, op: dict[str, Any]) -> str:
+    folded, err = _fold_patch(text, op.get("old_string") or "", op.get("new_string") or "", op.get("replace_all"))
+    return text if err is not None else folded
+
+
+# Fork: one staged op's effect on the file it names, for ``skill_pending_file_changes``.
+_FILE_FOLDS = {
+    "create": lambda _text, op: op.get("content") or "",
+    "edit": lambda _text, op: op.get("content") or "",
+    "write_file": lambda _text, op: op.get("file_content") or "",
+    "remove_file": lambda _text, _op: "",
+    "patch": _fold_patch_op,
+}
+
+
+def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Fork: ``(skill/file, before, after)`` for every file a staged skill write changes, with a
+    batch's ops folded in order (one entry per file, first base to final content), for the diff
+    picture of a locked-skill approval request. ``before`` is what is on disk now; a removed file
+    or deleted skill ends as ``""``; a patch that would fail leaves its file unchanged, as
+    approving it would (the write then fails as a whole)."""
+    payload = record.get("payload") or {}
+    ops = payload.get("operations") if payload.get("action") == "batch" else [payload]
+    before: dict[tuple[str, str], str] = {}
+    current: dict[tuple[str, str], str] = {}
+
+    def touch(name: str, label: str, *, fresh: bool = False) -> tuple[str, str]:
+        key = (name, label)
+        if key not in current:
+            before[key] = current[key] = "" if fresh else _staged_base(name, label, None)
+        return key
+
+    for op in ops or []:
+        if not isinstance(op, dict) or not (name := op.get("name") or ""):
+            continue
+        action = op.get("action", "")
+        if action == "delete":
+            for key in [touch(name, "SKILL.md"), *(k for k in current if k[0] == name)]:
+                current[key] = ""
+            continue
+        if (fold := _FILE_FOLDS.get(action)) is None:
+            continue
+        label = "SKILL.md" if action in {"create", "edit"} else (op.get("file_path") or "SKILL.md")
+        key = touch(name, label, fresh=action == "create")
+        current[key] = fold(current[key], op)
+    return [(f"{name}/{label}", before[(name, label)], current[(name, label)]) for name, label in current]
