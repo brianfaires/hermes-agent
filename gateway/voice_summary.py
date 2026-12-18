@@ -228,13 +228,16 @@ async def speak_summary(runner, adapter, source, turn, text, metadata, reply_to)
             synthesis.add_done_callback(_remove_finished_synthesis)
             raise
         failed = not result[0]
+        from gateway.platforms.base_auto_tts import reply_speaker_scope  # base_auto_tts imports this module
         for path in result[0]:
             if not turn.current(runner):
                 break
             try:
-                # play_tts, not send_voice: a chat bound to a voice call hears the summary in the call.
-                receipt = await adapter.play_tts(chat_id=source.chat_id, audio_path=path,
-                                                 metadata=metadata, reply_to=reply_to)
+                # play_tts, not send_voice: a chat bound to a voice call hears the summary in the call
+                # (and the call's delivery ledger keeps what it heard for the person it answers).
+                with reply_speaker_scope(adapter, source):
+                    receipt = await adapter.play_tts(chat_id=source.chat_id, audio_path=path,
+                                                     metadata=metadata, reply_to=reply_to)
                 failed = failed or getattr(receipt, 'success', False) is not True
             except Exception:
                 logger.debug('Spoken summary audio delivery failed', exc_info=True)

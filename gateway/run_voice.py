@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.platforms.base import build_auto_tts_output_path
-from gateway.platforms.base_auto_tts import report_voice_reply
+from gateway.platforms.base_auto_tts import reply_speaker_scope, report_voice_reply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.voice_realtime.calls import GrokVoiceCalls
@@ -845,8 +845,9 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         play = getattr(adapter, "play_in_voice_channel", None)
         is_in_vc = getattr(adapter, "is_in_voice_channel", None)
         if guild_id and callable(play) and callable(is_in_vc) and is_in_vc(guild_id):
-            for path in audio_paths:
-                await play(guild_id, path)
+            with reply_speaker_scope(adapter, event.source):
+                for path in audio_paths:
+                    await play(guild_id, path)
             return
         if not callable(send_voice := getattr(adapter, "send_voice", None)):
             return
