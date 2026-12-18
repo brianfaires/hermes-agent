@@ -3454,6 +3454,8 @@ def promote_task(
         return False, (
             f"task {task_id} is {cur_status!r}; promote only applies to "
             f"'todo' or 'blocked'"
+            + (f" (release a triage task as-is with `hermes kanban unblock --reason "
+               f"\"...\" {task_id}` or the kanban_unblock tool)" if cur_status == "triage" else "")
         )
 
     # No override: claim_task demotes ready -> todo on an undone parent whichever
@@ -3570,6 +3572,53 @@ def unblock_task(
             ),
         )
         return True
+
+
+def release_triage_task(
+    conn: sqlite3.Connection, task_id: str, *, actor: str, reason: str,
+) -> Optional[str]:
+    """Operator release ``triage`` -> ``ready`` (``todo`` while a parent is open)
+    with title/body/assignee untouched — the as-is exit that ``specify`` (which
+    rewrites the card) is not. ``reason`` is required: it lands on the event and
+    as an ``actor``-authored comment the next worker sees. Returns the landing
+    status, or None when the task is not in triage.
+
+    Records an ``unblocked`` event (``from_status: 'triage'``) so every consumer
+    of deliberate re-queues — the respawn guard's one-continuation grant, the
+    sticky-block check in ``recompute_ready``, notifiers — treats it as one.
+    Like :func:`unblock_task`, ``block_kind``/``block_recurrences`` survive: a
+    same-cause re-block returns the card straight to triage. Entry into triage
+    (block-loop routing, ``create --triage``) is unchanged.
+    """
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("a reason is required to release a task from triage")
+    actor = (actor or "").strip() or "operator"
+    now = int(time.time())
+    with write_txn(conn):
+        _reclaim_dangling_run(
+            conn, task_id, statuses=("triage",), now=now,
+            note="invariant recovery on triage release",
+        )
+        new_status = _landing_status_after_parents(conn, task_id)
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, current_run_id = NULL, "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+            "consecutive_failures = 0, last_failure_error = NULL "
+            "WHERE id = ? AND status = 'triage'", (new_status, task_id),
+        )
+        if cur.rowcount != 1:
+            return None
+        # Comment (+ its ``commented`` event) precedes ``unblocked``: the respawn
+        # guard bounds a same-second PR link in the reason by that event id.
+        body = f"RELEASED FROM TRIAGE ({new_status}): {reason}"
+        _insert_comment(conn, task_id, actor, body, now)
+        _append_event(conn, task_id, "commented", {"author": actor, "len": len(body)})
+        _append_event(
+            conn, task_id, "unblocked",
+            {"from_status": "triage", "status": new_status, "actor": actor, "reason": reason},
+        )
+    return new_status
 
 
 def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
