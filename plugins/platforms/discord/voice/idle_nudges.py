@@ -51,6 +51,14 @@ def _mode_off(adapter: Any, guild_id: int) -> bool:
 
 
 def _busy(adapter: Any, guild_id: int) -> Optional[str]:
+    try:
+        return _busy_reason(adapter, guild_id)
+    except Exception:  # a failed probe must not kill the timer task, or the bot never leaves
+        logger.warning("Voice idle nudge busy check failed (guild=%d); skipping", guild_id, exc_info=True)
+        return "busy check failed"
+
+
+def _busy_reason(adapter: Any, guild_id: int) -> Optional[str]:
     mixer = adapter._voice_mixers.get(guild_id)
     if mixer is not None and mixer.speech_active:
         return "the bot is speaking"
@@ -81,44 +89,76 @@ def _discard(paths: set[str]) -> None:
             os.unlink(path)
 
 
+def _discard_late(paths: set[str], task: asyncio.Future[dict[str, Any]]) -> None:
+    """Done-callback for a synthesis that outlived its cancelled caller: drop whatever it wrote."""
+    late = set(paths)
+    if not task.cancelled() and task.exception() is None:
+        late.add(task.result().get("file_path") or "")
+    _discard({p for p in late if p})
+
+
 async def speak_nudge(adapter: Any, guild_id: int, phrase: str) -> bool:
     """Synthesize ``phrase`` under the call owner's profile scope and play it without touching the
     inactivity timer. True when it played."""
     audio_path = await asyncio.to_thread(_new_audio_path)
     paths = {audio_path}
-    try:
+
+    async def _synthesize() -> dict[str, Any]:
         # No turn scope here (a timer task): bind the bot's owner profile, as the STT path does.
         scope = getattr(adapter, "_voice_stt_scope", None)
         async with (scope() if callable(scope) else nullcontext()):
-            result = await adapter._text_to_speech(phrase, audio_path)
+            return await adapter._text_to_speech(phrase, audio_path)
+
+    synthesis = asyncio.ensure_future(_synthesize())
+    try:
+        try:
+            result = await asyncio.shield(synthesis)
+        except asyncio.CancelledError:
+            # Activity cancelled the timer mid-synthesis; the TTS thread keeps running and would leave
+            # its file behind, so clean up when it finishes.
+            synthesis.add_done_callback(lambda task: _discard_late(paths, task))
+            raise
         actual = result.get("file_path", audio_path)
         paths.add(actual)
         if not await asyncio.to_thread(_audio_written, result, actual):
             logger.info("Voice idle nudge not played (guild=%d): text-to-speech failed: %s",
                         guild_id, result.get("error") or "no audio file")
             return False
+        # Synthesis takes a second or more: someone may have started talking, or a line started.
+        if reason := _busy(adapter, guild_id):
+            logger.info("Voice idle nudge skipped after synthesis (guild=%d): %s", guild_id, reason)
+            return False
         return await adapter.play_in_voice_channel(guild_id, actual, counts_as_activity=False)
     finally:
         # Synchronous on purpose: this also runs when activity cancels the timer mid-nudge, where a
         # further await could be cancelled again and leak the file. Unlinking a short clip is cheap.
-        _discard(paths)
+        if synthesis.done():
+            _discard(paths)
 
 
 async def wait_out_silence(adapter: Any, guild_id: int, interval: int, cycles: int) -> bool:
     """Sleep through ``cycles`` silent intervals, nudging after each but the last. True when the call
-    stayed silent throughout (time to leave); False when ``/voice off`` keeps the bot in the call."""
+    stayed silent throughout (time to leave); False when ``/voice off`` keeps the bot in the call.
+
+    The time a nudge takes (synthesis + playback) comes off the next wait, so check-ins land at
+    t, 2t, ... and the leave at N·t rather than drifting by each nudge's length."""
+    loop = asyncio.get_running_loop()
     previous: Optional[str] = None
+    spent = 0.0
     for _ in range(max(1, cycles) - 1):
-        await asyncio.sleep(interval)
+        await asyncio.sleep(max(0.0, interval - spent))
+        spent = 0.0
         if _mode_off(adapter, guild_id):
             return False
         if reason := _busy(adapter, guild_id):
             logger.info("Voice idle nudge skipped (guild=%d): %s", guild_id, reason)
             continue
         previous = pick_nudge(previous)
+        started = loop.time()
         try:
             await speak_nudge(adapter, guild_id, previous)
         except Exception:  # a failed check-in must not stop the timer, or the bot never leaves
             logger.warning("Voice idle nudge failed (guild=%d)", guild_id, exc_info=True)
-    await asyncio.sleep(interval)
+        spent = loop.time() - started
+    await asyncio.sleep(max(0.0, interval - spent))
     return not _mode_off(adapter, guild_id)
