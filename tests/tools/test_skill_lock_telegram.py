@@ -165,13 +165,66 @@ def test_the_picture_shows_the_change_inline_not_as_whole_lines(home):
     assert [(s.kind, s.text) for s in changed[0].segs if s.kind in ("del", "add")] == [("add", "new ")]
 
 
-def test_a_tall_picture_goes_as_an_uncompressed_document(home, monkeypatch):
+def _requested(monkeypatch, **call):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
-    body = "".join(f"Line {i}: a fairly long sentence that keeps going so it wraps on a phone screen.\n"
-                   for i in range(200))
     with _telegram() as telegram:
-        res = json.loads(skill_manage(name="locked-skill", action="write_file", file_path="references/big.md",
-                                      file_content=body))
+        res = json.loads(skill_manage(name="locked-skill", **call))
+    return res, telegram.sent
+
+
+def test_a_tall_picture_goes_as_an_uncompressed_document(home, monkeypatch):
+    body = "".join(f"Line {i}: a sentence long enough to wrap once on a phone screen, then stop.\n"
+                   for i in range(80))
+    res, (sent,) = _requested(monkeypatch, action="write_file", file_path="references/big.md", file_content=body)
     assert res["approval_requested"] == "telegram"
-    (sent,) = telegram.sent
     assert sent["media"].startswith(PNG_MAGIC) and sent["as_document"] is True
+
+
+def test_a_change_too_big_to_draw_goes_whole_as_a_text_diff_never_cut_off(home, monkeypatch):
+    body = "".join(f"line {i}\n" for i in range(400))
+    res, (sent,) = _requested(monkeypatch, action="write_file", file_path="references/big.md", file_content=body)
+    assert res["approval_requested"] == "telegram" and sent["as_document"] is True
+    text = sent["media"].decode()
+    assert sent["path"].endswith(".diff.txt") and "+line 0\n" in text and "+line 399\n" in text
+
+
+def test_a_full_rewrite_patch_is_drawn_as_the_rewrite_it_applies(home, monkeypatch):
+    """``patch`` with ``content`` replaces SKILL.md: the picture must show that, not "no change"."""
+    rewritten = SKILL.replace("Do the thing quickly", "Do something else entirely")
+    res, (sent,) = _requested(monkeypatch, action="patch", content=rewritten)
+    assert res["approval_requested"] == "telegram" and sent["media"].startswith(PNG_MAGIC)
+    rec = wa.get_pending(wa.SKILLS, res["pending_id"])
+    assert wa.skill_pending_file_changes(rec) == [("locked-skill/SKILL.md", SKILL, rewritten)]
+
+
+def test_path_and_name_aliases_fold_into_one_file():
+    """``references//a.md`` is the file op 1 wrote, and ``cat/skill`` is ``skill``: the preview folds
+    op 2 onto op 1's content as the replay will, instead of hiding it."""
+    rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": [
+        {"action": "write_file", "name": "locked-skill", "file_path": "references/a.md", "file_content": "one\n"},
+        {"action": "patch", "name": "cat/locked-skill", "file_path": "./references//a.md",
+         "old_string": "one", "new_string": "two"}]}}
+    with patch("approval.write_approval._find_skill_path", return_value=None):
+        assert wa.skill_pending_file_changes(rec) == [("locked-skill/references/a.md", "", "two\n")]
+
+
+@pytest.mark.parametrize("call", [
+    dict(action="patch", old_string="not in the file", new_string="x"),       # would not apply
+    dict(action="write_file", file_content="no path"),                         # would fail its shape check
+    dict(action="write_file", file_path="../escape.md", file_content="x"),     # outside the skill
+], ids=["unmatched-patch", "missing-file-path", "escaping-path"])
+def test_a_write_the_picture_cannot_show_exactly_sends_no_request(home, monkeypatch, call):
+    res, sent = _requested(monkeypatch, **call)
+    assert sent == [] and "approval_requested" not in res
+
+
+def test_a_group_home_channel_gets_no_request(home, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", "-1001234567890")
+    res, sent = _requested(monkeypatch, **PATCH)
+    assert sent == [] and "approval_requested" not in res
+
+
+def test_an_unsaved_staged_write_gets_no_request(home, monkeypatch):
+    with patch("approval.write_approval.get_pending", return_value=None):
+        res, sent = _requested(monkeypatch, **PATCH)
+    assert sent == [] and "approval_requested" not in res

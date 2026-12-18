@@ -246,6 +246,9 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("skills", "Search, install, inspect, or manage skills",
                "Tools & Skills", cli_only=True,
                gateway_config_gate="skills.write_approval",
+               # Fork: the gateway handler only reviews staged writes, so it runs mid-turn: a
+               # locked-skill approval request arrives during the turn that staged the edit.
+               busy_policy="dispatch",
                subcommands=("search", "browse", "inspect", "install", "audit",
                             "pending", "approve", "reject", "diff", "approval"),
                # Desktop exposes only the write-approval review slice — the

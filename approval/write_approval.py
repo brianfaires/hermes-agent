@@ -18,6 +18,7 @@ import difflib
 import json
 import logging
 import os
+import posixpath
 import re
 import time
 import uuid
@@ -417,8 +418,12 @@ def _batch_pending_diff(payload: dict[str, Any]) -> str:
 
 
 def _fold_patch_op(text: str, op: dict[str, Any]) -> str:
+    if op.get("content"):  # the full-rewrite shape of patch (``_act_patch``): replaces SKILL.md
+        return op["content"]
     folded, err = _fold_patch(text, op.get("old_string") or "", op.get("new_string") or "", op.get("replace_all"))
-    return text if err is not None else folded
+    if err is not None:
+        raise ValueError(f"a patch would not apply: {err}")
+    return folded
 
 
 # Fork: one staged op's effect on the file it names, for ``skill_pending_file_changes``.
@@ -431,14 +436,30 @@ _FILE_FOLDS = {
 }
 
 
+def _preview_label(action: str, op: dict[str, Any]) -> str:
+    """The file *op* writes, normalized the way the filesystem resolves it (``references//a.md``
+    and ``./references/a.md`` are one file); a path that leaves the skill is refused."""
+    if action in {"create", "edit"} or (action == "patch" and op.get("content")):
+        return "SKILL.md"
+    label = posixpath.normpath(str(op.get("file_path") or "SKILL.md"))
+    if label.startswith(("/", "../")) or label in {".", ".."}:
+        raise ValueError(f"file path {op.get('file_path')!r} is outside the skill")
+    return label
+
+
 def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Fork: ``(skill/file, before, after)`` for every file a staged skill write changes, with a
     batch's ops folded in order (one entry per file, first base to final content), for the diff
     picture of a locked-skill approval request. ``before`` is what is on disk now; a removed file
-    or deleted skill ends as ``""``; a patch that would fail leaves its file unchanged, as
-    approving it would (the write then fails as a whole)."""
+    or deleted skill ends as ``""``.
+
+    The picture is what the user approves, so it must show everything approving applies. Raises
+    ``ValueError`` when it cannot: an op without a name, an action it cannot fold, or a patch
+    that would not apply (approving would then fail or differ from the picture)."""
     payload = record.get("payload") or {}
     ops = payload.get("operations") if payload.get("action") == "batch" else [payload]
+    if not isinstance(ops, list) or not ops:
+        raise ValueError("no operations")
     before: dict[tuple[str, str], str] = {}
     current: dict[tuple[str, str], str] = {}
 
@@ -448,17 +469,18 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
             before[key] = current[key] = "" if fresh else _staged_base(name, label, None)
         return key
 
-    for op in ops or []:
-        if not isinstance(op, dict) or not (name := op.get("name") or ""):
-            continue
+    for op in ops:
+        if not isinstance(op, dict) or not isinstance(op.get("name"), str) or not op["name"]:
+            raise ValueError("an operation without its own skill name")
         action = op.get("action", "")
+        found = _find_skill_path(op["name"]) if action != "create" else None
+        name = found.name if found else Path(op["name"]).name  # ``cat/skill`` and ``skill`` are one skill
         if action == "delete":
             for key in [touch(name, "SKILL.md"), *(k for k in current if k[0] == name)]:
                 current[key] = ""
             continue
         if (fold := _FILE_FOLDS.get(action)) is None:
-            continue
-        label = "SKILL.md" if action in {"create", "edit"} else (op.get("file_path") or "SKILL.md")
-        key = touch(name, label, fresh=action == "create")
+            raise ValueError(f"cannot preview a {action!r} operation")
+        key = touch(name, _preview_label(action, op), fresh=action == "create")
         current[key] = fold(current[key], op)
     return [(f"{name}/{label}", before[(name, label)], current[(name, label)]) for name, label in current]

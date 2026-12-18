@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway.config import PlatformConfig
+from gateway.config import HomeChannel, Platform, PlatformConfig
 from plugins.platforms.telegram.adapter import TelegramAdapter
 
 OWNER, OTHER = 12345, 55555
@@ -22,7 +22,8 @@ PID, DIGEST = "0a1b2c3d", "0123456789ab"
 @pytest.fixture
 def adapter(monkeypatch):
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", f"{OWNER},{OTHER}")
-    a = TelegramAdapter(PlatformConfig(enabled=True, token="t", extra={}))
+    a = TelegramAdapter(PlatformConfig(enabled=True, token="t", extra={},
+                                       home_channel=HomeChannel(Platform.TELEGRAM, str(OWNER), "Brian")))
     a._bot = AsyncMock()
     a._app = MagicMock()
     a.handle_message = AsyncMock()
@@ -55,16 +56,33 @@ async def test_owner_tap_runs_exactly_the_requests_command(adapter, data, comman
 @pytest.mark.parametrize("tap", [
     _tap(f"sk:a:{PID}:{DIGEST}", is_bot=True),                        # a bot
     _tap(f"sk:a:{PID}:{DIGEST}", user=OTHER),                         # someone else, in the owner's DM
+    _tap(f"sk:a:{PID}:{DIGEST}", user=OTHER, chat=OTHER),             # an allowlisted user, own DM with the bot
     _tap(f"sk:a:{PID}:{DIGEST}", user=999, chat=999),                 # nobody the allowlist admits
     _tap(f"sk:a:{PID}:{DIGEST}", chat=-100777, chat_type="supergroup"),  # a group
     _tap(f"sk:a:{PID}:{DIGEST} all"),                                 # malformed / smuggled args
     _tap("sk:a:all"),
     _tap(f"sk:a:{PID}"),                                              # approve without its hash
-], ids=["bot", "other-user", "unadmitted", "group", "smuggled", "all", "no-hash"])
+], ids=["bot", "other-user", "other-users-dm", "unadmitted", "group", "smuggled", "all", "no-hash"])
 async def test_refused_taps_never_reach_the_command(adapter, tap):
     await adapter._handle_callback_query(tap, MagicMock())
     adapter.handle_message.assert_not_awaited()
     tap.callback_query.answer.assert_awaited()  # refused with a toast, never left spinning
+
+
+@pytest.mark.asyncio
+async def test_no_home_channel_refuses_every_tap(adapter):
+    adapter.config.home_channel = None
+    tap = _tap(f"sk:a:{PID}:{DIGEST}")
+    await adapter._handle_callback_query(tap, MagicMock())
+    adapter.handle_message.assert_not_awaited()
+
+
+def test_skills_runs_mid_turn_so_a_tap_during_the_staging_turn_is_not_refused():
+    from gateway.run import GatewayRunner
+    from hermes_cli.commands import resolve_command
+    runner = object.__new__(GatewayRunner)
+    kind, target = runner._busy_slash_route(resolve_command("skills"))
+    assert kind == "plain" and target.__name__ == "_handle_skills_command"
 
 
 @pytest.mark.asyncio

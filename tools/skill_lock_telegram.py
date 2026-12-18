@@ -11,14 +11,20 @@ Nothing here applies or approves anything. Approve and Reject run the native ``/
 handler), which applies exactly the staged change only when the content hash still matches, and
 never through ``approve all``. The lock is never touched.
 
-Delivery is best effort: no Telegram home channel, a failed render or a failed send returns None
-and the caller keeps its previous behaviour (an attended session's inline prompt, or the staged
-result naming ``/skills diff``).
+The picture is what the user approves, so it shows the whole change or no request is sent: a
+write whose effect cannot be previewed exactly (a patch that would not apply, an op missing its
+arguments) gets none, and a change too big to draw goes as the full unified diff in a text file,
+never a cut-off picture.
+
+Delivery is best effort: no private Telegram home channel, an unsaved or unpreviewable write, or a
+failed send returns None and the caller keeps its previous behaviour (an attended session's
+inline prompt, or the staged result naming ``/skills diff``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import difflib
 import html
 import logging
 import tempfile
@@ -33,14 +39,20 @@ from gateway.outbound import senders
 from hermes_cli.profiles import current_profile_name
 from hermes_cli.write_approval_commands import record_hash
 from tools.context import run_async
+from tools.skill_manager_batch import _op_shape_error
 
 logger = logging.getLogger(__name__)
 
 _SEND_TIMEOUT_S = 60
-_MAX_ROWS = 120  # keeps the picture readable on a phone
 # Telegram downscales a photo to 2560 px on its long side and refuses one past a 20:1 aspect ratio;
 # a taller picture goes as a document, uncompressed.
 _PHOTO_MAX_HEIGHT = 2560
+# Past any of these the change goes as text: drawing it would be slow, huge or unreadable.
+_PICTURE_MAX_HEIGHT = 20_000
+_PICTURE_MAX_CHARS = 64_000        # old + new, every file
+_PICTURE_MAX_CHANGED_LINES = 200
+_PICTURE_MAX_TOKEN = 200           # one unbroken run of characters in a changed line
+_CAPTION_TEXT_MAX = 300            # gist / skill list, so the caption stays on the picture (1024)
 APPROVE_PREFIX = "sk:a:"
 REJECT_PREFIX = "sk:r:"
 
@@ -53,11 +65,15 @@ def _origin() -> str:
     return f"{platform} session" if platform else "local session"
 
 
+def _clip(text: str) -> str:
+    return text if len(text) <= _CAPTION_TEXT_MAX else text[:_CAPTION_TEXT_MAX - 1] + "…"
+
+
 def _caption(profile: str, locked: list[str], gist: str, pid: str, digest: str) -> str:
     def esc(text: str) -> str:
         return html.escape(text, quote=False)
-    return (f"🔒 <b>Locked skill edit</b> · {esc(profile)} · {esc(', '.join(locked))}\n"
-            f"{esc(gist)}\n"
+    return (f"🔒 <b>Locked skill edit</b> · {esc(profile)} · {esc(_clip(', '.join(locked)))}\n"
+            f"{esc(_clip(gist))}\n"
             f"From: {esc(_origin())}\n\n"
             f"Approve applies exactly this change once; the skill stays locked. Or send:\n"
             f"<code>/skills approve {esc(pid)} {esc(digest)}</code>\n"
@@ -68,23 +84,62 @@ def _png_height(png: bytes) -> int:
     return int.from_bytes(png[20:24], "big") if png[12:16] == b"IHDR" else 0
 
 
-def _write_picture(record: dict, profile: str, locked: list[str], folder: Path) -> tuple[Path, bool]:
-    """``(file, send it as a document)``: the diff picture, or the unified diff as a text file
-    when it cannot be drawn."""
-    changes = wa.skill_pending_file_changes(record)
+def _drawable(changes: list[tuple[str, str, str]]) -> bool:
+    """Whether the picture stays cheap to draw: bounded input, changed lines and unbroken runs."""
+    if sum(len(old) + len(new) for _label, old, new in changes) > _PICTURE_MAX_CHARS:
+        return False
+    changed: list[str] = []
+    for _label, old, new in changes:
+        a, b = old.splitlines(), new.splitlines()
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if tag != "equal":
+                changed += a[i1:i2] + b[j1:j2]
+    return (len(changed) <= _PICTURE_MAX_CHANGED_LINES
+            and all(len(run) <= _PICTURE_MAX_TOKEN for line in changed for run in line.split()))
+
+
+def _text_diff(changes: list[tuple[str, str, str]]) -> str:
+    return "".join("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{label}",
+                                                f"b/{label}")) for label, old, new in changes)
+
+
+def _write_media(record: dict, changes: list[tuple[str, str, str]], profile: str, locked: list[str],
+                 folder: Path) -> tuple[Path, bool]:
+    """``(file, send it as a document)``: the whole diff as a picture, or as a unified diff text
+    file when it is too big to draw or cannot be drawn."""
     title = f"{profile} · {changes[0][0] if len(changes) == 1 else ', '.join(locked)}"
-    try:
-        rendered = render_png(changes, title=title, max_rows=_MAX_ROWS)
-    except Exception:  # no Pillow or no DejaVu font: fall back to text, never lose the request
-        logger.warning("locked skill approval: diff picture failed; sending the diff as text", exc_info=True)
-        rendered = None
+    rendered = None
+    if _drawable(changes):
+        try:
+            rendered = render_png(changes, title=title, max_height=_PICTURE_MAX_HEIGHT)
+        except Exception:  # too tall, no Pillow or no DejaVu font: text instead, never lose the request
+            logger.info("locked skill approval: no diff picture for %s; sending it as text", record["id"],
+                        exc_info=True)
     if rendered is not None:
         path = folder / f"skill-edit-{record['id']}.png"
         path.write_bytes(rendered.png)
         return path, _png_height(rendered.png) > _PHOTO_MAX_HEIGHT
-    path = folder / f"skill-edit-{record['id']}.txt"
-    path.write_text(wa.skill_pending_diff(record), encoding="utf-8")
+    path = folder / f"skill-edit-{record['id']}.diff.txt"
+    path.write_text(_text_diff(changes), encoding="utf-8")
     return path, True
+
+
+def _previewable_changes(record: dict) -> list[tuple[str, str, str]]:
+    """The record's file changes when it is saved and the picture can show exactly what approving
+    it applies; raises ``ValueError`` otherwise."""
+    if wa.get_pending(wa.SKILLS, record.get("id", "")) is None:
+        raise ValueError("the staged write was not saved")
+    payload = record.get("payload") or {}
+    for op in (payload.get("operations") or []) if payload.get("action") == "batch" else [payload]:
+        if isinstance(op, dict) and (shape := _op_shape_error(op.get("action", ""), op)):
+            raise ValueError(f"an operation would fail: {shape}")
+    if not (changes := wa.skill_pending_file_changes(record)):
+        raise ValueError("it changes nothing")
+    return changes
+
+
+def _private_chat(chat_id: object) -> bool:
+    return str(chat_id).strip().isdigit()  # a user's private chat; groups and channels are negative
 
 
 def request_on_telegram(record: dict, locked: list[str], gist: str) -> Optional[str]:
@@ -94,7 +149,12 @@ def request_on_telegram(record: dict, locked: list[str], gist: str) -> Optional[
         config = load_gateway_config()
         pconfig = config.platforms.get(Platform.TELEGRAM)
         home = config.get_home_channel(Platform.TELEGRAM)
-        if pconfig is None or not pconfig.enabled or home is None:
+        if pconfig is None or not pconfig.enabled or home is None or not _private_chat(home.chat_id):
+            return None
+        try:
+            changes = _previewable_changes(record)
+        except ValueError as exc:
+            logger.info("locked skill approval: no request for %s: %s", record.get("id"), exc)
             return None
         sender, err = senders._plugin_standalone_sender("telegram")
         if err:
@@ -104,7 +164,7 @@ def request_on_telegram(record: dict, locked: list[str], gist: str) -> Optional[
         pid, digest = record["id"], record_hash(record)
         buttons = [[("✅ Approve", f"{APPROVE_PREFIX}{pid}:{digest}"), ("✖️ Reject", f"{REJECT_PREFIX}{pid}")]]
         with tempfile.TemporaryDirectory(prefix="skill-approval-") as tmp:
-            media, as_document = _write_picture(record, profile, locked, Path(tmp))
+            media, as_document = _write_media(record, changes, profile, locked, Path(tmp))
             send = sender(pconfig, home.chat_id, _caption(profile, locked, gist, pid, digest),
                           thread_id=home.thread_id, media_files=[(str(media), False)],
                           force_document=as_document, **senders._optional_sender_kwargs(sender, buttons=buttons))

@@ -178,6 +178,10 @@ def build_rows(old: list[str], new: list[str], context: int, threshold: float,
     return rows
 
 
+class TooTall(ValueError):
+    """The picture would exceed ``render_png``'s ``max_height``; nothing was drawn."""
+
+
 class Painter:
     def __init__(self):
         from PIL import ImageFont
@@ -219,12 +223,14 @@ class Painter:
                 x += w
         return lines
 
-    def render(self, title: str, rows: list[Row], footer: str):
+    def render(self, title: str, rows: list[Row], footer: str, max_height: int | None = None):
         from PIL import Image, ImageDraw
         laid = [(r, self.layout(r.segs, GUTTER if r.kind == "hdr" else 0)) for r in rows]
         title_lines = self.layout([Seg(title, "same")]) if title else []
         h = PAD + len(title_lines) * LINE_H + (16 if title else 0)
         h += sum(len(ls) * LINE_H + 6 for _, ls in laid) + 16 + LINE_H + PAD
+        if max_height is not None and h > max_height:
+            raise TooTall(f"the picture would be {h} px tall (limit {max_height})")
         img = Image.new("RGB", (WIDTH, h), BG)
         d = ImageDraw.Draw(img)
         y = PAD
@@ -294,10 +300,11 @@ def _digest(sections: list[tuple[str, str, str]]) -> str:
 
 def render_png(sections: list[tuple[str, str, str]], *, title: str = "", context: int = 1,
                pair_threshold: float = 0.4, keep_words: int = 6, ctx_chars: int = 140,
-               max_rows: int | None = None) -> Rendered | None:
+               max_rows: int | None = None, max_height: int | None = None) -> Rendered | None:
     """PNG of ``(label, old, new)`` file sections, or None when no section changes. One section
     renders exactly as the CLI does; several get a bold header row each. ``max_rows`` caps the
-    rows drawn (phones and Telegram photo limits), ending with a row that counts the rest."""
+    rows drawn, ending with a row that counts the rest; ``max_height`` (px) raises ``TooTall``
+    instead of drawing a taller picture."""
     changed_sections = [(label, old, new) for label, old, new in sections if old != new]
     if not changed_sections:
         return None
@@ -315,7 +322,7 @@ def render_png(sections: list[tuple[str, str, str]], *, title: str = "", context
         rows = rows[:max_rows] + [Row("skip", "", [Seg(f"⋯ {hidden} more row(s) not shown", "gap")])]
     digest = _digest(changed_sections)
     footer = f"{changed} changed · {added} added · {removed} removed · diff {digest}"
-    img = Painter().render(title, rows, footer)
+    img = Painter().render(title, rows, footer, max_height)
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=False, compress_level=9)
     return Rendered(buf.getvalue(), digest, changed, added, removed)

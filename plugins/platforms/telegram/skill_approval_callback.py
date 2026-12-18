@@ -7,8 +7,9 @@ command from the tapping user through the adapter's normal inbound path, so the 
 authorization, profile scope, bot refusal and hash binding decide it, as if it were typed.
 
 Before that, a tap must come from a human (never a bot), pass the chat's callback allowlist, and
-be made in a private chat by that chat's own user: the request goes to the owner's DM, so nobody
-else's tap approves it.
+be made in this bot's Telegram home channel, a private chat, by that chat's own user: the request
+goes only to the owner's DM, so nobody else's tap (another allowlisted user in their own DM with
+the bot, a group member) approves it.
 """
 
 from __future__ import annotations
@@ -47,7 +48,9 @@ async def handle(adapter: Any, query: Any, data: str, cb: dict[str, Any], unauth
     if not await adapter._callback_authorized(query, cb, unauthorized):
         return
     chat = getattr(query.message, "chat", None)
-    if chat is None or adapter._gateway_chat_type(chat, is_forum=False) != "dm" or str(chat.id) != str(user.id):
+    home = getattr(getattr(adapter, "config", None), "home_channel", None)
+    if (chat is None or home is None or adapter._gateway_chat_type(chat, is_forum=False) != "dm"
+            or not str(chat.id) == str(user.id) == str(home.chat_id).strip()):
         await answer_callback(query, unauthorized, show_alert=True)
         return
     await answer_callback(query)
