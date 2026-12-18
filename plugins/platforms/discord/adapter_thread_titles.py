@@ -88,6 +88,8 @@ class DiscordThreadTitlesMixin:
         this asks for a public one. Failures raise to the caller, which keeps ``/new`` in place."""
         parent_id = int(parent_chat_id)
         parent = self._client.get_channel(parent_id) or await self._client.fetch_channel(parent_id)
+        if self._is_forum_parent(parent):
+            raise ValueError("a forum post needs a starter message; /new stays in place")
         thread = await parent.create_thread(name=name, type=discord.ChannelType.public_thread,
                                             auto_archive_duration=1440, reason="Hermes /new session")
         return str(thread.id)

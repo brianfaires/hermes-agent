@@ -234,6 +234,17 @@ async def test_discord_session_thread_refused_posts_no_seed_message():
 
 
 @pytest.mark.asyncio
+async def test_discord_session_thread_under_a_forum_stays_in_place():
+    """A forum post needs a starter message, so /new under a forum raises before posting anything."""
+    parent = _Parent()
+    adapter = _discord_adapter(parent)
+    adapter._is_forum_parent = lambda _parent: True
+    with pytest.raises(ValueError):
+        await adapter.create_session_thread(SUNNY, 'Chat - 2026-12-12 13:05')
+    assert parent.calls == [] and parent.sent == []
+
+
+@pytest.mark.asyncio
 async def test_new_on_a_secondary_profile_bot_opens_the_thread_on_that_bot(runtime):
     """Multiplexed: the thread, its banner and the prompt go through the bot that received /new (the
     beta profile's adapter), never the primary profile's adapter for the platform."""

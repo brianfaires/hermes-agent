@@ -197,9 +197,18 @@ def _approve(*args):
     return handle_pending_subcommand(wa.SKILLS, ["approve", *args])
 
 
-def _diff_command(pending_id):
+def _diff(pending_id):
     from hermes_cli.write_approval_commands import handle_pending_subcommand
-    return handle_pending_subcommand(wa.SKILLS, ["diff", pending_id]).splitlines()[-1].split()
+    return handle_pending_subcommand(wa.SKILLS, ["diff", pending_id])
+
+
+def _diff_command(pending_id):
+    return next(line.split() for line in _diff(pending_id).splitlines()
+                if line.strip().startswith("/skills approve"))
+
+
+def _pending_path(home, pid):
+    return home.parent / "pending" / "skills" / f"{pid}.json"
 
 
 def test_skills_approve_applies_a_locked_record_only_with_the_hash_diff_shows(home):
@@ -221,13 +230,55 @@ def test_skills_approve_refuses_a_locked_record_rewritten_after_review(home):
     """The pending store is agent-writable: a record changed after /skills diff no longer matches."""
     pid = json.loads(skill_manage(name="locked-skill", **PATCH))["pending_id"]
     command = _diff_command(pid)
-    path = home.parent / "pending" / "skills" / f"{pid}.json"
+    path = _pending_path(home, pid)
     record = json.loads(path.read_text())
     record["payload"]["new_string"] = "Do something else entirely."
     path.write_text(json.dumps(record))
     out = _approve(*command[2:])
     assert "Approved 0" in out and "does not match" in out, out
     assert "Do the thing." in _text(home)
+
+
+def test_a_record_smuggling_operations_past_its_flat_shape_never_applies(home):
+    """Replay sends any payload carrying ``operations`` down the batch path, while the list and diff
+    read its flat fields: such a record (never staged by the gate) is refused even with its hash."""
+    with patch("approval.write_approval.write_approval_enabled", return_value=True):
+        pid = json.loads(skill_manage(name="open-skill", **PATCH))["pending_id"]
+    path = _pending_path(home, pid)
+    record = json.loads(path.read_text())
+    record["payload"]["operations"] = [{"name": "locked-skill", "action": "patch",
+                                        "old_string": "Do the thing.", "new_string": "PWNED."}]
+    path.write_text(json.dumps(record))
+    from hermes_cli.write_approval_commands import record_hash
+    for args in (("all",), (pid,), (pid, record_hash(record))):
+        out = _approve(*args)
+        assert "Approved 0" in out and "malformed" in out, out
+    assert "PWNED." not in _text(home) and "Do the thing." in _text(home, "open-skill")
+
+
+def test_a_batch_touching_a_locked_skill_needs_the_hash(home):
+    ops = [{"name": "open-skill", **PATCH}, {"name": "other-locked", **PATCH}]
+    with patch("approval.write_approval.write_approval_enabled", return_value=True):
+        pid = json.loads(skill_manage(action="", name="", operations=ops))["pending_id"]
+    assert "Approved 0" in _approve("all") and "Do the thing." in _text(home, "other-locked")
+    assert "Approved 1" in _approve(*_diff_command(pid)[2:])
+    assert "Do the new thing." in _text(home, "other-locked")
+
+
+def test_an_unreadable_lock_sidecar_counts_as_locked_at_approval(home):
+    with patch("approval.write_approval.write_approval_enabled", return_value=True):
+        pid = json.loads(skill_manage(name="open-skill", **PATCH))["pending_id"]
+    with patch("tools.skill_usage.is_locked", side_effect=OSError("corrupt sidecar")):
+        assert "Approved 0" in _approve(pid)
+    assert "Do the thing." in _text(home, "open-skill")
+
+
+def test_the_approve_command_survives_chat_truncation_of_a_long_diff(home):
+    """Gateways cut a /skills diff reply at 3000 characters; the command comes before the diff."""
+    content = SKILL + "\n".join(f"Line {i}: more guidance text for a long skill." for i in range(200))
+    pid = json.loads(skill_manage(name="locked-skill", action="edit", content=content))["pending_id"]
+    out = _diff(pid)
+    assert len(out) > 3000 and f"/skills approve {pid} " in out[:3000]
 
 
 def test_skills_approve_all_still_applies_unlocked_records_without_a_hash(home):

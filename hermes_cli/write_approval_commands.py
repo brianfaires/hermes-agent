@@ -74,15 +74,28 @@ def record_hash(rec: dict) -> str:
 
 
 def _locked_skills(rec: dict) -> list[str]:
+    """The locked skills *rec* changes; ``["(malformed record)"]`` when its shape is not one the
+    write gate stages (display only; approval refuses it)."""
     from tools.skill_manager_tool import pending_locked_skills
-    return pending_locked_skills(rec.get("payload"))
+    try:
+        return pending_locked_skills(rec.get("payload"))
+    except ValueError:
+        return ["(malformed record)"]
 
 
 def _hash_refusal(subsystem: str, rec: dict, rest: list[str]) -> Optional[str]:
     """Fork: why *rec* may not apply now, or None. The pending store is agent-writable, so a write
     to a user-locked skill applies only by id with the content hash ``/skills diff`` showed: never
-    through ``approve all``, and never once the record changed after it was reviewed."""
-    if subsystem != wa.SKILLS or not (locked := _locked_skills(rec)):
+    through ``approve all``, and never once the record changed after it was reviewed. A record the
+    write gate could not have staged never applies."""
+    if subsystem != wa.SKILLS:
+        return None
+    from tools.skill_manager_tool import pending_locked_skills
+    try:
+        locked = pending_locked_skills(rec.get("payload"))
+    except ValueError as exc:
+        return f"is malformed ({exc}); reject it with /skills reject {rec['id']}"
+    if not locked:
         return None
     given = rest[1].strip().lower() if len(rest) > 1 and rest[0].lower() != "all" else ""
     if given == record_hash(rec):
@@ -194,11 +207,12 @@ def _diff(rest: list[str]) -> str:
     rec = wa.get_pending(wa.SKILLS, rest[0])
     if not rec:
         return f"No pending skill write with id '{rest[0]}'."
-    out = f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + wa.skill_pending_diff(rec)
+    out = f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n"
     if locked := _locked_skills(rec):  # fork: the hash binds the approval to exactly this diff
-        out += (f"\n\nThis changes locked skill {', '.join(locked)}. Apply exactly this change with:\n"
-                f"  /skills approve {rec['id']} {record_hash(rec)}")
-    return out
+        # Before the diff: chat surfaces truncate a long diff, and the command must survive that.
+        out += (f"This changes locked skill {', '.join(locked)}. Apply exactly the change below with:\n"
+                f"  /skills approve {rec['id']} {record_hash(rec)}\n\n")
+    return out + wa.skill_pending_diff(rec)
 
 
 _APPROVAL_VALUES = {

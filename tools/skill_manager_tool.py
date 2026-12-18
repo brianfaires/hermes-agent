@@ -44,6 +44,7 @@ from tools.skill_manager_scan import (
     _background_origin, _introduced_findings, _replaying_background_write, _scan_baseline)
 from tools.skills_guard import scan_skill, should_allow_install, format_scan_report
 from tools.skills_tool import _skills_dir
+from tools import skill_usage
 from tools.skill_usage import _held_locks, skill_file_lock
 
 logger = logging.getLogger(__name__)
@@ -716,19 +717,36 @@ def _locked_targets(targets) -> list[str]:
 
 
 def pending_locked_skills(payload: Any) -> list[str]:
-    """Fork: the user-locked skills a staged write *payload* would change, read at approval time.
-    ``/skills approve`` applies such a record only with its content hash; a payload whose targets
-    cannot be read counts as locked (fail closed)."""
-    ops = payload.get("operations") if isinstance(payload, dict) and payload.get("action") == "batch" else [payload]
-    if not isinstance(ops, list) or not ops:
-        return ["(unreadable target)"]
-    locked = set()
+    """Fork: the user-locked skills a staged write *payload* would change, read at approval time;
+    ``/skills approve`` applies such a record only with its content hash. Raises ValueError for a
+    payload whose replay (``_skill_manage_from``: any ``operations`` key takes the batch path) could
+    differ from what ``/skills diff`` renders; the write gate never stages one. A lock that cannot
+    be read counts as locked."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload is not an object")
+    if payload.get("operations") is None:
+        ops = [payload]
+    elif payload.get("action") == "batch" and isinstance(payload["operations"], list) and payload["operations"]:
+        ops = payload["operations"]
+    else:
+        raise ValueError("operations outside a batch payload")
     for op in ops:
-        if not (isinstance(op, dict) and isinstance(op.get("action"), str) and isinstance(op.get("name"), str)):
-            return ["(unreadable target)"]
-        if _locked_guard(op["name"], op["action"]) is not None:
-            locked.add(op["name"])
-    return sorted(locked)
+        if not (isinstance(op, dict) and isinstance(op.get("action"), str) and isinstance(op.get("name"), str)
+                and op["name"]):
+            raise ValueError("an operation without its own action and name")
+    return sorted({op["name"] for op in ops if op["action"] != "create" and _locked_for_approval(op["name"])})
+
+
+def _locked_for_approval(name: str) -> bool:
+    """``_locked_guard``'s lookup without its replay bypass, failing closed on an unreadable sidecar."""
+    try:
+        candidates = {name, Path(name).name}
+        if existing := _find_skill(name):
+            candidates.add(existing["path"].name)
+        return any(skill_usage.is_locked(c) for c in candidates)
+    except Exception:
+        logger.warning("locked skill lookup failed for %s; treating it as locked", name, exc_info=True)
+        return True
 
 
 def _run_write_gate(build_staging, locked=()):
@@ -754,7 +772,7 @@ def _run_write_gate(build_staging, locked=()):
             return answered
     message = decision.message if not decision.allow else (
         f"Locked skill {', '.join(locked)}: this change is staged, not applied. Ask the user to review it "
-        f"with /skills diff {record['id']}, which ends with the /skills approve command (with the change's "
+        f"with /skills diff {record['id']}, which shows the /skills approve command (with the change's "
         f"content hash) that applies it.")
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
                        "gist": gist, "message": message}, ensure_ascii=False)

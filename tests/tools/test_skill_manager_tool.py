@@ -1478,7 +1478,7 @@ class TestLockedGuard:
         """Fork: a normal turn's edit of a locked skill is staged, not applied or refused; the user's
         /skills approve applies exactly the staged change and the lock stays."""
         from approval import write_approval as wa
-        from hermes_cli.write_approval_commands import handle_pending_subcommand
+        from hermes_cli.write_approval_commands import handle_pending_subcommand, record_hash
         from tools import skill_usage
         skills = self._profile(tmp_path, monkeypatch)
         with _skill_dir(skills):
@@ -1490,10 +1490,14 @@ class TestLockedGuard:
             after = self._tree(d)
             for op, res in zip(self._MUTATIONS, results):
                 assert res["success"] is True and res["staged"] is True, (op, res)
-                assert f"/skills approve {res['pending_id']}" in res["message"], (op, res)
+                assert f"/skills diff {res['pending_id']}" in res["message"], (op, res)
             assert after == before
             patch_id = results[0]["pending_id"]
+            # Fork: a locked-skill write applies only with the content hash /skills diff shows.
             out = handle_pending_subcommand(wa.SKILLS, ["approve", patch_id])
+            assert "Do the new thing." not in (d / "SKILL.md").read_text(), out
+            out = handle_pending_subcommand(
+                wa.SKILLS, ["approve", patch_id, record_hash(wa.get_pending(wa.SKILLS, patch_id))])
             assert "Do the new thing." in (d / "SKILL.md").read_text(), out
             assert skill_usage.is_locked("locked-skill")
             # Still locked: a new foreground edit is staged again, never applied directly.
