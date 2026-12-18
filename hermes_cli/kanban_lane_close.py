@@ -217,7 +217,9 @@ def run(task_id: str, scratch: str, installs: str) -> None:
     from pm.filesystem import lock_fd
 
     scratch_dir = Path(scratch) if scratch else None
-    audit = _open_prune_log(scratch_dir.parent.parent / "logs" / "scratch-prune.log") if scratch_dir else logger
+    # The assignee's home; a card with no assignee scratch records in the data root's log.
+    home = scratch_dir.parent.parent if scratch_dir else Path(installs).parent if installs else None
+    audit = _open_prune_log(home / "logs" / "scratch-prune.log") if home else logger
     fd = -1
     try:
         if installs:  # one pass at a time per data root: a bulk archive queues, it does not fan out
@@ -264,10 +266,11 @@ def _start_user_service(argv: list[str], task_id: str) -> bool:
     left there (even detached to init) was killed mid-collect. The service gets ``/`` as its cwd,
     this process's ``HOME``, ``HERMES_HOME`` and ``PATH``, and its output goes to the journal.
 
-    False when there is no user manager to ask or it refused (no ``systemd-run``, no user bus, a
-    systemd without ``--expand-environment``); the caller then detaches the pass as before. A
+    False when there is no user manager to ask or it refused (no ``systemd-run``, no user bus);
+    the caller then detaches the pass as before. A
     ``systemd-run`` that times out may still have started the unit: the fallback pass then waits
-    on the data root's lane-close lock behind it and finds nothing left to take."""
+    on the data root's lane-close lock behind it and finds nothing left to take (and, being in
+    the caller's cgroup again, may itself be cut short; the service's pass is not)."""
     if sys.platform != "linux":
         return False
     binary = shutil.which("systemd-run")
@@ -283,8 +286,13 @@ def _start_user_service(argv: list[str], task_id: str) -> bool:
     command = [binary, "--user", "--quiet", "--collect", "--expand-environment=no", f"--unit={unit}",
                "--working-directory=/", *passed, "--", *argv]
     try:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
                                 env=env, check=False)
+        if result.returncode and b"expand-environment" in (result.stderr or b"") and "$" not in "".join(argv):
+            # systemd < 254 has no such option, and never expanded ``$`` in a command line there.
+            command.remove("--expand-environment=no")
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+                                    env=env, check=False)
     except (OSError, subprocess.SubprocessError):
         logger.debug("lane close: systemd-run failed for %s", task_id, exc_info=True)
         return False

@@ -221,8 +221,23 @@ def test_each_reclaim_is_recorded_as_it_happens(tmp_path, monkeypatch):
     assert "bbbb" not in record and "pass finished" not in record
 
 
-def _fake_user_manager(monkeypatch, returncode: int) -> list[list[str]]:
-    """``systemd-run`` answering *returncode*; the detached fallback records its argv."""
+def test_a_pass_with_no_assignee_scratch_records_in_the_data_roots_log(tmp_path):
+    root = tmp_path / "data"
+    worktrees = tmp_path / "worktrees"
+    worktrees.mkdir()
+    root.mkdir()
+    (root / "config.yaml").write_text(
+        f"worktrees:\n  install_state_checkout_roots: [{worktrees}]\n  install_state_trash: false\n",
+        encoding="utf-8")
+    _state(root / "installs", "aaaa", worktrees / "lane-one")
+    lane.run(TASK, "", str(root / "installs"))
+    record = (root / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert f"lane close {TASK}: reclaimed install state aaaa" in record
+    assert f"lane close {TASK}: pass finished (0 scratch entries removed, 1 install states reclaimed)" in record
+
+
+def _fake_user_manager(monkeypatch, returncode: int | None) -> list[list[str]]:
+    """``systemd-run`` answering *returncode*, or timing out for None."""
     from gateway import systemd_scope
 
     runs: list[list[str]] = []
@@ -233,6 +248,8 @@ def _fake_user_manager(monkeypatch, returncode: int) -> list[list[str]]:
 
     def run(cmd, **kwargs):
         runs.append(cmd)
+        if returncode is None:
+            raise subprocess.TimeoutExpired(cmd, 5)
         return subprocess.CompletedProcess(cmd, returncode, b"", b"refused" if returncode else b"")
 
     monkeypatch.setattr(lane.subprocess, "run", run)
@@ -245,6 +262,7 @@ def test_the_pass_starts_as_its_own_user_service_outside_the_callers_cgroup(monk
 
     runs = _fake_user_manager(monkeypatch, 0)
     monkeypatch.setenv("HERMES_HOME", "/h/profiles/ang")
+    monkeypatch.setenv("GITHUB_TOKEN", "fake-token-value")
     monkeypatch.setattr(compat, "popen_detached", lambda *a, **k: pytest.fail("detached in the caller's cgroup"))
     lane._spawn(TASK, "/h/profiles/ang/cache/scratch", "/h/installs")
     [cmd] = runs
@@ -253,14 +271,29 @@ def test_the_pass_starts_as_its_own_user_service_outside_the_callers_cgroup(monk
     unit = next(arg.split("=", 1)[1] for arg in head if arg.startswith("--unit="))
     assert unit.startswith(f"hermes-lane-close-{TASK}-")
     assert "--setenv=HERMES_HOME=/h/profiles/ang" in head
+    assert not any("fake-token-value" in arg for arg in cmd)  # only HOME, HERMES_HOME and PATH pass
     assert child[:5] == [sys.executable, "-I", "-B", "-c", lane._CHILD]
     assert child[5:8] == [TASK, "/h/profiles/ang/cache/scratch", "/h/installs"]
 
 
-def test_a_refused_user_service_falls_back_to_the_detached_pass(monkeypatch):
+def test_a_systemd_without_expand_environment_is_asked_again_without_it(monkeypatch):
+    runs = _fake_user_manager(monkeypatch, 0)
+
+    def run(cmd, **kwargs):
+        runs.append(list(cmd))
+        old = "--expand-environment=no" in cmd
+        return subprocess.CompletedProcess(cmd, 1 if old else 0, b"", b"unrecognized option '--expand-environment=no'" if old else b"")
+
+    monkeypatch.setattr(lane.subprocess, "run", run)
+    assert lane._start_user_service([sys.executable, "-c", "pass"], TASK)
+    assert [("--expand-environment=no" in cmd) for cmd in runs] == [True, False]
+
+
+@pytest.mark.parametrize("returncode", [1, None], ids=["refused", "timed-out"])
+def test_a_user_service_that_does_not_start_falls_back_to_the_detached_pass(monkeypatch, returncode):
     import hermes_cli._subprocess_compat as compat
 
-    runs = _fake_user_manager(monkeypatch, 1)
+    runs = _fake_user_manager(monkeypatch, returncode)
     detached: list[list[str]] = []
 
     class _Done:
