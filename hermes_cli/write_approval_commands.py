@@ -23,8 +23,9 @@ def _fmt_pending_list(subsystem: str) -> str:
     for r in records:
         origin = r.get("origin", "foreground")
         tag = " [auto]" if origin == "background_review" else ""
-        if subsystem == wa.SKILLS and (locked := _locked_skills(r)):
-            tag += f" [locked: {', '.join(locked)}]"
+        if subsystem == wa.SKILLS:
+            locked, malformed = _review_state(r)
+            tag += " [malformed: reject it]" if malformed else f" [locked: {', '.join(locked)}]" if locked else ""
         lines.append(f"  {r['id']}{tag}  {r.get('summary', '')}")
         if subsystem == wa.MEMORY:
             lines.extend(f"      {line}" for line in _matched_entries(r["payload"]))
@@ -73,14 +74,14 @@ def record_hash(rec: dict) -> str:
     return hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def _locked_skills(rec: dict) -> list[str]:
-    """The locked skills *rec* changes; ``["(malformed record)"]`` when its shape is not one the
-    write gate stages (display only; approval refuses it)."""
+def _review_state(rec: dict) -> tuple[list[str], str]:
+    """``(locked skills *rec* changes, why it is malformed or "")``. A malformed record has a shape
+    the write gate never stages, and never applies."""
     from tools.skill_manager_tool import pending_locked_skills
     try:
-        return pending_locked_skills(rec.get("payload"))
-    except ValueError:
-        return ["(malformed record)"]
+        return pending_locked_skills(rec.get("payload")), ""
+    except ValueError as exc:
+        return [], str(exc)
 
 
 def _hash_refusal(subsystem: str, rec: dict, rest: list[str]) -> Optional[str]:
@@ -90,11 +91,9 @@ def _hash_refusal(subsystem: str, rec: dict, rest: list[str]) -> Optional[str]:
     write gate could not have staged never applies."""
     if subsystem != wa.SKILLS:
         return None
-    from tools.skill_manager_tool import pending_locked_skills
-    try:
-        locked = pending_locked_skills(rec.get("payload"))
-    except ValueError as exc:
-        return f"is malformed ({exc}); reject it with /skills reject {rec['id']}"
+    locked, malformed = _review_state(rec)
+    if malformed:
+        return f"is malformed ({malformed}); reject it with /skills reject {rec['id']}"
     if not locked:
         return None
     given = rest[1].strip().lower() if len(rest) > 1 and rest[0].lower() != "all" else ""
@@ -208,8 +207,11 @@ def _diff(rest: list[str]) -> str:
     if not rec:
         return f"No pending skill write with id '{rest[0]}'."
     out = f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n"
-    if locked := _locked_skills(rec):  # fork: the hash binds the approval to exactly this diff
-        # Before the diff: chat surfaces truncate a long diff, and the command must survive that.
+    # Fork: before the diff, since chat surfaces truncate a long diff and this must survive that.
+    locked, malformed = _review_state(rec)
+    if malformed:
+        out += f"This record is malformed ({malformed}) and will not apply. Reject it: /skills reject {rec['id']}\n\n"
+    elif locked:  # the hash binds the approval to exactly this diff
         out += (f"This changes locked skill {', '.join(locked)}. Apply exactly the change below with:\n"
                 f"  /skills approve {rec['id']} {record_hash(rec)}\n\n")
     return out + wa.skill_pending_diff(rec)

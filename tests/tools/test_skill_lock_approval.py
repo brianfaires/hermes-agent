@@ -250,6 +250,7 @@ def test_a_record_smuggling_operations_past_its_flat_shape_never_applies(home):
                                         "old_string": "Do the thing.", "new_string": "PWNED."}]
     path.write_text(json.dumps(record))
     from hermes_cli.write_approval_commands import record_hash
+    assert "malformed" in _diff(pid) and "/skills approve" not in _diff(pid)
     for args in (("all",), (pid,), (pid, record_hash(record))):
         out = _approve(*args)
         assert "Approved 0" in out and "malformed" in out, out
