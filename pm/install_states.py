@@ -16,7 +16,11 @@ checkout sat where this process can see that it was deleted -- under the data ro
 ``installs/`` (scratch clones, the runtime checkout) or directly in a ``.worktrees/`` dir that
 still exists. A checkout elsewhere (``~/.cache/review-1/head``, a scratch clone outside the data
 root) can never be proved deleted, so its missing checkout alone would keep the state forever. It
-is reclaimed once the state has also gone unused for ``worktrees.install_state_retention_days``:
+is reclaimed once the state has also gone unused for ``worktrees.install_state_retention_days``,
+unless it sat under a directory named in ``worktrees.install_state_checkout_roots`` that still
+exists (a worktree root outside the data root, such as ``/home/me/worktrees``): the operator vouches
+that a checkout missing there was deleted, so it goes at once like one under ``.worktrees/``.
+Otherwise it waits for the retention period:
 every sync recreates ``inputs/`` and every launch takes a generation lease (moving its dir under
 ``leases/``), so a checkout that still exists behind a mount boundary and is used at all keeps
 its state. One unused for longer is rebuilt by ``hermes pm repair`` / the next activation.
@@ -36,7 +40,9 @@ unlocked, pruned and never keeps a state. A state touched within the last hour i
 superseded either: one being built may not hold its lock yet.
 
 Removal moves the state to the trash with ``gio trash`` where gio exists, so a wrong call can be
-undone and the space comes back when the trash is emptied; elsewhere the state is deleted.
+undone and the space comes back when the trash is emptied; elsewhere the state is deleted. With
+``worktrees.install_state_trash: false`` it is deleted everywhere: the state is rebuilt on the next
+activation, and a host whose trash is emptied only weekly gets its space back now.
 """
 
 from __future__ import annotations
@@ -62,10 +68,23 @@ _TRASH_TIMEOUT_SECONDS = 120
 _LOCK_ENTRIES = frozenset({".install.lock", "locks"})
 
 
-def _provably_deleted(root: Path, data_root: Path) -> bool:
-    if root.exists():
+def _missing(path: Path) -> bool:
+    """Only an absent path: a checkout this process may not stat (EACCES, a stale or disconnected
+    mount) still exists as far as reclaiming its state goes."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
         return False
-    return root.is_relative_to(data_root) or (root.parent.name == ".worktrees" and root.parent.is_dir())
+    return False
+
+
+def _provably_deleted(root: Path, data_root: Path, checkout_roots: tuple[Path, ...] = ()) -> bool:
+    if not _missing(root):
+        return False
+    return (root.is_relative_to(data_root) or (root.parent.name == ".worktrees" and root.parent.is_dir())
+            or any(root != base and root.is_relative_to(base) for base in checkout_roots))
 
 
 def _last_used(state: Path) -> float:
@@ -136,13 +155,33 @@ def _store_setting(data_root: Path, key: str, default):
     Read RAW (the file as written; *default* stands in for the key's default): a MERGED read of a
     home other than the active one binds that home's secret scope to expand ``${VAR}``, which
     parses its ``.env`` with python-dotenv, and `hermes pm gc` runs in PM's isolated runtime, which
-    does not ship dotenv. Both settings are plain numbers: an unexpanded ``${VAR}`` is not one, so
-    the callers turn the collector off rather than guess."""
+    does not ship dotenv. The settings are plain numbers, booleans and absolute paths: an
+    unexpanded ``${VAR}`` is none of them, so the callers take the safe side rather than guess
+    (collector off, path ignored, trash kept)."""
     from hermes_cli.config import cfg_get
     from hermes_cli.config_store import ConfigLayer, ConfigStore
 
     return cfg_get(ConfigStore.for_home(data_root).read(ConfigLayer.RAW, readonly=True),
                    "worktrees", key, default=default)
+
+
+def _checkout_roots(data_root: Path) -> tuple[Path, ...]:
+    """``worktrees.install_state_checkout_roots``: directories in which a checkout this process
+    cannot find was deleted rather than hidden behind a mount. Absolute paths of directories that
+    exist, as written and resolved; ``~`` is not expanded (profile processes run with their own
+    ``HOME``), and a filesystem root or anything else is ignored."""
+    configured = _store_setting(data_root, "install_state_checkout_roots", [])
+    roots: list[Path] = []
+    for raw in configured if isinstance(configured, list) else []:
+        path = Path(raw.strip()) if isinstance(raw, str) and raw.strip() else None
+        if path is not None and path.is_absolute() and path.parent != path and path.is_dir():
+            roots += [path, path.resolve()]
+    return tuple(dict.fromkeys(roots))
+
+
+def _trash_enabled(data_root: Path) -> bool:
+    """``worktrees.install_state_trash`` (default true); only an explicit false deletes."""
+    return _store_setting(data_root, "install_state_trash", True) is not False
 
 
 def _retention_seconds(data_root: Path) -> float | None:
@@ -156,7 +195,8 @@ def _keep_recent(data_root: Path) -> int | None:
     return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else None
 
 
-def _is_orphan(state: Path, data_root: Path, retention: float | None) -> bool:
+def _is_orphan(state: Path, data_root: Path, retention: float | None,
+               checkout_roots: tuple[Path, ...] = ()) -> bool:
     record = state / "inputs" / ".project-root"
     if not state.is_dir() or not record.is_file():
         return False
@@ -164,9 +204,9 @@ def _is_orphan(state: Path, data_root: Path, retention: float | None) -> bool:
         root = record.read_text(encoding="utf-8-sig").strip()
     except OSError:
         return False
-    if not root or Path(root).exists():
+    if not root or not _missing(Path(root)):
         return False
-    return _provably_deleted(Path(root), data_root) or (
+    return _provably_deleted(Path(root), data_root, checkout_roots) or (
         retention is not None and time.time() - _last_used(state) > retention)
 
 
@@ -176,8 +216,8 @@ def orphan_install_states(installs: Path) -> list[Path]:
     if not installs.is_dir():
         return []
     data_root = installs.resolve().parent
-    retention = _retention_seconds(installs.parent)
-    return [state for state in sorted(installs.iterdir()) if _is_orphan(state, data_root, retention)]
+    retention, roots = _retention_seconds(installs.parent), _checkout_roots(installs.parent)
+    return [state for state in sorted(installs.iterdir()) if _is_orphan(state, data_root, retention, roots)]
 
 
 def _live_states(installs: Path) -> set[str] | None:
@@ -349,14 +389,14 @@ def _held_by_a_process(state: Path) -> bool:
     return held is None or state.name in held
 
 
-def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool]) -> list[Path]:
+def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool], *, trash: bool = True) -> list[Path]:
     """Remove each unheld candidate that is still eligible; returns what was removed.
 
     Each candidate is re-checked under its install lock right before removal: removing a large
     state takes long enough for another state to be synced or launched (lease taken and
     released), or a test run started on it, since the candidates were listed, and that use must
-    keep it."""
-    trash = _trash_command()
+    keep it. *trash* False deletes even where ``gio`` exists (``worktrees.install_state_trash``)."""
+    command = _trash_command() if trash else None
     removed: list[Path] = []
     for state in candidates:
         emptied = trashed = False
@@ -364,8 +404,8 @@ def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool]) -> 
             if not locked or not still_eligible(state) or _leased(state) or _held_by_a_process(state):
                 logger.debug("install state %s is held or back in use; skipped", state.name)
                 continue
-            if trash:
-                trashed = _trash(state, trash)
+            if command:
+                trashed = _trash(state, command)
             else:
                 emptied = _remove_contents(state)
                 if emptied:  # still under the lock: only the record is left, so it goes last
@@ -398,16 +438,18 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
     if not installs.is_dir():
         return []
     data_root = installs.resolve().parent
-    retention = _retention_seconds(installs.parent)
-    candidates = [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention)]
-    return _collect(candidates, lambda state: _is_orphan(state, data_root, retention))
+    retention, roots = _retention_seconds(installs.parent), _checkout_roots(installs.parent)
+    candidates = [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention, roots)]
+    return _collect(candidates, lambda state: _is_orphan(state, data_root, retention, roots),
+                    trash=_trash_enabled(installs.parent))
 
 
 def collect_superseded_install_states(installs: Path) -> list[Path]:
     """Remove the superseded state dirs (:func:`superseded_install_states`); returns them.
     One synced, launched or used through git since it was listed is kept."""
     listed = {state: _recency(state) for state in superseded_install_states(installs)}
-    return _collect(sorted(listed), lambda state: state.is_dir() and _recency(state) <= listed[state])
+    return _collect(sorted(listed), lambda state: state.is_dir() and _recency(state) <= listed[state],
+                    trash=_trash_enabled(installs.parent))
 
 
 def collect_install_states(installs: Path) -> list[Path]:
