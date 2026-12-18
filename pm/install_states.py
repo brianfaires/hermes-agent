@@ -131,11 +131,17 @@ def _store_setting(data_root: Path, key: str, default):
     """A ``worktrees`` setting from the config of the data root that owns ``installs/``.
     Every profile of that root shares the store, so the active profile's config must not decide
     for the others: a named profile without the key would apply the default to a state the root
-    opted out of reclaiming."""
+    opted out of reclaiming.
+
+    Read RAW (the file as written; *default* stands in for the key's default): a MERGED read of a
+    home other than the active one binds that home's secret scope to expand ``${VAR}``, which
+    parses its ``.env`` with python-dotenv, and `hermes pm gc` runs in PM's isolated runtime, which
+    does not ship dotenv. Both settings are plain numbers: an unexpanded ``${VAR}`` is not one, so
+    the callers turn the collector off rather than guess."""
     from hermes_cli.config import cfg_get
     from hermes_cli.config_store import ConfigLayer, ConfigStore
 
-    return cfg_get(ConfigStore.for_home(data_root).read(ConfigLayer.MERGED, readonly=True),
+    return cfg_get(ConfigStore.for_home(data_root).read(ConfigLayer.RAW, readonly=True),
                    "worktrees", key, default=default)
 
 
