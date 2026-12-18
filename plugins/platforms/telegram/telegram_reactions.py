@@ -42,6 +42,16 @@ def _reactor_admitted(adapter, user, chat) -> bool:
     return adapter._is_user_authorized_from_message(SimpleNamespace(from_user=user, chat=chat))
 
 
+def _group_triggered(adapter, chat_id: str, reacted_to) -> bool:
+    """The group trigger rules a typed message meets, for a reaction: a free-response chat,
+    ``require_mention`` off, or a reaction to this bot's own message (as a reply to the bot would
+    be). A reaction names no bot, so with ``require_mention`` on, several Hermes bots in one group
+    see it and only the one whose message it marks takes the turn. Unaddressed reactions are dropped,
+    never observed as context."""
+    return (chat_id in adapter._telegram_free_response_chats() or not adapter._telegram_require_mention()
+            or reacted_to is not None)
+
+
 async def handle_reaction(adapter, update) -> None:
     """Deliver *update*'s ``message_reaction`` as the reacting human's turn, or drop it."""
     reaction = getattr(update, "message_reaction", None)
@@ -63,6 +73,8 @@ async def handle_reaction(adapter, update) -> None:
     # The update carries only the message id. The sent index holds the text of what the bot said, so
     # the turn reads like a reply to that message; a human's message or a voice note is not in it.
     reacted_to = await asyncio.to_thread(rich_sent_store.lookup, chat_id, target)
+    if chat.type != "private" and not _group_triggered(adapter, chat_id, reacted_to):
+        return
     if reacted_to is None:
         logger.info("[Telegram] reaction target %s has no indexed text; the turn carries only its id", target)
     source = adapter.build_source(
