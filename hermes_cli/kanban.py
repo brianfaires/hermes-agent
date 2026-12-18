@@ -1042,9 +1042,37 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
-        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+        unblock = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
+        released: dict[str, str] = {}
+        triage_refused: set[str] = set()
+
+        def op(tid):
+            # A triage card (block-loop routing, `create --triage`) leaves as-is via
+            # release_triage_task — never through the blocked/scheduled path, and only
+            # with a reason, since triage exists to make a human look first.
+            task = kb.get_task(conn, tid)
+            if task is None or task.status != "triage":
+                return unblock(tid)
+            if not reason:
+                triage_refused.add(tid)
+                return False
+            landed = kb.release_triage_task(conn, tid, actor=author, reason=reason)
+            if landed:
+                released[tid] = landed
+            return bool(landed)
+
+        def ok_msg(tid):
+            if tid in released:
+                return f"Released {tid} from triage → {released[tid]}{suffix}"
+            return f"Unblocked {tid}{suffix}"
+
+        def fail_msg(tid):
+            if tid in triage_refused:
+                return (f"cannot unblock {tid}: it is in triage; pass --reason to release it "
+                        f"as-is (or `kanban specify` to rewrite it first)")
+            return f"cannot unblock {tid} (not blocked/scheduled/triage?)"
+
+        return _bulk_apply(ids, op, ok_msg, fail_msg)
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
@@ -1390,7 +1418,7 @@ Common subcommands:
   `attach <id> <path>`  Attach a local file; `attachments <id>` to list
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer
-  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work (with --until, the dispatcher wakes it at the deadline); `unblock <id>` to revive
+  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work (with --until, the dispatcher wakes it at the deadline); `unblock <id>` to revive (a triage card needs `--reason`; it is released as-is)
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts
