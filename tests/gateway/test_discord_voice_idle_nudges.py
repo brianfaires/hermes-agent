@@ -128,7 +128,8 @@ async def _run_out(adapter):
 
 
 def _timeline(events):
-    return [(e[0], e[-1]) for e in events]
+    # Whole seconds: a nudge's real (sub-millisecond here) duration comes off the next wait.
+    return [(e[0], round(e[-1])) for e in events]
 
 
 class TestIdleCycle:
@@ -210,6 +211,57 @@ class TestNudgeSpeech:
         c.adapter._reset_voice_timeout(GID)
         await _run_out(c.adapter)
         assert _timeline(c.events) == [("nudge", 600), ("leave", 900), ("posted", 900)]
+
+    @pytest.mark.asyncio
+    async def test_nudge_dropped_when_someone_starts_talking_during_synthesis(self, call):
+        c = call.make()
+        synthesize, calls = c.adapter._text_to_speech, []
+
+        async def tts(phrase, audio_path):
+            result = await synthesize(phrase, audio_path)
+            calls.append(phrase)
+            if len(calls) == 1:
+                c.receiver.talking = True  # starts talking while the first nudge is synthesized
+            return result
+        c.adapter._text_to_speech = tts
+        c.clock.at[500] = lambda: setattr(c.receiver, "talking", False)
+        c.adapter._reset_voice_timeout(GID)
+        await _run_out(c.adapter)
+        assert _timeline(c.events) == [("nudge", 300), ("nudge", 600), ("leave", 900), ("posted", 900)]
+        assert len(c.mixer.heard) == 1  # only the 600 s nudge played
+
+    @pytest.mark.asyncio
+    async def test_a_failing_busy_probe_does_not_stop_the_leave(self, call):
+        c = call.make()
+        c.receiver.someone_speaking = MagicMock(side_effect=RuntimeError("receiver gone"))
+        c.adapter._reset_voice_timeout(GID)
+        await _run_out(c.adapter)
+        assert _timeline(c.events) == [("leave", 900), ("posted", 900)]
+        assert c.mixer.heard == []
+
+    @pytest.mark.asyncio
+    async def test_activity_during_synthesis_leaves_no_audio_file(self, call, tmp_path):
+        c = call.make()
+        gate, started, written = asyncio.Event(), asyncio.Event(), []
+
+        async def tts(phrase, audio_path):
+            started.set()
+            await gate.wait()  # the TTS thread is still working when activity cancels the timer
+            path = tmp_path / f"late_{len(written)}.mp3"
+            path.write_text(phrase, encoding="utf-8")
+            written.append(path)
+            return {"success": True, "file_path": str(path)}
+        c.adapter._text_to_speech = tts
+        c.adapter._reset_voice_timeout(GID)
+        await asyncio.wait_for(started.wait(), 5)
+        first = c.adapter._voice_timeout_tasks[GID]
+        c.adapter._cancel_voice_timeout(GID)  # what activity does before re-arming
+        await asyncio.gather(first, return_exceptions=True)  # the handler swallows the cancel
+        gate.set()
+        for _ in range(20):
+            await _real_sleep(0)
+        assert written and not any(p.exists() for p in written)
+        assert c.mixer.heard == []
 
     @pytest.mark.asyncio
     async def test_nudges_never_repeat_back_to_back(self, call):
