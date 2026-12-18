@@ -468,21 +468,40 @@ def _preview_read(path: Optional[Path]) -> Optional[str]:
 
 
 def _skill_md_name(text: Optional[str]) -> Any:
-    """The frontmatter ``name`` of a SKILL.md text as ``_find_skill`` reads it (None for none)."""
-    return parse_frontmatter((text or "")[:4000])[0].get("name") if text else None
+    """The frontmatter ``name`` of a SKILL.md text as ``_find_skill`` reads it from disk (newlines
+    normalized, first 4000 characters); None for no file."""
+    if text is None:
+        return None
+    return parse_frontmatter(text.replace("\r\n", "\n").replace("\r", "\n")[:4000])[0].get("name")
+
+
+def _batch_preview_guard(ops: list, action: str, skill: Any, label: str, first: list) -> None:
+    """Fork: refuse a multi-op batch whose later ops might resolve to a different skill on replay
+    than on disk now (the replay resolves each op's name after the earlier ops applied). Kept to
+    the shape an edit to one locked skill takes: every op on one existing skill, no create or
+    nested SKILL.md (either adds a skill a later name could match)."""
+    if len(ops) < 2:
+        return
+    if action in {"create", "delete"}:
+        raise ValueError(f"a batch with a {action} cannot be previewed")
+    first[:] = first or [skill]
+    if skill != first[0]:
+        raise ValueError("a batch that changes more than one skill cannot be previewed")
+    if label != "SKILL.md" and posixpath.basename(label) == "SKILL.md":
+        raise ValueError("a batch that writes a nested SKILL.md cannot be previewed")
 
 
 def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Fork: ``(skill/file, before, after)`` for every file a staged skill write changes, with a
     batch's ops folded in order (one entry per file, first base to final content), for the diff
     picture of a locked-skill approval request. Files are keyed by the skill directory the write
-    resolves to, so two spellings of one skill or file fold together and two skills sharing a
-    name stay apart. A created or deleted file says so in its label; deleting a skill lists every
-    file in it.
+    resolves to, so two spellings of one skill or file fold together. A created or deleted file
+    says so in its label; deleting a skill lists every file in it.
 
     The picture is what the user approves, so it must show everything approving applies. Raises
-    ``ValueError`` when it cannot: an op without a name, an action it cannot fold, or a patch
-    that would not apply (approving would then fail or differ from the picture)."""
+    ``ValueError`` when it cannot: an op without a name or on a skill that does not exist, an
+    action it cannot fold, a patch that would not apply, removing SKILL.md or a missing file, or
+    a batch outside ``_batch_preview_guard``'s shape or that renames its skill at any step."""
     payload = record.get("payload") or {}
     ops = payload.get("operations") if payload.get("action") == "batch" else [payload]
     if not isinstance(ops, list) or not ops:
@@ -490,6 +509,7 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
     names: dict[Any, str] = {}
     before: dict[tuple[Any, str], Optional[str]] = {}
     current: dict[tuple[Any, str], Optional[str]] = {}
+    first: list = []
 
     def touch(skill: Any, skill_dir: Optional[Path], label: str) -> tuple[Any, str]:
         key = (skill, label)
@@ -497,21 +517,18 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
             before[key] = current[key] = _preview_read(skill_dir / label if skill_dir else None)
         return key
 
-    created: set[str] = set()
     for op in ops:
         if not isinstance(op, dict) or not isinstance(op.get("name"), str) or not op["name"]:
             raise ValueError("an operation without its own skill name")
         action, leaf = op.get("action", ""), Path(op["name"]).name
         skill_dir = _find_skill_path(op["name"]) if action != "create" else None
-        if action == "create":
-            created.add(leaf)
-        elif skill_dir is None and leaf not in created:
+        if skill_dir is None and action != "create":
             raise ValueError(f"skill {op['name']!r} does not exist")
         skill = skill_dir.resolve() if skill_dir else leaf
         names.setdefault(skill, skill_dir.name if skill_dir else leaf)
         if action == "delete":
-            files = sorted(p.relative_to(skill_dir).as_posix() for p in skill_dir.rglob("*") if p.is_file()) \
-                if skill_dir else ["SKILL.md"]
+            _batch_preview_guard(ops, action, skill, "", first)
+            files = sorted(p.relative_to(skill_dir).as_posix() for p in skill_dir.rglob("*") if p.is_file())
             if len(files) > _PREVIEW_DELETE_MAX_FILES:
                 raise ValueError(f"deleting {len(files)} files is too many to preview")
             for key in [*(touch(skill, skill_dir, f) for f in files), *(k for k in current if k[0] == skill)]:
@@ -519,17 +536,16 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
             continue
         if (fold := _FILE_FOLDS.get(action)) is None:
             raise ValueError(f"cannot preview a {action!r} operation")
-        key = touch(skill, skill_dir, _preview_label(action, op))
-        if len(ops) > 1 and key[1] != "SKILL.md" and posixpath.basename(key[1]) == "SKILL.md":
-            raise ValueError("a batch that writes a nested SKILL.md cannot be previewed")  # it adds or drops a skill
-        if action == "remove_file" and (key[1] == "SKILL.md" or current[key] is None):
-            raise ValueError(f"cannot remove {key[1]!r}: it is SKILL.md or does not exist")
+        label = _preview_label(action, op)
+        _batch_preview_guard(ops, action, skill, label, first)
+        key = touch(skill, skill_dir, label)
+        if action == "remove_file" and (label == "SKILL.md" or current[key] is None):
+            raise ValueError(f"cannot remove {label!r}: it is SKILL.md or does not exist")
+        name_before = _skill_md_name(current[key]) if label == "SKILL.md" else None
         current[key] = None if action == "remove_file" else fold(current[key] or "", op)
-    if len(ops) > 1 and any(label == "SKILL.md" and before[(skill, label)] is not None
-                            and _skill_md_name(before[(skill, label)]) != _skill_md_name(new)
-                            for (skill, label), new in current.items()):
-        # A later op's skill name resolves against the renamed skill on replay, not the one on disk.
-        raise ValueError("a batch that renames a skill cannot be previewed")
+        if len(ops) > 1 and label == "SKILL.md" and _skill_md_name(current[key]) != name_before:
+            # Checked after every op: a later op's name resolves against the renamed skill on replay.
+            raise ValueError("a batch that renames its skill cannot be previewed")
 
     changes = []
     for (skill, label), old in before.items():

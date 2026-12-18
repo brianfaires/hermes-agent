@@ -7,6 +7,7 @@ Reject buttons carrying the exact ``/skills approve <id> <hash>``), from a Kanba
 attended session alike, and nothing applies until that command runs.
 """
 
+import hashlib
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -215,22 +216,33 @@ def test_path_and_name_aliases_fold_into_one_file(tmp_path):
 
 @pytest.mark.parametrize("ops, why", [
     ([{"action": "patch", "name": "a", "old_string": "name: a", "new_string": "name: y"},
-      {"action": "remove_file", "name": "y", "file_path": "references/z.md"}], "does not exist"),
+      {"action": "remove_file", "name": "y", "file_path": "references/z.md"}], "renames"),
+    ([{"action": "patch", "name": "a", "old_string": "name: a", "new_string": "name: t"},
+      {"action": "write_file", "name": "a", "file_path": "references/z.md", "file_content": "x"},
+      {"action": "patch", "name": "a", "old_string": "name: t", "new_string": "name: a"}], "renames"),
+    ([{"action": "write_file", "name": "a", "file_path": "references/z.md", "file_content": "x"},
+      {"action": "write_file", "name": "b", "file_path": "references/z.md", "file_content": "x"}], "more than one"),
+    ([{"action": "create", "name": "fresh", "content": "---\nname: fresh\ndescription: d\n---\n"},
+      {"action": "write_file", "name": "a", "file_path": "references/z.md", "file_content": "x"}], "create"),
+    ([{"action": "write_file", "name": "nope", "file_path": "references/z.md", "file_content": "x"}], "does not exist"),
     ([{"action": "patch", "name": "a", "old_string": "name: a", "new_string": "name: b"},
       {"action": "write_file", "name": "a", "file_path": "references/z.md", "file_content": "x"}], "renames"),
     ([{"action": "remove_file", "name": "a", "file_path": "references/missing.md"}], "does not exist"),
     ([{"action": "remove_file", "name": "a", "file_path": "SKILL.md"}], "SKILL.md"),
     ([{"action": "write_file", "name": "a", "file_path": "foo/SKILL.md", "file_content": "x"},
       {"action": "write_file", "name": "foo", "file_path": "references/z.md", "file_content": "x"}], "nested"),
-], ids=["later-op-on-renamed-name", "batch-renames", "remove-missing", "remove-skill-md", "nested-skill-md"])
+], ids=["later-op-on-renamed-name", "rename-and-back", "two-skills", "create-in-batch", "missing-skill",
+        "batch-renames", "remove-missing", "remove-skill-md", "nested-skill-md"])
 def test_a_batch_whose_replay_could_resolve_differently_is_not_previewed(tmp_path, ops, why):
     """The replay resolves each op's skill after the earlier ops applied; when that could differ
     from the disk the preview reads, no picture (and no request) is made."""
-    skill_dir = tmp_path / "a"
-    skill_dir.mkdir()
-    (skill_dir / "SKILL.md").write_text("---\nname: a\ndescription: d\n---\n")
+    dirs = {}
+    for name in ("a", "b"):
+        dirs[name] = tmp_path / name
+        dirs[name].mkdir()
+        (dirs[name] / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\n---\n")
     rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": ops} if len(ops) > 1 else ops[0]}
-    with patch("approval.write_approval._find_skill_path", side_effect={"a": skill_dir}.get), \
+    with patch("approval.write_approval._find_skill_path", side_effect=dirs.get), \
             pytest.raises(ValueError, match=why):
         wa.skill_pending_file_changes(rec)
 
@@ -266,20 +278,25 @@ def test_removed_binary_and_empty_files_and_whole_skill_deletes_all_show(tmp_pat
     (one / "assets" / "logo.png").write_bytes(PNG_MAGIC + b"\xff\x00")
     (one / "empty.md").write_text("")
     dirs = {"a/dup": one, "b/dup": two}
-    rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": [
-        {"action": "remove_file", "name": "a/dup", "file_path": "assets/logo.png"},
-        {"action": "remove_file", "name": "a/dup", "file_path": "empty.md"},
-        {"action": "write_file", "name": "a/dup", "file_path": "new.md", "file_content": ""},
-        {"action": "patch", "name": "b/dup", "content": "rewritten\n"},
-        {"action": "delete", "name": "a/dup"}]}}
-    with patch("approval.write_approval._find_skill_path", side_effect=dirs.get):
-        changes = {label: (old, new) for label, old, new in wa.skill_pending_file_changes(rec)}
-    assert changes["dup/assets/logo.png (deleted)"][0].startswith("(binary file, 10 bytes, sha256 ")
-    assert changes["dup/empty.md (deleted)"] == ("(empty file)\n", "")
-    assert changes["dup/SKILL.md (deleted)"] == ("a\n", "")         # the skill a/dup, deleted whole
-    assert changes["dup/SKILL.md"] == ("b\n", "rewritten\n")        # b/dup: its own entry, not a/dup's
-    assert "dup/new.md (new file)" not in changes                    # created then deleted with the skill
-    assert len(changes) == 4
+    logo = f"(binary file, 10 bytes, sha256 {hashlib.sha256(PNG_MAGIC + bytes([255, 0])).hexdigest()[:12]})\n"
+
+    def changes(*ops):
+        payload = {"action": "batch", "operations": list(ops)} if len(ops) > 1 else ops[0]
+        with patch("approval.write_approval._find_skill_path", side_effect=dirs.get):
+            return {label: (old, new) for label, old, new in
+                    wa.skill_pending_file_changes({"id": "deadbeef", "payload": payload})}
+
+    assert changes({"action": "remove_file", "name": "a/dup", "file_path": "assets/logo.png"},
+                   {"action": "remove_file", "name": "a/dup", "file_path": "empty.md"},
+                   {"action": "write_file", "name": "a/dup", "file_path": "new.md", "file_content": ""}) == {
+        "dup/assets/logo.png (deleted)": (logo, ""),
+        "dup/empty.md (deleted)": ("(empty file)\n", ""),
+        "dup/new.md (new file)": ("", "(empty file)\n")}
+    assert changes({"action": "delete", "name": "a/dup"}) == {        # the whole skill a/dup, every file
+        "dup/SKILL.md (deleted)": ("a\n", ""), "dup/assets/logo.png (deleted)": (logo, ""),
+        "dup/empty.md (deleted)": ("(empty file)\n", "")}
+    assert changes({"action": "patch", "name": "b/dup", "content": "rewritten\n"}) == {
+        "dup/SKILL.md": ("b\n", "rewritten\n")}                      # b/dup's own SKILL.md, not a/dup's
 
 
 def test_a_change_the_font_cannot_draw_or_that_draws_too_tall_goes_as_text(tmp_path):
@@ -297,12 +314,3 @@ def test_a_change_the_font_cannot_draw_or_that_draws_too_tall_goes_as_text(tmp_p
 def test_an_edit_that_changes_nothing_sends_no_request(home, monkeypatch):
     res, sent = _requested(monkeypatch, action="patch", content=SKILL)
     assert sent == [] and "approval_requested" not in res
-
-
-def test_a_batch_that_creates_a_skill_and_writes_into_it_is_previewed(tmp_path):
-    rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": [
-        {"action": "create", "name": "fresh", "content": "---\nname: fresh\ndescription: d\n---\n"},
-        {"action": "write_file", "name": "fresh", "file_path": "references/a.md", "file_content": "a\n"}]}}
-    with patch("approval.write_approval._find_skill_path", return_value=None):
-        labels = [label for label, _old, _new in wa.skill_pending_file_changes(rec)]
-    assert labels == ["fresh/SKILL.md (new file)", "fresh/references/a.md (new file)"]
