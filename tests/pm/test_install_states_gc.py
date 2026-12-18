@@ -228,3 +228,40 @@ def test_state_used_while_another_orphan_is_removed_is_kept(tmp_path, monkeypatc
     monkeypatch.setattr(pm.install_states.shutil, "rmtree", remove_then_launch)
     assert collect_orphan_install_states(installs) == [deleted]
     assert (used / "environments" / "gen" / "venv").is_dir()
+
+
+def test_configured_checkout_roots_make_a_missing_checkout_provably_deleted(tmp_path):
+    """A worktree root outside the data root (``install_state_checkout_roots``): a checkout missing
+    from one that exists goes at once, without waiting out the retention period."""
+    root = tmp_path / "home"
+    worktrees = tmp_path / "worktrees"
+    worktrees.mkdir()
+    root.mkdir()
+    (root / "config.yaml").write_text(
+        "worktrees:\n  install_state_checkout_roots:\n"
+        f"    - {worktrees}\n    - {tmp_path / 'unmounted'}\n    - relative/trees\n    - 7\n",
+        encoding="utf-8")
+    installs = root / "installs"
+    removed = _state(installs, "aaaa", worktrees / "lane-a")
+    nested = _state(installs, "bbbb", worktrees / "group" / "lane-b")
+    unmounted = _state(installs, "cccc", tmp_path / "unmounted" / "lane-c")  # root missing: not proof
+    elsewhere = _state(installs, "dddd", tmp_path / "review" / "lane-d")  # never configured
+    relative = _state(installs, "eeee", Path("relative") / "trees" / "lane-e")
+    assert orphan_install_states(installs) == [removed, nested]
+    assert collect_orphan_install_states(installs) == [removed, nested]
+    assert all(p.is_dir() for p in (unmounted, elsewhere, relative))
+
+
+@pytest.mark.parametrize(("setting", "reclaimed"), [(None, False), ("true", False), ("false", True)])
+def test_install_state_trash_false_deletes_where_gio_exists(tmp_path, monkeypatch, setting, reclaimed):
+    """With the trash on, gio decides (here a trash that refuses); ``false`` never asks it."""
+    import pm.install_states
+
+    root = tmp_path / "home"
+    root.mkdir()
+    if setting is not None:
+        (root / "config.yaml").write_text(f"worktrees:\n  install_state_trash: {setting}\n", encoding="utf-8")
+    monkeypatch.setattr(pm.install_states, "_trash_command", lambda: ["false"])
+    state = _state(root / "installs", "aaaa", root / "cache" / "scratch" / "gone")
+    assert (collect_orphan_install_states(root / "installs") == [state]) is reclaimed
+    assert state.exists() is not reclaimed

@@ -371,6 +371,16 @@ def _is_managed_scratch_path(p: Path) -> bool:
 
 
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
+    """The card's lane is closed: its workspace (:func:`_cleanup_workspace_dirs`), then, where the
+    data root opted in, its tagged scratch and orphan install states (``kanban_lane_close``)."""
+    try:
+        _cleanup_workspace_dirs(conn, task_id)
+    finally:
+        from hermes_cli.kanban_lane_close import schedule
+        schedule(conn, task_id)
+
+
+def _cleanup_workspace_dirs(conn: sqlite3.Connection, task_id: str) -> None:
     """Remove a task's scratch workspace dir and kill its stale tmux session.
     Called from :func:`complete_task` and :func:`archive_task` after the transaction commits;
     best-effort so cleanup never blocks completion. ``scratch`` is removed; ``worktree``

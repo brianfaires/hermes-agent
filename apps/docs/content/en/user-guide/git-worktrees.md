@@ -298,6 +298,15 @@ worktrees:
   install_state_keep_recent: 2 # dependency state of checkouts that still exist: besides the live
                                # install, the 2 most recently used idle ones are kept and older idle
                                # ones reclaimed (rebuilt on next use); 0 = off. Also root config.
+  install_state_checkout_roots: [] # absolute dirs (no ~) where you keep worktrees outside the data
+                               # root: a checkout missing from one that exists counts as deleted,
+                               # so its dependency state goes at once, like one under .worktrees/
+  install_state_trash: true    # false = reclaimed dependency state is deleted, not moved to the trash
+  lane_close_cleanup: false    # true = when a Kanban card completes or is archived, a detached pass
+                               # deletes the assignee's scratch entries named with the card id
+                               # (t_1a2b3c4d-*, rev-t_1a2b3c4d) and reclaims orphan dependency state.
+                               # Entries in use by a live process, or holding uncommitted or
+                               # unpushed git work, are kept for the hourly idle prune. Root config.
 ```
 
 There is no limit on how many trees may exist: hundreds of parallel subagents
