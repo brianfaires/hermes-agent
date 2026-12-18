@@ -444,7 +444,7 @@ def _preview_label(action: str, op: dict[str, Any]) -> str:
     if action in {"create", "edit"} or (action == "patch" and op.get("content")):
         return "SKILL.md"
     label = posixpath.normpath(str(op.get("file_path") or "SKILL.md"))
-    if label.startswith(("/", "../")) or label in {".", ".."}:
+    if label.startswith(("/", "../")) or label in {".", ".."} or "\\" in label:
         raise ValueError(f"file path {op.get('file_path')!r} is outside the skill")
     return label
 
@@ -453,18 +453,23 @@ _PREVIEW_READ_MAX = 256 * 1024   # a bigger file previews as its size only
 _PREVIEW_DELETE_MAX_FILES = 100
 
 
+class _StandIn(str):
+    """A preview line standing in for a file it cannot show as text (binary or too big): enough to
+    show the file removed, never a base to fold an edit onto."""
+
+
 def _preview_read(path: Optional[Path]) -> Optional[str]:
     """A file's text for the preview, None when it does not exist; a file that is not UTF-8 text
     reads as a one-line stand-in naming its size and hash, so removing it still shows."""
     if path is None or not path.is_file():
         return None
     if (size := path.stat().st_size) > _PREVIEW_READ_MAX:
-        return f"(file of {size} bytes, too big to preview)\n"
+        return _StandIn(f"(file of {size} bytes, too big to preview)\n")
     data = path.read_bytes()
     try:  # newlines as the replay's read_text sees them
         return data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
-        return f"(binary file, {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})\n"
+        return _StandIn(f"(binary file, {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})\n")
 
 
 def _skill_md_name(text: Optional[str]) -> Any:
@@ -514,7 +519,10 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
     def touch(skill: Any, skill_dir: Optional[Path], label: str) -> tuple[Any, str]:
         key = (skill, label)
         if key not in current:
-            before[key] = current[key] = _preview_read(skill_dir / label if skill_dir else None)
+            path = skill_dir / label if skill_dir else None
+            if path is not None and path.resolve() != skill_dir.resolve() / label:
+                raise ValueError(f"{label!r} goes through a symlink")  # the write lands elsewhere
+            before[key] = current[key] = _preview_read(path)
         return key
 
     for op in ops:
@@ -528,6 +536,8 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
         names.setdefault(skill, skill_dir.name if skill_dir else leaf)
         if action == "delete":
             _batch_preview_guard(ops, action, skill, "", first)
+            if any(p.is_symlink() for p in skill_dir.rglob("*")):
+                raise ValueError("the skill holds a symlink")  # deleting removes the link, not what it shows
             files = sorted(p.relative_to(skill_dir).as_posix() for p in skill_dir.rglob("*") if p.is_file())
             if len(files) > _PREVIEW_DELETE_MAX_FILES:
                 raise ValueError(f"deleting {len(files)} files is too many to preview")
@@ -541,6 +551,8 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
         key = touch(skill, skill_dir, label)
         if action == "remove_file" and (label == "SKILL.md" or current[key] is None):
             raise ValueError(f"cannot remove {label!r}: it is SKILL.md or does not exist")
+        if action != "remove_file" and isinstance(current[key], _StandIn):
+            raise ValueError(f"{label!r} is binary or too big to show an edit to")
         name_before = _skill_md_name(current[key]) if label == "SKILL.md" else None
         current[key] = None if action == "remove_file" else fold(current[key] or "", op)
         if len(ops) > 1 and label == "SKILL.md" and _skill_md_name(current[key]) != name_before:
