@@ -330,8 +330,16 @@ def test_an_edit_that_changes_nothing_sends_no_request(home, monkeypatch):
     ({"action": "batch", "operations": [
         {"action": "remove_file", "name": "a", "file_path": "SKILL2.md"},
         {"action": "write_file", "name": "a", "file_path": "SKILL2.md", "file_content": "same\n"}]}, "written again"),
+    ({"action": "batch", "operations": [
+        {"action": "patch", "name": "a", "old_string": "name: a", "new_string": "name: a\nx: 1"},
+        {"action": "write_file", "name": "a", "file_path": "references/d/x.md", "file_content": "x"},
+        {"action": "write_file", "name": "a", "file_path": "references/d", "file_content": "x"},
+        {"action": "patch", "name": "a", "old_string": "name: a\nx: 1", "new_string": "name: a"}]},
+     "collides with another path"),
+    ({"action": "write_file", "file_path": "big.md/x.md", "file_content": "x"}, "collides with a file"),
+    ({"action": "write_file", "file_path": "dir", "file_content": "x"}, "collides with a file or directory"),
 ], ids=["write-over-big", "patch-big", "patch-binary", "write-through-symlink", "remove-then-rewrite", "crlf-base",
-        "remove-then-write"])
+        "remove-then-write", "batch-file-dir-collision", "parent-is-file", "path-is-dir"])
 def test_an_edit_the_preview_cannot_show_faithfully_is_refused(tmp_path, op, why):
     """A stand-in line ("binary file …", "too big …") is never a base an edit is drawn onto, and a
     path through a symlink would land on another file."""
@@ -343,6 +351,7 @@ def test_an_edit_the_preview_cannot_show_faithfully_is_refused(tmp_path, op, why
     (skill_dir / "linked.md").symlink_to(skill_dir / "SKILL.md")
     (skill_dir / "crlf.md").write_bytes(b"one\r\ntwo\r\n")
     (skill_dir / "SKILL2.md").write_text("same\n")
+    (skill_dir / "dir").mkdir()
     rec = {"id": "deadbeef", "payload": op if op["action"] == "batch" else {"name": "a", **op}}
     with patch("approval.write_approval._find_skill_path", return_value=skill_dir), \
             pytest.raises(ValueError, match=why):

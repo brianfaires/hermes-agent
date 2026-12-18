@@ -532,6 +532,14 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
             path = skill_dir / label if skill_dir else None
             if path is not None and path.resolve() != skill_dir.resolve() / label:
                 raise ValueError(f"{label!r} goes through a symlink")  # the write lands elsewhere
+            # A file where a directory must be (or the reverse) makes the replay raise mid-batch,
+            # which leaves the earlier ops applied: refuse, on disk and among the batch's paths.
+            parts = label.split("/")
+            if path is not None and (path.is_dir() or any(skill_dir.joinpath(*parts[:i]).is_file()
+                                                          for i in range(1, len(parts)))):
+                raise ValueError(f"{label!r} collides with a file or directory on disk")
+            if any(k[0] == skill and (k[1].startswith(label + "/") or label.startswith(k[1] + "/")) for k in current):
+                raise ValueError(f"{label!r} collides with another path in the batch")
             before[key] = current[key] = _preview_read(path)
         return key
 
