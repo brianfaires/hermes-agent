@@ -220,7 +220,9 @@ def test_path_and_name_aliases_fold_into_one_file(tmp_path):
       {"action": "write_file", "name": "a", "file_path": "references/z.md", "file_content": "x"}], "renames"),
     ([{"action": "remove_file", "name": "a", "file_path": "references/missing.md"}], "does not exist"),
     ([{"action": "remove_file", "name": "a", "file_path": "SKILL.md"}], "SKILL.md"),
-], ids=["later-op-on-renamed-name", "batch-renames", "remove-missing", "remove-skill-md"])
+    ([{"action": "write_file", "name": "a", "file_path": "foo/SKILL.md", "file_content": "x"},
+      {"action": "write_file", "name": "foo", "file_path": "references/z.md", "file_content": "x"}], "nested"),
+], ids=["later-op-on-renamed-name", "batch-renames", "remove-missing", "remove-skill-md", "nested-skill-md"])
 def test_a_batch_whose_replay_could_resolve_differently_is_not_previewed(tmp_path, ops, why):
     """The replay resolves each op's skill after the earlier ops applied; when that could differ
     from the disk the preview reads, no picture (and no request) is made."""
@@ -295,3 +297,12 @@ def test_a_change_the_font_cannot_draw_or_that_draws_too_tall_goes_as_text(tmp_p
 def test_an_edit_that_changes_nothing_sends_no_request(home, monkeypatch):
     res, sent = _requested(monkeypatch, action="patch", content=SKILL)
     assert sent == [] and "approval_requested" not in res
+
+
+def test_a_batch_that_creates_a_skill_and_writes_into_it_is_previewed(tmp_path):
+    rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": [
+        {"action": "create", "name": "fresh", "content": "---\nname: fresh\ndescription: d\n---\n"},
+        {"action": "write_file", "name": "fresh", "file_path": "references/a.md", "file_content": "a\n"}]}}
+    with patch("approval.write_approval._find_skill_path", return_value=None):
+        labels = [label for label, _old, _new in wa.skill_pending_file_changes(rec)]
+    assert labels == ["fresh/SKILL.md (new file)", "fresh/references/a.md (new file)"]

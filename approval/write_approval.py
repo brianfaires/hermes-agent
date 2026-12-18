@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.skill_utils import parse_frontmatter
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
@@ -466,10 +467,9 @@ def _preview_read(path: Optional[Path]) -> Optional[str]:
         return f"(binary file, {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})\n"
 
 
-def _skill_md_name(text: Optional[str]) -> Optional[str]:
-    """The frontmatter ``name:`` of a SKILL.md text (None for no file or no name)."""
-    m = re.search(r"^name:\s*(.+)$", text or "", re.MULTILINE)
-    return m.group(1).strip().strip("'\"") if m else None
+def _skill_md_name(text: Optional[str]) -> Any:
+    """The frontmatter ``name`` of a SKILL.md text as ``_find_skill`` reads it (None for none)."""
+    return parse_frontmatter((text or "")[:4000])[0].get("name") if text else None
 
 
 def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, str]]:
@@ -520,10 +520,13 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
         if (fold := _FILE_FOLDS.get(action)) is None:
             raise ValueError(f"cannot preview a {action!r} operation")
         key = touch(skill, skill_dir, _preview_label(action, op))
+        if len(ops) > 1 and key[1] != "SKILL.md" and posixpath.basename(key[1]) == "SKILL.md":
+            raise ValueError("a batch that writes a nested SKILL.md cannot be previewed")  # it adds or drops a skill
         if action == "remove_file" and (key[1] == "SKILL.md" or current[key] is None):
             raise ValueError(f"cannot remove {key[1]!r}: it is SKILL.md or does not exist")
         current[key] = None if action == "remove_file" else fold(current[key] or "", op)
-    if len(ops) > 1 and any(label == "SKILL.md" and _skill_md_name(before[(skill, label)]) != _skill_md_name(new)
+    if len(ops) > 1 and any(label == "SKILL.md" and before[(skill, label)] is not None
+                            and _skill_md_name(before[(skill, label)]) != _skill_md_name(new)
                             for (skill, label), new in current.items()):
         # A later op's skill name resolves against the renamed skill on replay, not the one on disk.
         raise ValueError("a batch that renames a skill cannot be previewed")
