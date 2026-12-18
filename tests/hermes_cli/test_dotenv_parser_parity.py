@@ -75,6 +75,10 @@ _FUZZ_TOKENS = [
     "A", "b", "KEY", "_x", "1", "é", "export", "export ", " ", "  ", "\t", "\xa0", "=", "==", "#",
     " #", "'", '"', "\\", "\\'", '\\"', "\\n", "\\\\", "\n", "\r", "\r\n", "$", "${", "}", ":-",
     "${A}", "${A:-d}", "${:-}", "${B:C}", ":", "[", "\ufeff",
+    # Whitespace that is not a line break, where the space rules for keys, comments and values differ.
+    "\x0b", "\x0c", "\x1c", "\x1f", "\x85", "\u2028", "\u3000",
+    # Escapes ``unicode-escape`` would expand if the quoting rules let them through.
+    "\\x41", "\\u0041", "\\N{BULLET}",
 ]
 
 

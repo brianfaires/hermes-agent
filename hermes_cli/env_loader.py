@@ -15,7 +15,8 @@ from pathlib import Path
 
 # Kept at module level on purpose: importing this module must fail when the dotenv install is
 # wiped (#57828) so early recovery provably runs before third-party imports (test_early_recovery).
-# The parser internals live in ``hermes_cli.dotenv_parser`` because gateway tests stub ``sys.modules["dotenv"]``.
+# Parsing itself is ``hermes_cli.dotenv_parser``, standard library only, so a reader outside this
+# module (a profile secret helper under the system Python) needs no python-dotenv.
 import dotenv  # dotenv-reader: ok — #57828 early-recovery import sentinel
 from hermes_cli.dotenv_parser import (
     decode_dotenv_bytes,
