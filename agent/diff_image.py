@@ -212,8 +212,10 @@ class Painter:
         self.text_x = PAD + GUTTER
         self.max_x = WIDTH - PAD
 
-    def layout(self, segs: list[Seg], indent: float = 0) -> list[list[tuple[str, str, float]]]:
-        """Wrap segments into visual lines of (text, kind, x)."""
+    def layout(self, segs: list[Seg], indent: float = 0, font=None) -> list[list[tuple[str, str, float]]]:
+        """Wrap segments into visual lines of (text, kind, x), measured in *font* (the body font
+        by default): the font they are drawn in, so bold titles and headers never overlap."""
+        font = font or self.font
         lines: list[list[tuple[str, str, float]]] = [[]]
         start = self.text_x - indent
         x = start
@@ -225,7 +227,7 @@ class Painter:
             for tok in tokens(seg.text) if seg.kind != "gap" else [seg.text]:
                 if tok.isspace() and "\t" in tok:
                     tok = tok.replace("\t", "    ")
-                w = self.font.getlength(tok)
+                w = font.getlength(tok)
                 if x + w > self.max_x and x > start:
                     lines.append([])
                     x = start
@@ -233,21 +235,22 @@ class Painter:
                         continue
                 while w > self.max_x - start:  # hard-break very long tokens
                     n = len(tok)
-                    while n > 1 and self.font.getlength(tok[:n]) > self.max_x - x:
+                    while n > 1 and font.getlength(tok[:n]) > self.max_x - x:
                         n -= 1
                     lines[-1].append((tok[:n], seg.kind, x))
                     lines.append([])
                     x = start
                     tok = tok[n:]
-                    w = self.font.getlength(tok)
+                    w = font.getlength(tok)
                 lines[-1].append((tok, seg.kind, x))
                 x += w
         return lines
 
     def render(self, title: str, rows: list[Row], footer: str, max_height: int | None = None):
         from PIL import Image, ImageDraw
-        laid = [(r, self.layout(r.segs, GUTTER if r.kind == "hdr" else 0)) for r in rows]
-        title_lines = self.layout([Seg(title, "same")]) if title else []
+        laid = [(r, self.layout(r.segs, GUTTER, self.bold) if r.kind == "hdr" else self.layout(r.segs))
+                for r in rows]
+        title_lines = self.layout([Seg(title, "same")], font=self.bold) if title else []
         h = PAD + len(title_lines) * LINE_H + (16 if title else 0)
         h += sum(len(ls) * LINE_H + 6 for _, ls in laid) + 16 + LINE_H + PAD
         if max_height is not None and h > max_height:
