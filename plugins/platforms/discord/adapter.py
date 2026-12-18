@@ -1,4 +1,4 @@
-# health: allow FILE_LINES -- platform-tables refactor: core's PLATFORM_HINTS/_PLATFORM_DEFAULTS rows for this platform moved onto its register() call (hint text lives in adapter_hint.py); the growth is only those kwargs
+# health: allow FILE_LINES -- platform-tables refactor: core's PLATFORM_HINTS/_PLATFORM_DEFAULTS rows for this platform moved onto its register() call (hint text lives in adapter_hint.py); plus the fork's voice-delivery seams core calls on the adapter (S7d, logic in voice/delivery.py)
 from __future__ import annotations
 
 """
@@ -293,6 +293,7 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
+from plugins.platforms.discord.voice import delivery as voice_delivery
 from plugins.platforms.discord.voice.idle_nudges import DEFAULT_CYCLES as VOICE_IDLE_CYCLES, wait_out_silence
 from plugins.platforms.discord.voice.progress_lines import VoiceProgressLines
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
@@ -686,7 +687,7 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.voice.grok_voice import DiscordVoiceCallTransport
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
-from plugins.platforms.discord.voice_acknowledgements import load_voice_fx_config, select_phrase
+from plugins.platforms.discord.voice_acknowledgements import load_voice_fx_config, select_phrase, speech_gap_seconds
 from plugins.platforms.discord.voice_commands import load_stt_aliases, rewrite_stt_alias
 
 
@@ -2889,16 +2890,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         (:meth:`play_tts_clips`): the chat's call is connected and mixed."""
         return self._streaming_voice_guild(chat_id) is not None
 
-    async def play_tts_clips(self, chat_id: str, clips: AsyncIterator[str]) -> SendResult:
+    async def play_tts_clips(self, chat_id: str, clips: AsyncIterator[str], *,
+                             complete: Optional[Callable[[], bool]] = None) -> SendResult:
         """Speak a reply whose audio arrives as ordered clip files: the first plays as soon as it
         decodes, each later one gaplessly behind it (``voice/streamed_reply.py``). Leaving the call,
-        ``stop_speech`` or a stalled clip ends it early. ``success`` means a clip played."""
+        ``stop_speech`` or a stalled clip ends it early. ``success`` means a clip played;
+        ``complete`` is the producer's word that every clip arrived (for the delivery ledger)."""
         gid = self._streaming_voice_guild(chat_id)
         mixer = self._voice_mixers.get(gid) if gid is not None else None
         if mixer is None:
             await close_clip_source(clips)
             return SendResult(success=False, error="not in a mixed voice call")
-        return SendResult(success=await play_clips(self, _voice_mixer_module(), gid, mixer, clips))
+        return SendResult(success=await play_clips(self, _voice_mixer_module(), gid, mixer, clips, complete))
 
 
     # --- Voice channel methods (join / leave / play) ---
@@ -2988,6 +2991,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             ambient_gain=float(self._voice_fx_cfg.get("ambient_gain", 0.18)),
             duck_gain=float(self._voice_fx_cfg.get("duck_gain", 0.06)),
             speech_gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
+            speech_gap_seconds=speech_gap_seconds(self._voice_fx_cfg),
         )
         # The ambient bed is a voice_fx extra. A mixer installed solely for
         # realtime supervisor speech (voice_fx disabled) stays silent-idle.
@@ -3019,16 +3023,17 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return b""
         return b"\x00" * (_voice_mixer_module().BYTES_PER_MS * lead_ms)
 
-    async def _speak_on_mixer(self, guild_id: int, mixer: Any, pcm: bytes, playback_timeout: float) -> None:
+    async def _speak_on_mixer(self, guild_id: int, mixer: Any, pcm: bytes, playback_timeout: float) -> Any:
         """Speak ``pcm`` over the ambient bed and wait for it to drain, with the receiver paused
         throughout: the mixer output loops back through the user's speakers as fresh input, so an
-        ack or reply heard by the receiver would start another turn. Pauses nest (ack + reply)."""
+        ack or reply heard by the receiver would start another turn. Pauses nest (ack + reply).
+        Returns the mixer's clip (``MixerChild.delivery``: how far it got), None if none queued."""
         receiver = self._voice_receivers.get(guild_id)
         if receiver:
             receiver.pause()
         try:
-            mixer.play_speech(self._lead_silence_bytes() + pcm,
-                              gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)))
+            clip = mixer.play_speech(self._lead_silence_bytes() + pcm,
+                                     gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)))
             wait_start = time.monotonic()
             while mixer.speech_active:
                 if time.monotonic() - wait_start > playback_timeout:
@@ -3036,6 +3041,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     mixer.stop_speech()
                     break
                 await asyncio.sleep(0.05)
+            return clip
         finally:
             if receiver:
                 receiver.resume()
@@ -3044,12 +3050,36 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         from tools.tts_tool import text_to_speech_tool
         return json.loads(await asyncio.to_thread(text_to_speech_tool, text=phrase, output_path=audio_path))
 
+    def _record_clip_delivery(self, guild_id: int, kind: str, text: str, clip: Any, speaker) -> None:
+        """How much of a played clip the call heard, for the person it answered (``voice/delivery.py``;
+        an event ack or audio outside a turn's reply answers nobody)."""
+        if clip is not None and speaker is not None:
+            voice_delivery.record_spoken(self, guild_id, kind, text, *clip.delivery(),
+                                         reason="stopped or interrupted", speaker=speaker)
+
+    def record_voice_delivery(self, guild_id: int, kind: str, status: str, text: str = "", *,
+                              speaker=None, **detail) -> None:
+        """Note what the call heard of one spoken item (``voice/delivery.py``), for the call's bound
+        text channel and the person it answered."""
+        voice_delivery.record(self, guild_id, kind, status, text, speaker=speaker, **detail)
+
+    def take_voice_delivery_notice(self, guild_id: Optional[int], chat_id, speaker=None) -> Optional[str]:
+        """This chat's and speaker's pending delivery notice on the call, once (safe from the agent
+        thread)."""
+        return voice_delivery.ledger_for(self).take(guild_id, chat_id, speaker)
+
+    def voice_reply_speaker(self, source: Any):
+        """Context for playing a reply to ``source``: its delivery outcome is kept for that person."""
+        return voice_delivery.reply_speaker(getattr(source, "user_id", None))
+
     async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
                                 event: str = "tool_call", user_turn_count: int | None = None, model: str = "",
-                                report_skips: bool = False) -> bool:
+                                report_skips: bool = False, speaker=None) -> bool:
         """Speak a short ack over the ambient bed: the first tool call of a turn, or a catalog *event*
         (``voice_acknowledgements``); no-op without mixer/acks. ``report_skips`` logs every reason it
-        did not play at WARNING (voice joins); otherwise DEBUG."""
+        did not play at WARNING (voice joins); otherwise DEBUG. ``speaker`` is the person whose turn
+        it acknowledges: what the call heard of it goes to their delivery ledger (event acks have
+        none and are not kept)."""
         level = logging.WARNING if report_skips else logging.DEBUG
 
         def skip(reason: str, *args) -> bool:
@@ -3093,7 +3123,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return skip("speech started during synthesis")
             if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
                 return skip("a progress line started during synthesis")
-            await self._speak_on_mixer(guild_id, mixer, pcm, await self._playback_timeout_for_audio(actual))
+            clip = await self._speak_on_mixer(guild_id, mixer, pcm, await self._playback_timeout_for_audio(actual))
+            self._record_clip_delivery(guild_id, voice_delivery.ACK, phrase, clip, speaker)
             self._reset_voice_timeout(guild_id)
             return True
         except Exception:
@@ -3239,6 +3270,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
             self.voice_progress_lines.forget(guild_id)
+            voice_delivery.ledger_for(self).clear(guild_id)
 
     async def play_in_voice_channel(self, guild_id: int, audio_path: str, *, counts_as_activity: bool = True) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
@@ -3259,7 +3291,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 pcm = await asyncio.to_thread(decode_to_pcm, audio_path)
                 if pcm:
                     await self.voice_progress_lines.yield_to_reply(guild_id)
-                    await self._speak_on_mixer(guild_id, mixer, pcm, playback_timeout)
+                    clip = await self._speak_on_mixer(guild_id, mixer, pcm, playback_timeout)
+                    self._record_clip_delivery(guild_id, voice_delivery.REPLY, "", clip,
+                                               voice_delivery.current_reply_speaker())
                     if getattr(mixer, "closed", False):
                         logger.info("Mixer speech playback ended early: the mixer closed (voice left; guild=%d)", guild_id)
                     return True

@@ -5,7 +5,9 @@ silence-delimited utterances, PCM to WAV); ``speaker`` (who an unmapped voice SS
 Discord has not sent SPEAKING for it: the per-packet roster decision and how it folds into a buffer);
 ``streamed_reply`` (a call reply spoken clip by clip as it synthesizes, on one mixer speech stream);
 ``progress_lines`` (the queue that speaks a turn's short mid-turn commentary in the call);
-``idle_nudges`` (spoken check-ins in a silent call before the inactivity timer leaves it).
+``idle_nudges`` (spoken check-ins in a silent call before the inactivity timer leaves it);
+``delivery`` (the ledger of what the call actually heard of each spoken item, read by the next
+model request).
 """
 
 from plugins.platforms.discord.voice.receiver import VoiceReceiver

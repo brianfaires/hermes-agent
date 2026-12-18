@@ -9,6 +9,7 @@ profile's runtime scope.
 from __future__ import annotations
 
 import logging
+import math
 import random
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -43,6 +44,7 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
         "speech_gain": 1.0,      # TTS / ack loudness
         "lead_silence_ms": 200,  # silence prepended to each clip so the
                                  # voice socket's warm-up doesn't clip the first word
+        "speech_gap_seconds": 1.0,  # silence between consecutive spoken items, a cut one included
         "ack_enabled": True,     # speak a short phrase before tool calls
         "ack_phrases": None,     # None = the caller's localized defaults
         "progress_lines_enabled": True,  # speak short mid-turn commentary in the call
@@ -55,6 +57,16 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
             defaults.update({k: v for k, v in fx.items() if k in defaults and v is not None})
     defaults["phrase_catalog"] = load_phrase_catalog(get_hermes_home() / "voice" / "acknowledgements.yaml")
     return defaults
+
+
+def speech_gap_seconds(fx_cfg: dict) -> float:
+    """``voice_fx.speech_gap_seconds``: the silence the mixer keeps between consecutive speech
+    items, a cut one included (default 1.0; 0 turns it off; an unreadable value is the default)."""
+    try:
+        gap = float(fx_cfg.get("speech_gap_seconds", 1.0))
+    except (TypeError, ValueError):
+        return 1.0
+    return max(0.0, gap) if math.isfinite(gap) else 1.0
 
 
 def _resolve(layers: tuple[dict, ...], key: str, default: Any, section: str | None = None) -> Any:

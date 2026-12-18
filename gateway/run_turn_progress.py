@@ -20,7 +20,9 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.turn_context import TurnContext
-from gateway.voice_progress import MAX_LINES_PER_TURN, progress_line, progress_lines_for, speak_progress_line
+from gateway.voice_progress import (
+    MAX_LINES_PER_TURN, progress_line, progress_lines_for, record_text_only, speak_progress_line,
+)
 from hermes_cli.config import cfg_get
 from utils import is_truthy_value
 
@@ -1037,7 +1039,8 @@ class GatewayTurnProgressMixin:
         agent = ctx.agent_holder[0] if ctx.agent_holder else None  # its model picks the catalog phrase
         try:
             self._schedule(
-                adapter.play_ack_in_voice(ctx._voice_ack_guild[0], model=getattr(agent, "model", "") or ""),
+                adapter.play_ack_in_voice(ctx._voice_ack_guild[0], model=getattr(agent, "model", "") or "",
+                                          speaker=getattr(ctx.source, "user_id", None)),
                 "voice ack scheduling error", loop=ctx._voice_ack_loop,
             )
         except Exception as err:
@@ -1061,7 +1064,12 @@ class GatewayTurnProgressMixin:
             return  # lines off or no mixer: the generic ack still plays
         line = progress_line(adapter, text)
         spoken = ctx._voice_progress_spoken
-        if not line or spoken[0] >= MAX_LINES_PER_TURN:
+        speaker = getattr(ctx.source, "user_id", None)
+        if not line:  # too long to be a progress line (or nothing speakable): the chat has it
+            record_text_only(adapter, guild, text, "too long or not speakable as a progress line", speaker=speaker)
+            return
+        if spoken[0] >= MAX_LINES_PER_TURN:
+            record_text_only(adapter, guild, line, "past the spoken-line limit for this turn", speaker=speaker)
             return
         spoken[0] += 1
         ctx._voice_ack_fired[0] = True

@@ -16,6 +16,7 @@ const corpusPath = resolve(__dirname, '../../../../tests/fixtures/identifier_spe
 const corpus = JSON.parse(readFileSync(corpusPath, 'utf8')) as {
   identifier_tokens: [string, string[], string[]][]
   pass_through_tokens: [string, string[], string[]][]
+  slash_commands: [string, string[], string[]][]
 }
 
 describe('sanitizeTextForSpeech identifier-dense tokens (#119207)', () => {
@@ -41,6 +42,22 @@ describe('sanitizeTextForSpeech identifier-dense tokens (#119207)', () => {
         expect(spoken, `${needle} lost from ${text}`).toContain(needle)
       }
     }
+  })
+
+  it('speaks short slash commands and keeps paths silent', () => {
+    for (const [text, mustNotContain, mustContain] of corpus.slash_commands) {
+      const spoken = sanitizeTextForSpeech(text)
+
+      for (const needle of mustNotContain) {
+        expect(spoken, `${needle} leaked from ${text}`).not.toContain(needle)
+      }
+
+      for (const needle of mustContain) {
+        expect(spoken, `${needle} lost from ${text}`).toContain(needle)
+      }
+    }
+
+    expect(sanitizeTextForSpeech('Say `/stop` to cut me off.')).toBe('Say slash stop to cut me off.')
   })
 
   it('reads the issue repro: filenames never spell out character by character', () => {
