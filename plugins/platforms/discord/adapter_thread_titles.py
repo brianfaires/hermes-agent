@@ -79,6 +79,18 @@ class DiscordThreadTitlesMixin:
     _semantic_thread_renames: SemanticThreadRenames
     _is_forum_parent: Callable[[Any], bool]
     _get_effective_topic: Callable[..., str | None]
+    _client: Any
+
+    async def create_session_thread(self, parent_chat_id: str, name: str) -> str:
+        """Fork: id of a new public thread named *name* under a text channel, for the fresh session
+        ``/new`` opens there. Unlike ``create_handoff_thread`` there is no seed-message fallback:
+        nothing is posted in the channel. A message-less ``create_thread`` is private by default, so
+        this asks for a public one. Failures raise to the caller, which keeps ``/new`` in place."""
+        parent_id = int(parent_chat_id)
+        parent = self._client.get_channel(parent_id) or await self._client.fetch_channel(parent_id)
+        thread = await parent.create_thread(name=name, type=discord.ChannelType.public_thread,
+                                            auto_archive_duration=1440, reason="Hermes /new session")
+        return str(thread.id)
 
     async def _on_platform_raw_thread_update(self, payload: Any) -> None:
         # discord.py updates the cached thread before cached callbacks run, so batched updates

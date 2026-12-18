@@ -41,11 +41,14 @@ class _FakeDiscord:
         self.opened, self.sent, self.turns = [], [], []
         self._threads = _Threads()
 
-    async def create_handoff_thread(self, parent_chat_id, name):
+    async def create_session_thread(self, parent_chat_id, name):
         self.opened.append((parent_chat_id, name))
         if self.fail:
             raise RuntimeError('Missing Permissions')
         return NEW_THREAD
+
+    async def create_handoff_thread(self, parent_chat_id, name):
+        raise AssertionError('/new must not use the handoff opener: it posts a seed message on failure')
 
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         self.sent.append((chat_id, str(content)))
@@ -184,31 +187,50 @@ async def test_new_in_a_thread_it_just_auto_created_stays_there(runtime):
 
 
 class _Parent:
-    def __init__(self):
-        self.calls = []
+    def __init__(self, fail=False):
+        self.calls, self.sent, self.fail = [], [], fail
 
     async def create_thread(self, **kwargs):
         self.calls.append(kwargs)
+        if self.fail:
+            raise RuntimeError('Missing Permissions')
         return SimpleNamespace(id=int(NEW_THREAD))
+
+    async def send(self, *args, **kwargs):
+        self.sent.append(args)
+        return SimpleNamespace(create_thread=self.create_thread)
+
+
+def _discord_adapter(parent):
+    from gateway.config import PlatformConfig
+    from tests.gateway.test_discord_slash_commands import DiscordAdapter
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
+    adapter._client = SimpleNamespace(get_channel=lambda channel_id: parent if channel_id == int(SUNNY) else None)
+    adapter._is_forum_parent = lambda _parent: False
+    return adapter
 
 
 @pytest.mark.asyncio
 async def test_discord_session_thread_is_public():
-    """A message-less ``create_thread`` is private unless typed; the /new thread must be public. /new
-    opens it through upstream's handoff-thread opener, which asks for a public thread."""
-    from gateway.config import PlatformConfig
-    from tests.gateway.test_discord_slash_commands import DiscordAdapter
+    """A message-less ``create_thread`` is private unless typed; the /new thread must be public."""
     import plugins.platforms.discord.adapter as discord_adapter
 
     parent = _Parent()
-    adapter = DiscordAdapter(PlatformConfig(enabled=True, token='fake'))
-    adapter._client = SimpleNamespace(get_channel=lambda channel_id: parent if channel_id == int(SUNNY) else None)
-    adapter._is_forum_parent = lambda _parent: False
-
-    assert await adapter.create_handoff_thread(SUNNY, 'Chat - 2026-12-12 13:05') == NEW_THREAD
+    assert await _discord_adapter(parent).create_session_thread(SUNNY, 'Chat - 2026-12-12 13:05') == NEW_THREAD
     [kwargs] = parent.calls
     assert kwargs['name'] == 'Chat - 2026-12-12 13:05'
     assert kwargs['type'] == discord_adapter.discord.ChannelType.public_thread
+
+
+@pytest.mark.asyncio
+async def test_discord_session_thread_refused_posts_no_seed_message():
+    """Upstream's handoff opener falls back to posting a seed message in the channel; the /new opener
+    raises instead (so /new resets in place) and posts nothing."""
+    parent = _Parent(fail=True)
+    with pytest.raises(RuntimeError):
+        await _discord_adapter(parent).create_session_thread(SUNNY, 'Chat - 2026-12-12 13:05')
+    assert len(parent.calls) == 1 and parent.sent == []
 
 
 @pytest.mark.asyncio
