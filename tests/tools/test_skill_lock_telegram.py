@@ -322,7 +322,11 @@ def test_an_edit_that_changes_nothing_sends_no_request(home, monkeypatch):
     ({"action": "patch", "file_path": "big.md", "old_string": "file", "new_string": "x"}, "too big"),
     ({"action": "patch", "file_path": "logo.png", "old_string": "binary", "new_string": "x"}, "binary"),
     ({"action": "write_file", "file_path": "linked.md", "file_content": "x"}, "symlink"),
-], ids=["write-over-big", "patch-big", "patch-binary", "write-through-symlink"])
+    ({"action": "batch", "operations": [
+        {"action": "remove_file", "name": "a", "file_path": "big.md"},
+        {"action": "write_file", "name": "cat/a", "file_path": "big.md",
+         "file_content": "(file of 300000 bytes, too big to preview)\n"}]}, "too big"),
+], ids=["write-over-big", "patch-big", "patch-binary", "write-through-symlink", "remove-then-rewrite"])
 def test_an_edit_the_preview_cannot_show_faithfully_is_refused(tmp_path, op, why):
     """A stand-in line ("binary file …", "too big …") is never a base an edit is drawn onto, and a
     path through a symlink would land on another file."""
@@ -332,7 +336,7 @@ def test_an_edit_the_preview_cannot_show_faithfully_is_refused(tmp_path, op, why
     (skill_dir / "big.md").write_text("word " * 60_000)
     (skill_dir / "logo.png").write_bytes(PNG_MAGIC + b"\xff")
     (skill_dir / "linked.md").symlink_to(skill_dir / "SKILL.md")
-    rec = {"id": "deadbeef", "payload": {"name": "a", **op}}
+    rec = {"id": "deadbeef", "payload": op if op["action"] == "batch" else {"name": "a", **op}}
     with patch("approval.write_approval._find_skill_path", return_value=skill_dir), \
             pytest.raises(ValueError, match=why):
         wa.skill_pending_file_changes(rec)

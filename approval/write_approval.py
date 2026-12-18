@@ -551,7 +551,7 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
         key = touch(skill, skill_dir, label)
         if action == "remove_file" and (label == "SKILL.md" or current[key] is None):
             raise ValueError(f"cannot remove {label!r}: it is SKILL.md or does not exist")
-        if action != "remove_file" and isinstance(current[key], _StandIn):
+        if action != "remove_file" and isinstance(before[key], _StandIn):  # even after a remove_file of it
             raise ValueError(f"{label!r} is binary or too big to show an edit to")
         name_before = _skill_md_name(current[key]) if label == "SKILL.md" else None
         current[key] = None if action == "remove_file" else fold(current[key] or "", op)
