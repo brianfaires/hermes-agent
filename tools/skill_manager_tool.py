@@ -715,6 +715,22 @@ def _locked_targets(targets) -> list[str]:
     return sorted({name for action, name in targets if _locked_guard(name, action) is not None})
 
 
+def pending_locked_skills(payload: Any) -> list[str]:
+    """Fork: the user-locked skills a staged write *payload* would change, read at approval time.
+    ``/skills approve`` applies such a record only with its content hash; a payload whose targets
+    cannot be read counts as locked (fail closed)."""
+    ops = payload.get("operations") if isinstance(payload, dict) and payload.get("action") == "batch" else [payload]
+    if not isinstance(ops, list) or not ops:
+        return ["(unreadable target)"]
+    locked = set()
+    for op in ops:
+        if not (isinstance(op, dict) and isinstance(op.get("action"), str) and isinstance(op.get("name"), str)):
+            return ["(unreadable target)"]
+        if _locked_guard(op["name"], op["action"]) is not None:
+            locked.add(op["name"])
+    return sorted(locked)
+
+
 def _run_write_gate(build_staging, locked=()):
     """Shared write gate: None to proceed, else a JSON tool result (blocked/staged).
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
@@ -738,7 +754,8 @@ def _run_write_gate(build_staging, locked=()):
             return answered
     message = decision.message if not decision.allow else (
         f"Locked skill {', '.join(locked)}: this change is staged, not applied. Ask the user to review it "
-        f"with /skills diff {record['id']} and apply it with /skills approve {record['id']}.")
+        f"with /skills diff {record['id']}, which ends with the /skills approve command (with the change's "
+        f"content hash) that applies it.")
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
                        "gist": gist, "message": message}, ensure_ascii=False)
 

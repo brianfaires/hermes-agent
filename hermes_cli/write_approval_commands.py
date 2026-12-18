@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import List, Optional
 
@@ -22,13 +23,16 @@ def _fmt_pending_list(subsystem: str) -> str:
     for r in records:
         origin = r.get("origin", "foreground")
         tag = " [auto]" if origin == "background_review" else ""
+        if subsystem == wa.SKILLS and (locked := _locked_skills(r)):
+            tag += f" [locked: {', '.join(locked)}]"
         lines.append(f"  {r['id']}{tag}  {r.get('summary', '')}")
         if subsystem == wa.MEMORY:
             lines.extend(f"      {line}" for line in _matched_entries(r["payload"]))
     lines.append("")
     lines.append(f"Apply: /{subsystem} approve <id>   Reject: /{subsystem} reject <id>")
     if subsystem == wa.SKILLS:
-        lines.append("Review full diff: /skills diff <id>")
+        lines.append("Review full diff: /skills diff <id> (a [locked] write is applied only with the "
+                     "command it shows)")
     return "\n".join(lines)
 
 
@@ -61,6 +65,33 @@ def _usage(subsystem: str) -> str:
     return f"Usage: /{subsystem} approve|reject <id>  (or 'all')"
 
 
+def record_hash(rec: dict) -> str:
+    """Fork: short content hash of what approving *rec* applies (its payload, and its origin, which
+    decides whether the replay keeps the background-review scan). ``/skills diff`` shows it."""
+    body = json.dumps({"origin": rec.get("origin", "foreground"), "payload": rec.get("payload", {})},
+                      sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+def _locked_skills(rec: dict) -> list[str]:
+    from tools.skill_manager_tool import pending_locked_skills
+    return pending_locked_skills(rec.get("payload"))
+
+
+def _hash_refusal(subsystem: str, rec: dict, rest: list[str]) -> Optional[str]:
+    """Fork: why *rec* may not apply now, or None. The pending store is agent-writable, so a write
+    to a user-locked skill applies only by id with the content hash ``/skills diff`` showed: never
+    through ``approve all``, and never once the record changed after it was reviewed."""
+    if subsystem != wa.SKILLS or not (locked := _locked_skills(rec)):
+        return None
+    given = rest[1].strip().lower() if len(rest) > 1 and rest[0].lower() != "all" else ""
+    if given == record_hash(rec):
+        return None
+    why = "its hash does not match" if given else "it needs its content hash"
+    return (f"changes locked skill {', '.join(locked)} and {why}; review it with /skills diff {rec['id']} "
+            f"and apply it with the command shown there")
+
+
 def _approve(subsystem: str, rest: list[str], memory_store) -> str:
     if not rest:
         return _usage(subsystem)
@@ -78,6 +109,9 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
     for rec in targets:
+        if (refused := _hash_refusal(subsystem, rec, rest)) is not None:
+            failed.append(f"{rec['id']}: {refused}")
+            continue
         ok, msg, result = _apply_one(subsystem, rec, memory_store)
         if ok:
             wa.discard_pending(subsystem, rec["id"])
@@ -160,7 +194,11 @@ def _diff(rest: list[str]) -> str:
     rec = wa.get_pending(wa.SKILLS, rest[0])
     if not rec:
         return f"No pending skill write with id '{rest[0]}'."
-    return f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + wa.skill_pending_diff(rec)
+    out = f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + wa.skill_pending_diff(rec)
+    if locked := _locked_skills(rec):  # fork: the hash binds the approval to exactly this diff
+        out += (f"\n\nThis changes locked skill {', '.join(locked)}. Apply exactly this change with:\n"
+                f"  /skills approve {rec['id']} {record_hash(rec)}")
+    return out
 
 
 _APPROVAL_VALUES = {
