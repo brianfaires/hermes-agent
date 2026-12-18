@@ -264,6 +264,30 @@ class TestNudgeSpeech:
         assert c.mixer.heard == []
 
     @pytest.mark.asyncio
+    async def test_a_nudge_after_a_reply_is_not_recorded_as_that_persons_reply(self, call, tmp_path):
+        # The timer is re-armed inside the reply's speaker scope, so its task inherits the speaker.
+        from plugins.platforms.discord.voice import delivery
+
+        class _Clip:
+            def delivery(self):
+                return (False, 1.0, 1.0)
+
+        class _ClipMixer(_Mixer):
+            def play_speech(self, pcm, *, gain=None, fade_in_ms=40):
+                super().play_speech(pcm, gain=gain, fade_in_ms=fade_in_ms)
+                return _Clip()
+        c = call.make(cycles=2)
+        c.adapter._voice_mixers = {GID: _ClipMixer()}
+        reply = tmp_path / "reply.mp3"
+        reply.write_text("the reply", encoding="utf-8")
+        with delivery.reply_speaker("42"):
+            await c.adapter.play_in_voice_channel(GID, str(reply))
+        assert delivery.ledger_for(c.adapter).take(GID, CHAT, "42")  # the reply itself is kept
+        await _run_out(c.adapter)
+        assert [e[0] for e in c.events][:1] == ["nudge"]
+        assert delivery.ledger_for(c.adapter).take(GID, CHAT, "42") is None
+
+    @pytest.mark.asyncio
     async def test_nudges_never_repeat_back_to_back(self, call):
         from plugins.platforms.discord.voice.idle_nudges import NUDGES
         assert {"Still there?", "Anybody here?", "I feel ghosted."} <= set(NUDGES)
