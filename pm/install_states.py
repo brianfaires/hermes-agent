@@ -389,15 +389,24 @@ def _held_by_a_process(state: Path) -> bool:
     return held is None or state.name in held
 
 
-def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool], *, trash: bool = True) -> list[Path]:
+def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool], *, trash: bool = True,
+             on_removed: Callable[[Path], None] | None = None) -> list[Path]:
     """Remove each unheld candidate that is still eligible; returns what was removed.
 
     Each candidate is re-checked under its install lock right before removal: removing a large
     state takes long enough for another state to be synced or launched (lease taken and
     released), or a test run started on it, since the candidates were listed, and that use must
-    keep it. *trash* False deletes even where ``gio`` exists (``worktrees.install_state_trash``)."""
+    keep it. *trash* False deletes even where ``gio`` exists (``worktrees.install_state_trash``).
+    *on_removed* is told of each state the moment it is gone, so a caller killed partway through
+    a multi-GB collect has still recorded what it removed."""
     command = _trash_command() if trash else None
     removed: list[Path] = []
+
+    def done(state: Path) -> None:
+        removed.append(state)
+        if on_removed is not None:
+            on_removed(state)
+
     for state in candidates:
         emptied = trashed = False
         with _install_lock(state) as locked:
@@ -417,7 +426,7 @@ def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool], *, 
                     if os.name != "nt":
                         _unlink_locks(state)
         if trashed:
-            removed.append(state)
+            done(state)
             continue
         if not emptied:
             logger.debug("install state %s not (fully) removed; retried next pass", state.name)
@@ -429,19 +438,21 @@ def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool], *, 
         with contextlib.suppress(OSError):
             state.rmdir()
         if not state.exists():
-            removed.append(state)
+            done(state)
     return removed
 
 
-def collect_orphan_install_states(installs: Path) -> list[Path]:
-    """Remove every unheld orphan state dir under *installs*; returns what was removed."""
+def collect_orphan_install_states(installs: Path, *,
+                                  on_removed: Callable[[Path], None] | None = None) -> list[Path]:
+    """Remove every unheld orphan state dir under *installs*; returns what was removed, and
+    tells *on_removed* of each as it goes (:func:`_collect`)."""
     if not installs.is_dir():
         return []
     data_root = installs.resolve().parent
     retention, roots = _retention_seconds(installs.parent), _checkout_roots(installs.parent)
     candidates = [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention, roots)]
     return _collect(candidates, lambda state: _is_orphan(state, data_root, retention, roots),
-                    trash=_trash_enabled(installs.parent))
+                    trash=_trash_enabled(installs.parent), on_removed=on_removed)
 
 
 def collect_superseded_install_states(installs: Path) -> list[Path]:

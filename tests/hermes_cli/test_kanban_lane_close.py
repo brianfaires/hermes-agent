@@ -184,6 +184,128 @@ def test_run_reclaims_orphan_install_states_and_records_both(tmp_path):
     assert f"lane close {TASK}: reclaimed install state aaaa" in record
 
 
+class _Killed(BaseException):
+    """A pass killed mid-collect (its worker's scope torn down): nothing after this line runs."""
+
+
+def test_each_reclaim_is_recorded_as_it_happens(tmp_path, monkeypatch):
+    """A pass killed between two removals still leaves a line for the one it finished."""
+    import pm.install_states as states
+
+    root = tmp_path / "data"
+    worktrees = tmp_path / "worktrees"
+    worktrees.mkdir()
+    root.mkdir()
+    (root / "config.yaml").write_text(
+        "worktrees:\n"
+        f"  install_state_checkout_roots: [{worktrees}]\n"
+        "  install_state_trash: false\n", encoding="utf-8")
+    installs = root / "installs"
+    _state(installs, "aaaa", worktrees / "lane-one")
+    _state(installs, "bbbb", worktrees / "lane-two")
+    real = states._remove_contents
+
+    def remove_then_die(state):
+        if state.name == "bbbb":
+            raise _Killed()
+        return real(state)
+
+    monkeypatch.setattr(states, "_remove_contents", remove_then_die)
+    scratch = root / "profiles" / "ang" / "cache" / "scratch"
+    scratch.mkdir(parents=True)
+    with pytest.raises(_Killed):
+        lane.run(TASK, str(scratch), str(installs))
+    record = (root / "profiles" / "ang" / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert f"lane close {TASK}: pass started" in record
+    assert f"lane close {TASK}: reclaimed install state aaaa" in record
+    assert "bbbb" not in record and "pass finished" not in record
+
+
+def test_a_pass_with_no_assignee_scratch_records_in_the_data_roots_log(tmp_path):
+    root = tmp_path / "data"
+    worktrees = tmp_path / "worktrees"
+    worktrees.mkdir()
+    root.mkdir()
+    (root / "config.yaml").write_text(
+        f"worktrees:\n  install_state_checkout_roots: [{worktrees}]\n  install_state_trash: false\n",
+        encoding="utf-8")
+    _state(root / "installs", "aaaa", worktrees / "lane-one")
+    lane.run(TASK, "", str(root / "installs"))
+    record = (root / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert f"lane close {TASK}: reclaimed install state aaaa" in record
+    assert f"lane close {TASK}: pass finished (0 scratch entries removed, 1 install states reclaimed)" in record
+
+
+def _fake_user_manager(monkeypatch, returncode: int | None) -> list[list[str]]:
+    """``systemd-run`` answering *returncode*, or timing out for None."""
+    from gateway import systemd_scope
+
+    runs: list[list[str]] = []
+    monkeypatch.setattr(lane.sys, "platform", "linux")
+    monkeypatch.setattr(lane.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env",
+                        lambda base_env=None: {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1/bus"})
+
+    def run(cmd, **kwargs):
+        runs.append(cmd)
+        if returncode is None:
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return subprocess.CompletedProcess(cmd, returncode, b"", b"refused" if returncode else b"")
+
+    monkeypatch.setattr(lane.subprocess, "run", run)
+    return runs
+
+
+def test_the_pass_starts_as_its_own_user_service_outside_the_callers_cgroup(monkeypatch):
+    """A worker's scope is torn down when the worker exits; a pass started inside it died with it."""
+    import hermes_cli._subprocess_compat as compat
+
+    runs = _fake_user_manager(monkeypatch, 0)
+    monkeypatch.setenv("HERMES_HOME", "/h/profiles/ang")
+    monkeypatch.setenv("GITHUB_TOKEN", "fake-token-value")
+    monkeypatch.setattr(compat, "popen_detached", lambda *a, **k: pytest.fail("detached in the caller's cgroup"))
+    lane._spawn(TASK, "/h/profiles/ang/cache/scratch", "/h/installs")
+    [cmd] = runs
+    assert cmd[:2] == ["/usr/bin/systemd-run", "--user"] and "--scope" not in cmd
+    head, child = cmd[:cmd.index("--")], cmd[cmd.index("--") + 1:]
+    unit = next(arg.split("=", 1)[1] for arg in head if arg.startswith("--unit="))
+    assert unit.startswith(f"hermes-lane-close-{TASK}-")
+    assert "--setenv=HERMES_HOME=/h/profiles/ang" in head
+    assert not any("fake-token-value" in arg for arg in cmd)  # only HOME, HERMES_HOME and PATH pass
+    assert child[:5] == [sys.executable, "-I", "-B", "-c", lane._CHILD]
+    assert child[5:8] == [TASK, "/h/profiles/ang/cache/scratch", "/h/installs"]
+
+
+def test_a_systemd_without_expand_environment_is_asked_again_without_it(monkeypatch):
+    runs = _fake_user_manager(monkeypatch, 0)
+
+    def run(cmd, **kwargs):
+        runs.append(list(cmd))
+        old = "--expand-environment=no" in cmd
+        return subprocess.CompletedProcess(cmd, 1 if old else 0, b"", b"unrecognized option '--expand-environment=no'" if old else b"")
+
+    monkeypatch.setattr(lane.subprocess, "run", run)
+    assert lane._start_user_service([sys.executable, "-c", "pass"], TASK)
+    assert [("--expand-environment=no" in cmd) for cmd in runs] == [True, False]
+
+
+@pytest.mark.parametrize("returncode", [1, None], ids=["refused", "timed-out"])
+def test_a_user_service_that_does_not_start_falls_back_to_the_detached_pass(monkeypatch, returncode):
+    import hermes_cli._subprocess_compat as compat
+
+    runs = _fake_user_manager(monkeypatch, returncode)
+    detached: list[list[str]] = []
+
+    class _Done:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(compat, "popen_detached", lambda argv, **k: detached.append(argv) or _Done())
+    lane._spawn(TASK, "/s", "/i")
+    assert len(runs) == 1 and len(detached) == 1
+    assert detached[0][-len(sys.path) - 3:-len(sys.path)] == [TASK, "/s", "/i"]
+
+
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -254,8 +376,10 @@ def test_a_failing_pass_start_never_fails_the_completion(board, monkeypatch):
 
 
 @pytest.mark.platforms("posix")
-def test_detached_pass_runs_to_the_end_after_its_launcher_returns(tmp_path):
-    """The real child: ``-I`` with the launcher's ``sys.path``, handed to init."""
+def test_detached_pass_runs_to_the_end_after_its_launcher_returns(tmp_path, monkeypatch):
+    """The real child: ``-I`` with the launcher's ``sys.path``, handed to init (the path taken
+    where no user service manager can start it; a test never asks the host's)."""
+    monkeypatch.setattr(lane, "_start_user_service", lambda argv, task_id: False)
     scratch = tmp_path / "home" / "cache" / "scratch"
     entry = scratch / f"{TASK}-base"
     entry.mkdir(parents=True)

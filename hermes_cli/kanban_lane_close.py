@@ -2,8 +2,9 @@
 
 Opt-in with ``worktrees.lane_close_cleanup: true``, read from the data root's config like the
 other install-state settings (``pm.install_states._store_setting``): every profile of that root
-shares ``installs/`` and the board. After the card's workspace is handled, one detached child
-(so neither a worker's ``kanban_complete`` nor a gateway archive waits on a multi-GB delete):
+shares ``installs/`` and the board. After the card's workspace is handled, one pass in its own
+process (so neither a worker's ``kanban_complete`` nor a gateway archive waits on a multi-GB
+delete); on Linux a transient user service, so it outlives the worker scope it was started from:
 
 1. deletes the assignee's scratch entries (``<profile home>/cache/scratch/<entry>``) whose name
    carries the card id as a token (``t_1a2b3c4d-review``, ``rev-t_1a2b3c4d``) and no other card's.
@@ -19,8 +20,9 @@ shares ``installs/`` and the board. After the card's workspace is handled, one d
 
 What this pass keeps or never sees (untagged scratch, a lane closed outside Kanban) stays with the
 existing backstops: the hourly idle-scratch prune and the cron tick's worktree sweep, which runs
-the same install-state collectors. Every removal and every kept entry is one line in the
-assignee's ``logs/scratch-prune.log``. A card that left nothing starts no child, and passes run
+the same install-state collectors. Every removal, as it happens, and every kept entry is one
+line in the assignee's ``logs/scratch-prune.log``, between the pass's start and finish lines. A
+card that left nothing starts no pass, and passes run
 one at a time (``<data root>/.lane-close.lock``), so a bulk archive does not fan out.
 """
 from __future__ import annotations
@@ -32,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -205,27 +208,36 @@ def remove_lane_scratch(scratch: Path, task_id: str, audit: logging.Logger = log
 
 
 def run(task_id: str, scratch: str, installs: str) -> None:
-    """Detached child entry: the lane's scratch, then orphan install states. Never raises; the
-    record is the assignee's ``scratch-prune.log`` (no one reads this process's stderr)."""
+    """The pass's entry (its own process): the lane's scratch, then orphan install states. Never
+    raises an Exception; the record is the assignee's ``scratch-prune.log``, one line per removal
+    written as it happens, between a ``pass started`` and a ``pass finished`` line, so a pass
+    that is killed partway still shows what it did and that it did not finish."""
     from hermes_constants_scratch import _open_prune_log
 
     from pm.filesystem import lock_fd
 
     scratch_dir = Path(scratch) if scratch else None
-    audit = _open_prune_log(scratch_dir.parent.parent / "logs" / "scratch-prune.log") if scratch_dir else logger
+    # The assignee's home; a card with no assignee scratch records in the data root's log.
+    home = scratch_dir.parent.parent if scratch_dir else Path(installs).parent if installs else None
+    audit = _open_prune_log(home / "logs" / "scratch-prune.log") if home else logger
     fd = -1
     try:
         if installs:  # one pass at a time per data root: a bulk archive queues, it does not fan out
             fd = os.open(Path(installs).parent / _LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
             lock_fd(fd, wait=True)
-        if scratch_dir is not None:
-            remove_lane_scratch(scratch_dir, task_id, audit)
+        audit.info("lane close %s: pass started (pid %d)", task_id, os.getpid())
+        removed = remove_lane_scratch(scratch_dir, task_id, audit) if scratch_dir is not None else []
+        reclaimed: list[Path] = []
         if installs:
             from pm.install_states import collect_orphan_install_states
 
-            for state in collect_orphan_install_states(Path(installs)):
+            def note(state: Path) -> None:
                 audit.info("lane close %s: reclaimed install state %s", task_id, state.name)
-    # health: allow BLE001 -- the detached child's top level: its stderr is /dev/null, so the audit log is the record
+
+            reclaimed = collect_orphan_install_states(Path(installs), on_removed=note)
+        audit.info("lane close %s: pass finished (%d scratch entries removed, %d install states reclaimed)",
+                   task_id, len(removed), len(reclaimed))
+    # health: allow BLE001 -- the pass's top level: nothing waits on it, so the audit log is the record
     except Exception as exc:
         audit.info("lane close %s: pass failed (%s: %r)", task_id, type(exc).__name__, str(exc))
     finally:
@@ -247,13 +259,60 @@ def _assignee_scratch(assignee: str | None) -> str:
     return ""
 
 
+def _start_user_service(argv: list[str], task_id: str) -> bool:
+    """Linux: start *argv* as a transient service of this user's systemd manager
+    (``hermes-lane-close-<card>-<nonce>.service``), outside this process's cgroup. A Kanban worker
+    runs in its own scope, which is torn down with everything in it once the worker exits; a pass
+    left there (even detached to init) was killed mid-collect. The service gets ``/`` as its cwd,
+    this process's ``HOME``, ``HERMES_HOME`` and ``PATH``, and its output goes to the journal.
+
+    False when there is no user manager to ask or it refused (no ``systemd-run``, no user bus);
+    the caller then detaches the pass as before. A
+    ``systemd-run`` that times out may still have started the unit: the fallback pass then waits
+    on the data root's lane-close lock behind it and finds nothing left to take (and, being in
+    the caller's cgroup again, may itself be cut short; the service's pass is not)."""
+    if sys.platform != "linux":
+        return False
+    binary = shutil.which("systemd-run")
+    if binary is None:
+        return False
+    from gateway.systemd_scope import systemd_user_bus_env
+
+    env = systemd_user_bus_env()
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        return False
+    unit = f"hermes-lane-close-{task_id}-{uuid.uuid4().hex[:8]}"
+    passed = [f"--setenv={name}={os.environ[name]}" for name in ("HOME", "HERMES_HOME", "PATH") if name in os.environ]
+    command = [binary, "--user", "--quiet", "--collect", "--expand-environment=no", f"--unit={unit}",
+               "--working-directory=/", *passed, "--", *argv]
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+                                env=env, check=False)
+        if result.returncode and b"expand-environment" in (result.stderr or b"") and "$" not in "".join(argv):
+            # systemd < 254 has no such option, and never expanded ``$`` in a command line there.
+            command.remove("--expand-environment=no")
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+                                    env=env, check=False)
+    except (OSError, subprocess.SubprocessError):
+        logger.debug("lane close: systemd-run failed for %s", task_id, exc_info=True)
+        return False
+    if result.returncode != 0:
+        logger.debug("lane close: systemd-run refused %s (rc=%s): %s", task_id, result.returncode,
+                     (result.stderr or b"").decode("utf-8", "replace").strip())
+    return result.returncode == 0
+
+
 def _spawn(task_id: str, scratch: str, installs: str) -> None:
-    """Start :func:`run` in a child that outlives this process (handed to init on POSIX, like the
-    detached scratch prune), with this process's ``sys.path`` and ``/`` as its cwd."""
+    """Start :func:`run` in a process that outlives this one, with this process's ``sys.path``
+    and ``/`` as its cwd: a user service where systemd can start one
+    (:func:`_start_user_service`), else a child handed to init on POSIX, like the detached
+    scratch prune."""
+    argv = [sys.executable, "-I", "-B", "-c", _CHILD, task_id, scratch, installs, *sys.path]
+    if _start_user_service(argv, task_id):
+        return
     from hermes_cli._subprocess_compat import popen_detached, reap_in_background
     from hermes_constants_scratch_detach import _INTERMEDIATE_WAIT_SECONDS, _TRAMPOLINE
 
-    argv = [sys.executable, "-I", "-B", "-c", _CHILD, task_id, scratch, installs, *sys.path]
     quiet = {"close_fds": True, "cwd": os.path.abspath(os.sep), "stdin": subprocess.DEVNULL,
              "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if sys.platform == "win32" or os.getpid() == 1:
