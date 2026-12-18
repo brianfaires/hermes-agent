@@ -234,35 +234,55 @@ def test_a_route_without_cache_prices_is_never_warmed(tmp_path, monkeypatch):
         db.close()
 
 
-def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
+def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path, monkeypatch):
     """Pause the timer thread after its reply passed the reset-epoch check and before it adds to the
     running totals; run ``/new`` meanwhile. The reset waits for the add and then zeroes it, so the
     fresh session's totals never carry the old refresh."""
+    from hermes_cli import plugins as plugins_mod
     from run_agent import AIAgent
 
+    # The worker must reach the add within the 5 s pause deadline, so nothing unrelated to the race
+    # runs before it under the trace: the refresh's auxiliary-hook check would lazily discover every
+    # bundled plugin (the conftest resets the manager per test), and the SDK imports its resources on
+    # first use. Neither takes part in this race; tracing them took the add past the deadline.
+    manager = plugins_mod.PluginManager()
+    manager._discovered = True  # no on-disk plugins in the test home
+    monkeypatch.setattr(plugins_mod, "_plugin_manager", manager)
+    monkeypatch.setattr(plugins_mod, "_plugin_managers_by_home", {})
     with _endpoint() as (client, _srv):
         agent, warmer, run, db = _armed(tmp_path, client)
         agent._transition_context_engine_session = lambda **kw: None
+        client.chat.completions  # noqa: B018 -- imports the SDK's lazily loaded resources, untraced
         paused, resume, reached, inside = (threading.Event() for _ in range(4))
         order: list[str] = []
+        add_code = pcw.PromptCacheWarmer._add_to_session_totals.__code__
+        lock_code, reset_code = pcw.session_totals_lock.__code__, AIAgent.reset_session_state.__code__
 
+        # The global tracers see only ``call`` events and return a local tracer for the frames under
+        # test alone: line-tracing every frame (the SDK, httpx, pydantic) multiplied the refresh's time.
         def worker_trace(frame, event, arg):  # a scheduler pause only: no return value or branch is patched
-            if frame.f_code is pcw.PromptCacheWarmer._add_to_session_totals.__code__:
-                if event == "call":
-                    paused.set()
-                    assert resume.wait(10)
-                elif event == "return":
-                    order.append("add")
-            return worker_trace
+            if frame.f_code is add_code:
+                paused.set()
+                assert resume.wait(10)
+                return add_returned
+            return None
+
+        def add_returned(frame, event, arg):
+            if event == "return":
+                order.append("add")
+            return add_returned
 
         def reset_trace(frame, event, arg):
-            if frame.f_code is pcw.session_totals_lock.__code__ and event == "return":
+            return reset_local if frame.f_code is lock_code or frame.f_code is reset_code else None
+
+        def reset_local(frame, event, arg):
+            if frame.f_code is lock_code and event == "return":
                 reached.set()  # the reset holds the lock object and is entering it
-            elif frame.f_code is AIAgent.reset_session_state.__code__ and event == "line" and reached.is_set():
+            elif frame.f_code is reset_code and event == "line" and reached.is_set():
                 if not inside.is_set():  # the first statement past the ``with``: the lock was acquired
                     order.append("reset")
                     inside.set()
-            return reset_trace
+            return reset_local
 
         def traced(target, trace, *args):
             sys.settrace(trace)
