@@ -448,16 +448,28 @@ def _preview_label(action: str, op: dict[str, Any]) -> str:
     return label
 
 
+_PREVIEW_READ_MAX = 256 * 1024   # a bigger file previews as its size only
+_PREVIEW_DELETE_MAX_FILES = 100
+
+
 def _preview_read(path: Optional[Path]) -> Optional[str]:
     """A file's text for the preview, None when it does not exist; a file that is not UTF-8 text
     reads as a one-line stand-in naming its size and hash, so removing it still shows."""
     if path is None or not path.is_file():
         return None
+    if (size := path.stat().st_size) > _PREVIEW_READ_MAX:
+        return f"(file of {size} bytes, too big to preview)\n"
     data = path.read_bytes()
-    try:
-        return data.decode("utf-8-sig")
+    try:  # newlines as the replay's read_text sees them
+        return data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
         return f"(binary file, {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})\n"
+
+
+def _skill_md_name(text: Optional[str]) -> Optional[str]:
+    """The frontmatter ``name:`` of a SKILL.md text (None for no file or no name)."""
+    m = re.search(r"^name:\s*(.+)$", text or "", re.MULTILINE)
+    return m.group(1).strip().strip("'\"") if m else None
 
 
 def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, str]]:
@@ -485,23 +497,36 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
             before[key] = current[key] = _preview_read(skill_dir / label if skill_dir else None)
         return key
 
+    created: set[str] = set()
     for op in ops:
         if not isinstance(op, dict) or not isinstance(op.get("name"), str) or not op["name"]:
             raise ValueError("an operation without its own skill name")
-        action = op.get("action", "")
+        action, leaf = op.get("action", ""), Path(op["name"]).name
         skill_dir = _find_skill_path(op["name"]) if action != "create" else None
-        skill = skill_dir.resolve() if skill_dir else Path(op["name"]).name
-        names.setdefault(skill, skill_dir.name if skill_dir else Path(op["name"]).name)
+        if action == "create":
+            created.add(leaf)
+        elif skill_dir is None and leaf not in created:
+            raise ValueError(f"skill {op['name']!r} does not exist")
+        skill = skill_dir.resolve() if skill_dir else leaf
+        names.setdefault(skill, skill_dir.name if skill_dir else leaf)
         if action == "delete":
             files = sorted(p.relative_to(skill_dir).as_posix() for p in skill_dir.rglob("*") if p.is_file()) \
                 if skill_dir else ["SKILL.md"]
+            if len(files) > _PREVIEW_DELETE_MAX_FILES:
+                raise ValueError(f"deleting {len(files)} files is too many to preview")
             for key in [*(touch(skill, skill_dir, f) for f in files), *(k for k in current if k[0] == skill)]:
                 current[key] = None
             continue
         if (fold := _FILE_FOLDS.get(action)) is None:
             raise ValueError(f"cannot preview a {action!r} operation")
         key = touch(skill, skill_dir, _preview_label(action, op))
+        if action == "remove_file" and (key[1] == "SKILL.md" or current[key] is None):
+            raise ValueError(f"cannot remove {key[1]!r}: it is SKILL.md or does not exist")
         current[key] = None if action == "remove_file" else fold(current[key] or "", op)
+    if len(ops) > 1 and any(label == "SKILL.md" and _skill_md_name(before[(skill, label)]) != _skill_md_name(new)
+                            for (skill, label), new in current.items()):
+        # A later op's skill name resolves against the renamed skill on replay, not the one on disk.
+        raise ValueError("a batch that renames a skill cannot be previewed")
 
     changes = []
     for (skill, label), old in before.items():

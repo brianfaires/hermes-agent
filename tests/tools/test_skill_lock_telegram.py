@@ -197,15 +197,40 @@ def test_a_full_rewrite_patch_is_drawn_as_the_rewrite_it_applies(home, monkeypat
     assert wa.skill_pending_file_changes(rec) == [("locked-skill/SKILL.md", SKILL, rewritten)]
 
 
-def test_path_and_name_aliases_fold_into_one_file():
+def test_path_and_name_aliases_fold_into_one_file(tmp_path):
     """``references//a.md`` is the file op 1 wrote, and ``cat/skill`` is ``skill``: the preview folds
     op 2 onto op 1's content as the replay will, instead of hiding it."""
+    skill_dir = tmp_path / "cat" / "locked-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("x\r\ny\r\n")  # CRLF reads as the replay reads it
     rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": [
         {"action": "write_file", "name": "locked-skill", "file_path": "references/a.md", "file_content": "one\n"},
         {"action": "patch", "name": "cat/locked-skill", "file_path": "./references//a.md",
-         "old_string": "one", "new_string": "two"}]}}
-    with patch("approval.write_approval._find_skill_path", return_value=None):
-        assert wa.skill_pending_file_changes(rec) == [("locked-skill/references/a.md (new file)", "", "two\n")]
+         "old_string": "one", "new_string": "two"},
+        {"action": "patch", "name": "locked-skill", "old_string": "x\ny", "new_string": "x\nz"}]}}
+    with patch("approval.write_approval._find_skill_path", return_value=skill_dir):
+        assert wa.skill_pending_file_changes(rec) == [("locked-skill/references/a.md (new file)", "", "two\n"),
+                                                       ("locked-skill/SKILL.md", "x\ny\n", "x\nz\n")]
+
+
+@pytest.mark.parametrize("ops, why", [
+    ([{"action": "patch", "name": "a", "old_string": "name: a", "new_string": "name: y"},
+      {"action": "remove_file", "name": "y", "file_path": "references/z.md"}], "does not exist"),
+    ([{"action": "patch", "name": "a", "old_string": "name: a", "new_string": "name: b"},
+      {"action": "write_file", "name": "a", "file_path": "references/z.md", "file_content": "x"}], "renames"),
+    ([{"action": "remove_file", "name": "a", "file_path": "references/missing.md"}], "does not exist"),
+    ([{"action": "remove_file", "name": "a", "file_path": "SKILL.md"}], "SKILL.md"),
+], ids=["later-op-on-renamed-name", "batch-renames", "remove-missing", "remove-skill-md"])
+def test_a_batch_whose_replay_could_resolve_differently_is_not_previewed(tmp_path, ops, why):
+    """The replay resolves each op's skill after the earlier ops applied; when that could differ
+    from the disk the preview reads, no picture (and no request) is made."""
+    skill_dir = tmp_path / "a"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: a\ndescription: d\n---\n")
+    rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": ops} if len(ops) > 1 else ops[0]}
+    with patch("approval.write_approval._find_skill_path", side_effect={"a": skill_dir}.get), \
+            pytest.raises(ValueError, match=why):
+        wa.skill_pending_file_changes(rec)
 
 
 @pytest.mark.parametrize("call", [
