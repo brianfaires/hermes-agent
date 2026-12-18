@@ -203,7 +203,7 @@ def test_path_and_name_aliases_fold_into_one_file(tmp_path):
     op 2 onto op 1's content as the replay will, instead of hiding it."""
     skill_dir = tmp_path / "cat" / "locked-skill"
     skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text("x\r\ny\r\n")  # CRLF reads as the replay reads it
+    (skill_dir / "SKILL.md").write_bytes(b"x\ny\n")
     rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": [
         {"action": "write_file", "name": "locked-skill", "file_path": "references/a.md", "file_content": "one\n"},
         {"action": "patch", "name": "cat/locked-skill", "file_path": "./references//a.md",
@@ -325,8 +325,13 @@ def test_an_edit_that_changes_nothing_sends_no_request(home, monkeypatch):
     ({"action": "batch", "operations": [
         {"action": "remove_file", "name": "a", "file_path": "big.md"},
         {"action": "write_file", "name": "cat/a", "file_path": "big.md",
-         "file_content": "(file of 300000 bytes, too big to preview)\n"}]}, "too big"),
-], ids=["write-over-big", "patch-big", "patch-binary", "write-through-symlink", "remove-then-rewrite"])
+         "file_content": "(file of 300000 bytes, too big to preview)\n"}]}, "written again"),
+    ({"action": "patch", "file_path": "crlf.md", "old_string": "one", "new_string": "x"}, "not plain LF"),
+    ({"action": "batch", "operations": [
+        {"action": "remove_file", "name": "a", "file_path": "SKILL2.md"},
+        {"action": "write_file", "name": "a", "file_path": "SKILL2.md", "file_content": "same\n"}]}, "written again"),
+], ids=["write-over-big", "patch-big", "patch-binary", "write-through-symlink", "remove-then-rewrite", "crlf-base",
+        "remove-then-write"])
 def test_an_edit_the_preview_cannot_show_faithfully_is_refused(tmp_path, op, why):
     """A stand-in line ("binary file …", "too big …") is never a base an edit is drawn onto, and a
     path through a symlink would land on another file."""
@@ -336,7 +341,23 @@ def test_an_edit_the_preview_cannot_show_faithfully_is_refused(tmp_path, op, why
     (skill_dir / "big.md").write_text("word " * 60_000)
     (skill_dir / "logo.png").write_bytes(PNG_MAGIC + b"\xff")
     (skill_dir / "linked.md").symlink_to(skill_dir / "SKILL.md")
+    (skill_dir / "crlf.md").write_bytes(b"one\r\ntwo\r\n")
+    (skill_dir / "SKILL2.md").write_text("same\n")
     rec = {"id": "deadbeef", "payload": op if op["action"] == "batch" else {"name": "a", **op}}
     with patch("approval.write_approval._find_skill_path", return_value=skill_dir), \
             pytest.raises(ValueError, match=why):
         wa.skill_pending_file_changes(rec)
+
+
+def test_a_patch_folds_onto_what_an_earlier_write_left_as_the_replay_reads_it(tmp_path):
+    """The replay re-reads a file an earlier op wrote with newlines normalized, so CRLF written by
+    op 1 is LF for op 2's patch: both copies of the anchor change, as the picture must show."""
+    skill_dir = tmp_path / "a"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: a\n---\n")
+    rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": [
+        {"action": "write_file", "name": "a", "file_path": "r.md", "file_content": "keep\r\nme\nkeep\nme\n"},
+        {"action": "patch", "name": "a", "file_path": "r.md", "old_string": "keep\nme", "new_string": "gone",
+         "replace_all": True}]}}
+    with patch("approval.write_approval._find_skill_path", return_value=skill_dir):
+        assert wa.skill_pending_file_changes(rec) == [("a/r.md (new file)", "", "gone\ngone\n")]

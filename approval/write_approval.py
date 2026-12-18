@@ -422,6 +422,9 @@ def _batch_pending_diff(payload: dict[str, Any]) -> str:
 def _fold_patch_op(text: str, op: dict[str, Any]) -> str:
     if op.get("content"):  # the full-rewrite shape of patch (``_act_patch``): replaces SKILL.md
         return op["content"]
+    # The replay patches the file as read_text(encoding="utf-8-sig") returns it: what an earlier op
+    # of the batch wrote, BOM dropped and newlines normalized.
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     folded, err = _fold_patch(text, op.get("old_string") or "", op.get("new_string") or "", op.get("replace_all"))
     if err is not None:
         raise ValueError(f"a patch would not apply: {err}")
@@ -454,8 +457,8 @@ _PREVIEW_DELETE_MAX_FILES = 100
 
 
 class _StandIn(str):
-    """A preview line standing in for a file it cannot show as text (binary or too big): enough to
-    show the file removed, never a base to fold an edit onto."""
+    """A preview line standing in for a file it cannot show as text (binary, too big, CR line
+    endings or a BOM): enough to show the file removed, never a base to fold an edit onto."""
 
 
 def _preview_read(path: Optional[Path]) -> Optional[str]:
@@ -466,10 +469,16 @@ def _preview_read(path: Optional[Path]) -> Optional[str]:
     if (size := path.stat().st_size) > _PREVIEW_READ_MAX:
         return _StandIn(f"(file of {size} bytes, too big to preview)\n")
     data = path.read_bytes()
-    try:  # newlines as the replay's read_text sees them
-        return data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        text = data.decode("utf-8")
     except UnicodeDecodeError:
         return _StandIn(f"(binary file, {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})\n")
+    if "\r" in text or text.startswith("\ufeff"):
+        # The replay reads it back with newlines and BOM normalized, so an edit changes bytes a
+        # text diff of it cannot show.
+        return _StandIn(f"(text file with CR line endings or a BOM, {len(data)} bytes, "
+                        f"sha256 {hashlib.sha256(data).hexdigest()[:12]})\n")
+    return text
 
 
 def _skill_md_name(text: Optional[str]) -> Any:
@@ -515,6 +524,7 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
     before: dict[tuple[Any, str], Optional[str]] = {}
     current: dict[tuple[Any, str], Optional[str]] = {}
     first: list = []
+    removed: set[tuple[Any, str]] = set()
 
     def touch(skill: Any, skill_dir: Optional[Path], label: str) -> tuple[Any, str]:
         key = (skill, label)
@@ -551,8 +561,11 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
         key = touch(skill, skill_dir, label)
         if action == "remove_file" and (label == "SKILL.md" or current[key] is None):
             raise ValueError(f"cannot remove {label!r}: it is SKILL.md or does not exist")
+        if action != "remove_file" and key in removed:
+            raise ValueError(f"{label!r} is removed and written again")  # its mode changes unshown
+        removed.update([key] if action == "remove_file" else [])
         if action != "remove_file" and isinstance(before[key], _StandIn):  # even after a remove_file of it
-            raise ValueError(f"{label!r} is binary or too big to show an edit to")
+            raise ValueError(f"{label!r} is binary, too big or not plain LF text: an edit to it cannot be shown")
         name_before = _skill_md_name(current[key]) if label == "SKILL.md" else None
         current[key] = None if action == "remove_file" else fold(current[key] or "", op)
         if len(ops) > 1 and label == "SKILL.md" and _skill_md_name(current[key]) != name_before:
