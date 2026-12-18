@@ -245,24 +245,35 @@ def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
         agent._transition_context_engine_session = lambda **kw: None
         paused, resume, reached, inside = (threading.Event() for _ in range(4))
         order: list[str] = []
+        add_code = pcw.PromptCacheWarmer._add_to_session_totals.__code__
+        lock_code, reset_code = pcw.session_totals_lock.__code__, AIAgent.reset_session_state.__code__
 
+        # The global tracers see only ``call`` events and return a local tracer for the frames under
+        # test alone: line-tracing every frame (the SDK, httpx, pydantic) made the refresh take ~7 s to
+        # reach the add, past the 5 s pause deadline, and would slow an unprotected reset the same way.
         def worker_trace(frame, event, arg):  # a scheduler pause only: no return value or branch is patched
-            if frame.f_code is pcw.PromptCacheWarmer._add_to_session_totals.__code__:
-                if event == "call":
-                    paused.set()
-                    assert resume.wait(10)
-                elif event == "return":
-                    order.append("add")
-            return worker_trace
+            if frame.f_code is add_code:
+                paused.set()
+                assert resume.wait(10)
+                return add_returned
+            return None
+
+        def add_returned(frame, event, arg):
+            if event == "return":
+                order.append("add")
+            return add_returned
 
         def reset_trace(frame, event, arg):
-            if frame.f_code is pcw.session_totals_lock.__code__ and event == "return":
+            return reset_local if frame.f_code is lock_code or frame.f_code is reset_code else None
+
+        def reset_local(frame, event, arg):
+            if frame.f_code is lock_code and event == "return":
                 reached.set()  # the reset holds the lock object and is entering it
-            elif frame.f_code is AIAgent.reset_session_state.__code__ and event == "line" and reached.is_set():
+            elif frame.f_code is reset_code and event == "line" and reached.is_set():
                 if not inside.is_set():  # the first statement past the ``with``: the lock was acquired
                     order.append("reset")
                     inside.set()
-            return reset_trace
+            return reset_local
 
         def traced(target, trace, *args):
             sys.settrace(trace)
