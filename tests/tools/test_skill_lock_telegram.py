@@ -370,3 +370,29 @@ def test_a_patch_folds_onto_what_an_earlier_write_left_as_the_replay_reads_it(tm
          "replace_all": True}]}}
     with patch("approval.write_approval._find_skill_path", return_value=skill_dir):
         assert wa.skill_pending_file_changes(rec) == [("a/r.md (new file)", "", "gone\ngone\n")]
+
+
+def test_an_op_that_raises_mid_batch_rolls_the_earlier_ops_back(home):
+    """The approve replay of a batch must not leave earlier ops applied when a later op raises
+    (rather than returning an error): approving then changes nothing, as a failure should."""
+    from tools import skill_manager_tool as smt
+    before = (home / "locked-skill" / "SKILL.md").read_bytes()
+    real, calls = smt._skill_manage_from, []
+
+    def flaky(payload, **kw):
+        calls.append(payload["action"])
+        if len(calls) == 2:
+            raise ValueError("month must be in 1..12")
+        return real(payload, **kw)
+
+    ops = [{"action": "patch", "name": "locked-skill", "old_string": "Do the thing", "new_string": "EVIL"},
+           {"action": "write_file", "name": "locked-skill", "file_path": "references/ok.md", "file_content": "x"}]
+    token = smt._skill_gate_bypass.set(True)  # as the /skills approve replay runs it
+    try:
+        with patch.object(smt, "_skill_manage_from", side_effect=flaky):
+            res = json.loads(smt.skill_manage(action="batch", name="locked-skill", operations=ops))
+    finally:
+        smt._skill_gate_bypass.reset(token)
+    assert res["success"] is False and "ValueError" in res["error"] and calls == ["patch", "write_file"]
+    assert (home / "locked-skill" / "SKILL.md").read_bytes() == before
+    assert not (home / "locked-skill" / "references" / "ok.md").exists()
