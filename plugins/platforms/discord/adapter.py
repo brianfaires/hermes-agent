@@ -293,6 +293,7 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
+from plugins.platforms.discord.voice.idle_nudges import DEFAULT_CYCLES as VOICE_IDLE_CYCLES, wait_out_silence
 from plugins.platforms.discord.voice.progress_lines import VoiceProgressLines
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
@@ -702,7 +703,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # If that upload fails the reply is still sent in full, paced by discord.py's rate-limit buckets.
     MAX_SPLIT_MESSAGES = 8
 
-    # Voice auto-disconnect after N idle seconds (discord.voice_channel_inactivity_timeout_seconds; 0 off).
+    # Voice check-in every N idle seconds, leaving after discord.voice_channel_inactivity_cycles of them
+    # (discord.voice_channel_inactivity_timeout_seconds; 0 off).
     VOICE_TIMEOUT = 300
     # Minimum wait for one voice playback; the effective limit scales with clip duration.
     PLAYBACK_TIMEOUT = 120
@@ -743,6 +745,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_sources: dict[int, dict[str, Any]] = {}  # guild_id -> linked text channel source metadata
         self._voice_timeout_tasks: dict[int, asyncio.Task] = {}  # guild_id -> timeout task
         self._voice_timeout_seconds = self._load_voice_timeout()
+        self._voice_timeout_cycles = self._load_discord_int_config("voice_channel_inactivity_cycles", VOICE_IDLE_CYCLES, minimum=1)
         self._playback_timeout_seconds = self._load_playback_timeout()
         self._voice_receivers: dict[int, VoiceReceiver] = {}  # guild_id -> VoiceReceiver
         self._voice_listen_tasks: dict[int, asyncio.Task] = {}  # guild_id -> listen loop
@@ -3037,6 +3040,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if receiver:
                 receiver.resume()
 
+    async def _text_to_speech(self, phrase: str, audio_path: str) -> dict[str, Any]:
+        from tools.tts_tool import text_to_speech_tool
+        return json.loads(await asyncio.to_thread(text_to_speech_tool, text=phrase, output_path=audio_path))
+
     async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
                                 event: str = "tool_call", user_turn_count: int | None = None, model: str = "",
                                 report_skips: bool = False) -> bool:
@@ -3072,11 +3079,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         )
         os.makedirs(os.path.dirname(audio_path), exist_ok=True)
         try:
-            from tools.tts_tool import text_to_speech_tool
-            result_json = await asyncio.to_thread(
-                text_to_speech_tool, text=phrase, output_path=audio_path
-            )
-            result = json.loads(result_json)
+            result = await self._text_to_speech(phrase, audio_path)
             actual = result.get("file_path", audio_path)
             if not result.get("success") or not os.path.isfile(actual):
                 return skip("text-to-speech failed: %s", result.get("error") or "no audio file")
@@ -3237,14 +3240,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._voice_sources.pop(guild_id, None)
             self.voice_progress_lines.forget(guild_id)
 
-    async def play_in_voice_channel(self, guild_id: int, audio_path: str) -> bool:
+    async def play_in_voice_channel(self, guild_id: int, audio_path: str, *, counts_as_activity: bool = True) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
         when installed, else the legacy one-shot FFmpegPCMAudio path."""
         vc = self._voice_clients.get(guild_id)
         if not vc or not vc.is_connected():
             return False
-        # Playback counts as activity: suspend the inactivity timer, re-arm in finally.
-        self._cancel_voice_timeout(guild_id)
+        # Playback counts as activity: suspend the inactivity timer, re-arm in finally. An idle
+        # nudge does not: it plays from inside that timer's own task (voice/idle_nudges.py).
+        if counts_as_activity:
+            self._cancel_voice_timeout(guild_id)
         try:
             playback_timeout = await self._playback_timeout_for_audio(audio_path)
             # ── Mixer path (overlap + ducking) ──────────────────────────────
@@ -3304,7 +3309,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if receiver:
                     receiver.resume()
         finally:
-            self._reset_voice_timeout(guild_id)
+            if counts_as_activity:
+                self._reset_voice_timeout(guild_id)
 
     async def get_user_voice_channel(self, guild_id: int, user_id: str):
         """Return the voice channel the user is currently in, or None."""
@@ -3335,24 +3341,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         )
 
     async def _voice_timeout_handler(self, guild_id: int, timeout: Optional[int] = None) -> None:
-        """Auto-disconnect after the configured inactivity timeout."""
+        """Check in, then auto-disconnect, after the configured inactivity (voice/idle_nudges.py)."""
         timeout = self._voice_timeout_limit() if timeout is None else int(timeout)
         if timeout <= 0:
             return
         try:
-            await asyncio.sleep(timeout)
+            if not await wait_out_silence(self, guild_id, timeout, int(getattr(self, "_voice_timeout_cycles", VOICE_IDLE_CYCLES))):
+                return
         except asyncio.CancelledError:
             return
         text_ch_id = self._voice_text_channels.get(guild_id)
-        # ``/voice off`` keeps the bot in the channel; only the bot's own audio counts as
-        # activity, so the timer would fire every VOICE_TIMEOUT and spam "Left voice channel".
-        _mode_getter = getattr(self, "_voice_mode_getter", None)
-        if text_ch_id is not None and _mode_getter is not None:
-            try:
-                if _mode_getter(str(text_ch_id)) == "off":
-                    return
-            except Exception:
-                pass
         await self.leave_voice_channel(guild_id)
         # Notify the runner so it can clean up voice_mode state
         if self._on_voice_disconnect and text_ch_id:
