@@ -24,6 +24,8 @@ import uuid
 from contextlib import nullcontext, suppress
 from typing import Any, Optional
 
+from plugins.platforms.discord.voice.delivery import reply_speaker
+
 logger = logging.getLogger(__name__)
 
 NUDGES = ("Still there?", "Anybody here?", "I feel ghosted.", "Hello? Anyone?", "Did I lose you?",
@@ -128,7 +130,10 @@ async def speak_nudge(adapter: Any, guild_id: int, phrase: str) -> bool:
         if reason := _busy(adapter, guild_id):
             logger.info("Voice idle nudge skipped after synthesis (guild=%d): %s", guild_id, reason)
             return False
-        return await adapter.play_in_voice_channel(guild_id, actual, counts_as_activity=False)
+        # The timer task was armed inside the reply that last played, so it inherited that reply's
+        # speaker; a nudge answers nobody and must not land in their delivery ledger.
+        with reply_speaker(None):
+            return await adapter.play_in_voice_channel(guild_id, actual, counts_as_activity=False)
     finally:
         # Synchronous on purpose: this also runs when activity cancels the timer mid-nudge, where a
         # further await could be cancelled again and leak the file. Unlinking a short clip is cheap.
