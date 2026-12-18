@@ -25,7 +25,8 @@ def _git(*args, cwd):
                    env={**os.environ, **_GIT_ENV}, stdin=subprocess.DEVNULL)
 
 
-def _clone_with_origin(tmp_path, entry: Path, *, pushed: bool, dirty: bool = False) -> Path:
+def _clone_with_origin(tmp_path, entry: Path, *, pushed: bool, dirty: bool = False,
+                       side_branch: bool = False, stash: bool = False) -> Path:
     """A scratch clone of a bare origin; its one local commit is pushed or not."""
     origin = tmp_path / f"origin-{entry.name}.git"
     _git("init", "-q", "--bare", "-b", "main", str(origin), cwd=tmp_path)
@@ -40,6 +41,14 @@ def _clone_with_origin(tmp_path, entry: Path, *, pushed: bool, dirty: bool = Fal
     if not pushed:
         (checkout / "f.txt").write_text("two", encoding="utf-8")
         _git("commit", "-q", "-am", "two", cwd=checkout)
+    if side_branch:  # unpushed work on a branch that is not checked out
+        _git("switch", "-q", "-c", "feat", cwd=checkout)
+        (checkout / "f.txt").write_text("feat", encoding="utf-8")
+        _git("commit", "-q", "-am", "feat", cwd=checkout)
+        _git("switch", "-q", "main", cwd=checkout)
+    if stash:
+        (checkout / "f.txt").write_text("stashed", encoding="utf-8")
+        _git("stash", "-q", cwd=checkout)
     if dirty:
         (checkout / "new.txt").write_text("unsaved", encoding="utf-8")
     return checkout
@@ -55,7 +64,7 @@ def _state(installs: Path, key: str, project_root: Path) -> Path:
 
 def test_entries_are_matched_on_the_card_id_as_a_token(tmp_path):
     for name in (f"{TASK}-review", f"rev-{TASK}-753152", TASK, f"{TASK}.log", f"wt_{TASK}",
-                 f"{TASK}5", f"x{TASK}", "t_1a2b3c4", "pytest-of-brian"):
+                 f"{TASK}5", f"x{TASK}", "t_1a2b3c4", "pytest-of-brian", f"{TASK}-vs-t_99999999"):
         (tmp_path / name).mkdir()
     assert [p.name for p in lane.lane_scratch_entries(tmp_path, TASK)] == sorted(
         [f"{TASK}-review", f"rev-{TASK}-753152", TASK, f"{TASK}.log", f"wt_{TASK}"])
@@ -77,20 +86,50 @@ def test_lane_scratch_is_deleted_unless_in_use_or_holding_git_work(tmp_path):
     _clone_with_origin(tmp_path, unpushed, pushed=False)
     dirty = scratch / f"{TASK}-dirty"
     _clone_with_origin(tmp_path, dirty, pushed=True, dirty=True)
+    side = scratch / f"{TASK}-side"
+    _clone_with_origin(tmp_path, side, pushed=True, side_branch=True)
+    stashed = scratch / f"{TASK}-stash"
+    _clone_with_origin(tmp_path, stashed, pushed=True, stash=True)
+    local_only = scratch / f"{TASK}-local"
+    (local_only / "repo").mkdir(parents=True)
+    _git("init", "-q", "-b", "main", cwd=local_only / "repo")
+    (local_only / "repo" / "f.txt").write_text("only copy", encoding="utf-8")
+    _git("add", "f.txt", cwd=local_only / "repo")
+    _git("commit", "-q", "-m", "only copy", cwd=local_only / "repo")
+    deep = scratch / f"{TASK}-deep"
+    _clone_with_origin(tmp_path, deep / "a" / "b" / "c" / "d" / "e", pushed=False)
     busy = scratch / f"{TASK}-server"
     busy.mkdir()
+    held = scratch / f"{TASK}-held"
+    held.mkdir()
+    named = scratch / f"{TASK}-named"
+    named.mkdir()
     other = scratch / "t_99999999-keep"
     other.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious.txt").write_text("not scratch", encoding="utf-8")
+    link = scratch / f"{TASK}-link"
+    link.symlink_to(outside, target_is_directory=True)
 
-    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=busy)
+    sleep = "import sys, time; f = open(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None; time.sleep(60)"
+    (held / "log.txt").write_text("open", encoding="utf-8")
+    procs = [subprocess.Popen([sys.executable, "-c", sleep], cwd=busy),
+             subprocess.Popen([sys.executable, "-c", sleep, str(held / "log.txt")], cwd=tmp_path),
+             subprocess.Popen([sys.executable, "-c", sleep, "", f"--basetemp={named}/run"], cwd=tmp_path)]
     try:
+        deadline = time.monotonic() + 10  # the open() must have happened before the scan
+        while time.monotonic() < deadline and not lane.entries_in_use([held]):
+            time.sleep(0.1)
         removed = lane.remove_lane_scratch(scratch, TASK)
     finally:
-        sleeper.kill()
-        sleeper.wait()
-    assert sorted(p.name for p in removed) == sorted([log.name, plain.name, pushed.name])
-    assert not any(p.exists() for p in (log, plain, pushed))
-    assert all(p.is_dir() for p in (unpushed, dirty, busy, other))
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+    assert sorted(p.name for p in removed) == sorted([log.name, plain.name, pushed.name, link.name])
+    assert not any(os.path.lexists(p) for p in (log, plain, pushed, link))
+    assert (outside / "precious.txt").read_text(encoding="utf-8") == "not scratch"
+    assert all(p.is_dir() for p in (unpushed, dirty, side, stashed, local_only, deep, busy, held, named, other))
 
 
 def test_unlistable_processes_keep_every_entry(tmp_path, monkeypatch):
@@ -161,10 +200,26 @@ def _spawns(monkeypatch) -> list[tuple]:
 
 def test_lane_close_is_off_unless_the_data_root_opts_in(board, monkeypatch):
     calls = _spawns(monkeypatch)
+    _state(board / "hermes" / "installs", "aaaa", board / "hermes" / "cache" / "scratch" / "gone")
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="finished")
         assert kb.complete_task(conn, tid, summary="done")
     assert calls == []
+
+
+def test_a_card_that_left_nothing_starts_no_pass(board, monkeypatch):
+    (board / "hermes" / "config.yaml").write_text("worktrees:\n  lane_close_cleanup: true\n", encoding="utf-8")
+    calls = _spawns(monkeypatch)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished")
+        assert kb.complete_task(conn, tid, summary="done")
+    assert calls == []
+    # An orphan install state is reason enough, even with no scratch to name.
+    _state(board / "hermes" / "installs", "aaaa", board / "hermes" / "cache" / "scratch" / "gone")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished")
+        assert kb.complete_task(conn, tid, summary="done")
+    assert calls == [(tid, "", str(board / "hermes" / "installs"))]
 
 
 @pytest.mark.parametrize("finish", ["complete", "archive"])
@@ -178,6 +233,7 @@ def test_complete_and_archive_start_the_pass_for_the_assignee(board, monkeypatch
     calls = _spawns(monkeypatch)
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="finished", assignee="ang")
+        (profile_home / "cache" / "scratch" / f"{tid}-base").mkdir()
         assert (kb.complete_task(conn, tid, summary="done") if finish == "complete"
                 else kb.archive_task(conn, tid))
     assert calls == [(tid, str(profile_home / "cache" / "scratch"), str(board / "hermes" / "installs"))]
@@ -190,6 +246,7 @@ def test_a_failing_pass_start_never_fails_the_completion(board, monkeypatch):
         raise OSError("no fork")
 
     monkeypatch.setattr(lane, "_spawn", boom)
+    _state(board / "hermes" / "installs", "aaaa", board / "hermes" / "cache" / "scratch" / "gone")
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="finished")
         assert kb.complete_task(conn, tid, summary="done")

@@ -239,7 +239,7 @@ def test_configured_checkout_roots_make_a_missing_checkout_provably_deleted(tmp_
     root.mkdir()
     (root / "config.yaml").write_text(
         "worktrees:\n  install_state_checkout_roots:\n"
-        f"    - {worktrees}\n    - {tmp_path / 'unmounted'}\n    - relative/trees\n    - 7\n",
+        f"    - {worktrees}\n    - {tmp_path / 'unmounted'}\n    - relative/trees\n    - 7\n    - /\n",
         encoding="utf-8")
     installs = root / "installs"
     removed = _state(installs, "aaaa", worktrees / "lane-a")
@@ -247,9 +247,31 @@ def test_configured_checkout_roots_make_a_missing_checkout_provably_deleted(tmp_
     unmounted = _state(installs, "cccc", tmp_path / "unmounted" / "lane-c")  # root missing: not proof
     elsewhere = _state(installs, "dddd", tmp_path / "review" / "lane-d")  # never configured
     relative = _state(installs, "eeee", Path("relative") / "trees" / "lane-e")
+    (worktrees / "lane-f").mkdir()
+    present = _state(installs, "ffff", worktrees / "lane-f")  # still there: never an orphan
+    rooted = _state(installs, "gggg", tmp_path.anchor + "no-such-checkout-t2860aef0")  # "/" is ignored
     assert orphan_install_states(installs) == [removed, nested]
     assert collect_orphan_install_states(installs) == [removed, nested]
-    assert all(p.is_dir() for p in (unmounted, elsewhere, relative))
+    assert all(p.is_dir() for p in (unmounted, elsewhere, relative, present, rooted))
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores directory modes")
+def test_a_checkout_that_cannot_be_statted_is_not_missing(tmp_path):
+    """EACCES (or a stale mount) is not absence: the state of a checkout behind it stays."""
+    worktrees = tmp_path / "worktrees"
+    (worktrees / "locked" / "lane").mkdir(parents=True)
+    root = tmp_path / "home"
+    root.mkdir()
+    (root / "config.yaml").write_text(f"worktrees:\n  install_state_checkout_roots: [{worktrees}]\n",
+                                      encoding="utf-8")
+    state = _state(root / "installs", "aaaa", worktrees / "locked" / "lane")
+    (worktrees / "locked").chmod(0o000)
+    try:
+        assert collect_orphan_install_states(root / "installs") == []
+    finally:
+        (worktrees / "locked").chmod(0o700)
+    assert state.is_dir()
 
 
 @pytest.mark.parametrize(("setting", "reclaimed"), [(None, False), ("true", False), ("false", True)])

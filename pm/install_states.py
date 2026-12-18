@@ -68,8 +68,20 @@ _TRASH_TIMEOUT_SECONDS = 120
 _LOCK_ENTRIES = frozenset({".install.lock", "locks"})
 
 
+def _missing(path: Path) -> bool:
+    """Only an absent path: a checkout this process may not stat (EACCES, a stale or disconnected
+    mount) still exists as far as reclaiming its state goes."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _provably_deleted(root: Path, data_root: Path, checkout_roots: tuple[Path, ...] = ()) -> bool:
-    if root.exists():
+    if not _missing(root):
         return False
     return (root.is_relative_to(data_root) or (root.parent.name == ".worktrees" and root.parent.is_dir())
             or any(root != base and root.is_relative_to(base) for base in checkout_roots))
@@ -157,12 +169,12 @@ def _checkout_roots(data_root: Path) -> tuple[Path, ...]:
     """``worktrees.install_state_checkout_roots``: directories in which a checkout this process
     cannot find was deleted rather than hidden behind a mount. Absolute paths of directories that
     exist, as written and resolved; ``~`` is not expanded (profile processes run with their own
-    ``HOME``), and anything else is ignored."""
+    ``HOME``), and a filesystem root or anything else is ignored."""
     configured = _store_setting(data_root, "install_state_checkout_roots", [])
     roots: list[Path] = []
     for raw in configured if isinstance(configured, list) else []:
         path = Path(raw.strip()) if isinstance(raw, str) and raw.strip() else None
-        if path is not None and path.is_absolute() and path.is_dir():
+        if path is not None and path.is_absolute() and path.parent != path and path.is_dir():
             roots += [path, path.resolve()]
     return tuple(dict.fromkeys(roots))
 
@@ -192,7 +204,7 @@ def _is_orphan(state: Path, data_root: Path, retention: float | None,
         root = record.read_text(encoding="utf-8-sig").strip()
     except OSError:
         return False
-    if not root or Path(root).exists():
+    if not root or not _missing(Path(root)):
         return False
     return _provably_deleted(Path(root), data_root, checkout_roots) or (
         retention is not None and time.time() - _last_used(state) > retention)
