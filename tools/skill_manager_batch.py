@@ -316,14 +316,21 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         token = _smt._skill_gate_bypass.set(True)
         try:
             for i, op in enumerate(operations):
-                raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
-                                              task_id=task_id, session_id=session_id)
+                touched = results
+                try:
+                    raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
+                                                  task_id=task_id, session_id=session_id)
+                except Exception as exc:  # fork: an op that raises fails the batch like one that errors
+                    logger.warning("skill_manage batch op %d (%s) raised", i, op.get("action"), exc_info=True)
+                    raw = json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})
+                    # It may have written before raising: roll its file back too.
+                    touched = [*results, {"name": names[i], "action": op["action"], "file_path": op.get("file_path")}]
                 try:
                     parsed = json.loads(raw)
                 except Exception:
                     parsed = {"success": False, "error": "unparseable op result"}
                 if not parsed.get("success"):
-                    note, rollback_failed = _rollback(snapshots, _smt._find_skill, results)
+                    note, rollback_failed = _rollback(snapshots, _smt._find_skill, touched)
                     fail = {  # key order is wire-visible
                         "success": False,
                         "error": (f"operations[{i}] ({op['action']} on '{names[i]}') failed: "
