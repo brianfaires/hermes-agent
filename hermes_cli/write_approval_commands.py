@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import List, Optional
 
@@ -22,13 +23,17 @@ def _fmt_pending_list(subsystem: str) -> str:
     for r in records:
         origin = r.get("origin", "foreground")
         tag = " [auto]" if origin == "background_review" else ""
+        if subsystem == wa.SKILLS:
+            locked, malformed = _review_state(r)
+            tag += " [malformed: reject it]" if malformed else f" [locked: {', '.join(locked)}]" if locked else ""
         lines.append(f"  {r['id']}{tag}  {r.get('summary', '')}")
         if subsystem == wa.MEMORY:
             lines.extend(f"      {line}" for line in _matched_entries(r["payload"]))
     lines.append("")
     lines.append(f"Apply: /{subsystem} approve <id>   Reject: /{subsystem} reject <id>")
     if subsystem == wa.SKILLS:
-        lines.append("Review full diff: /skills diff <id>")
+        lines.append("Review full diff: /skills diff <id> (a [locked] write is applied only with the "
+                     "command it shows)")
     return "\n".join(lines)
 
 
@@ -61,6 +66,44 @@ def _usage(subsystem: str) -> str:
     return f"Usage: /{subsystem} approve|reject <id>  (or 'all')"
 
 
+def record_hash(rec: dict) -> str:
+    """Fork: short content hash of what approving *rec* applies (its payload, and its origin, which
+    decides whether the replay keeps the background-review scan). ``/skills diff`` shows it."""
+    body = json.dumps({"origin": rec.get("origin", "foreground"), "payload": rec.get("payload", {})},
+                      sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+def _review_state(rec: dict) -> tuple[list[str], str]:
+    """``(locked skills *rec* changes, why it is malformed or "")``. A malformed record has a shape
+    the write gate never stages, and never applies."""
+    from tools.skill_manager_tool import pending_locked_skills
+    try:
+        return pending_locked_skills(rec.get("payload")), ""
+    except ValueError as exc:
+        return [], str(exc)
+
+
+def _hash_refusal(subsystem: str, rec: dict, rest: list[str]) -> Optional[str]:
+    """Fork: why *rec* may not apply now, or None. The pending store is agent-writable, so a write
+    to a user-locked skill applies only by id with the content hash ``/skills diff`` showed: never
+    through ``approve all``, and never once the record changed after it was reviewed. A record the
+    write gate could not have staged never applies."""
+    if subsystem != wa.SKILLS:
+        return None
+    locked, malformed = _review_state(rec)
+    if malformed:
+        return f"is malformed ({malformed}); reject it with /skills reject {rec['id']}"
+    if not locked:
+        return None
+    given = rest[1].strip().lower() if len(rest) > 1 and rest[0].lower() != "all" else ""
+    if given == record_hash(rec):
+        return None
+    why = "its hash does not match" if given else "it needs its content hash"
+    return (f"changes locked skill {', '.join(locked)} and {why}; review it with /skills diff {rec['id']} "
+            f"and apply it with the command shown there")
+
+
 def _approve(subsystem: str, rest: list[str], memory_store) -> str:
     if not rest:
         return _usage(subsystem)
@@ -78,6 +121,9 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
     for rec in targets:
+        if (refused := _hash_refusal(subsystem, rec, rest)) is not None:
+            failed.append(f"{rec['id']}: {refused}")
+            continue
         ok, msg, result = _apply_one(subsystem, rec, memory_store)
         if ok:
             wa.discard_pending(subsystem, rec["id"])
@@ -160,7 +206,15 @@ def _diff(rest: list[str]) -> str:
     rec = wa.get_pending(wa.SKILLS, rest[0])
     if not rec:
         return f"No pending skill write with id '{rest[0]}'."
-    return f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + wa.skill_pending_diff(rec)
+    out = f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n"
+    # Fork: before the diff, since chat surfaces truncate a long diff and this must survive that.
+    locked, malformed = _review_state(rec)
+    if malformed:
+        out += f"This record is malformed ({malformed}) and will not apply. Reject it: /skills reject {rec['id']}\n\n"
+    elif locked:  # the hash binds the approval to exactly this diff
+        out += (f"This changes locked skill {', '.join(locked)}. Apply exactly the change below with:\n"
+                f"  /skills approve {rec['id']} {record_hash(rec)}\n\n")
+    return out + wa.skill_pending_diff(rec)
 
 
 _APPROVAL_VALUES = {

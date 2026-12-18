@@ -448,7 +448,9 @@ class GatewaySessionCommandsMixin:
         opted_in = _csv_or_list_to_set(self._adapter_extra_for_source(source).get("new_session_thread_channels"))
         if branch_thread_parent(source) not in opted_in:
             return None
-        return await self._branch_open_thread(source, datetime.now().astimezone().strftime(NEW_SESSION_THREAD_NAME))
+        # Its own opener: the handoff opener's seed-message fallback would post in the channel.
+        name = datetime.now().astimezone().strftime(NEW_SESSION_THREAD_NAME)
+        return await self._branch_open_thread(source, name, opener="create_session_thread")
 
     async def _start_new_session_in_thread(self, event: MessageEvent, thread: SessionSource, banner: str,
                                            prompt: str) -> EphemeralReply:
@@ -1585,18 +1587,20 @@ class GatewaySessionCommandsMixin:
         return t(key, title=branch_title, count=msg_count, parent=parent_session_id, new=new_session_id,
                  thread=format_thread_ref(source.platform, dest_source.thread_id))
 
-    async def _branch_open_thread(self, source: SessionSource, title: str) -> Optional[SessionSource]:
-        """Open the sibling thread a plain ``/branch`` clones into; the destination source, or
-        None when this chat cannot host one (in-place fallback)."""
+    async def _branch_open_thread(self, source: SessionSource, title: str,
+                                  opener: str = "create_handoff_thread") -> Optional[SessionSource]:
+        """Open the sibling thread a plain ``/branch`` clones into (fork: ``/new`` passes its own
+        adapter *opener*); the destination source, or None when this chat cannot host one (in-place
+        fallback)."""
         parent_id = branch_thread_parent(source)
         adapter = self._delivery_adapter_for(source) if parent_id else None
-        if adapter is None:
+        create = getattr(adapter, opener, None)
+        if create is None:
             return None
         try:
-            thread_id = await adapter.create_handoff_thread(parent_id, title)
+            thread_id = await create(parent_id, title)
         except Exception:
-            logger.warning("Branch: create_handoff_thread failed on %s; branching in place",
-                           source.platform.value, exc_info=True)
+            logger.warning("%s failed on %s; staying in this chat", opener, source.platform.value, exc_info=True)
             return None
         if not thread_id:
             return None

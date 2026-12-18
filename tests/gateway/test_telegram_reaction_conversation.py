@@ -92,12 +92,35 @@ def ordinary_update(**changes):
 
 @pytest.fixture
 def adapter():
+    from gateway import rich_sent_store
+    rich_sent_store.record("-100", "472", "Deploy v2 now?")  # the bot's own message: it is addressed
+    return group_adapter()
+
+
+def group_adapter(**extra):
     instance = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra={
         "group_allow_from": ["88"], "allowed_chats": ["-100"],
-        "require_mention": True,
+        "require_mention": True, **extra,
     }))
     instance.handle_message = AsyncMock()
     return instance
+
+
+@pytest.mark.asyncio
+async def test_require_mention_group_drops_a_reaction_to_a_message_the_bot_did_not_send():
+    """A reaction names no bot: in a require_mention group only the bot whose message it marks takes
+    a turn, so a 👍 on a human's (or another bot's) message does not start one on every bot."""
+    adapter = group_adapter()
+    await adapter._handle_reaction_message(ordinary_update(message_id=999), None)
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{"require_mention": False}, {"free_response_chats": ["-100"]}])
+async def test_unaddressed_group_reaction_is_a_turn_where_any_message_would_be(extra):
+    adapter = group_adapter(**extra)
+    await adapter._handle_reaction_message(ordinary_update(message_id=999), None)
+    assert adapter.handle_message.await_args.args[0].text == "[Reacted 👍 to message 999]"
 
 
 @pytest.mark.asyncio

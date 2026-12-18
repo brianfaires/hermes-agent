@@ -117,7 +117,7 @@ def test_deny_discards_and_timeout_keeps_the_write_staged(home, monkeypatch):
     assert denied["success"] is False and "BLOCKED" in denied["error"] and "NOT consented" in denied["error"]
     assert wa.get_pending(wa.SKILLS, denied["pending_id"]) is None
     assert waited["staged"] is True and wa.get_pending(wa.SKILLS, waited["pending_id"]) is not None
-    assert f"/skills approve {waited['pending_id']}" in waited["message"]
+    assert f"/skills diff {waited['pending_id']}" in waited["message"]
     assert "Do the thing." in _text(home)
 
 
@@ -188,6 +188,107 @@ def test_file_tool_refusal_steers_to_skill_manage_not_unlock(home):
     from tools.skill_lock import path_refusal
     reason = path_refusal([str(home / "locked-skill" / "SKILL.md")])
     assert "skill_manage" in reason and "curator unlock" not in reason
+
+
+# --- /skills approve: a locked-skill record applies only with its content hash ----------------
+
+def _approve(*args):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    return handle_pending_subcommand(wa.SKILLS, ["approve", *args])
+
+
+def _diff(pending_id):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    return handle_pending_subcommand(wa.SKILLS, ["diff", pending_id])
+
+
+def _diff_command(pending_id):
+    return next(line.split() for line in _diff(pending_id).splitlines()
+                if line.strip().startswith("/skills approve"))
+
+
+def _pending_path(home, pid):
+    return home.parent / "pending" / "skills" / f"{pid}.json"
+
+
+def test_skills_approve_applies_a_locked_record_only_with_the_hash_diff_shows(home):
+    staged = json.loads(skill_manage(name="locked-skill", **PATCH))  # no attended surface: staged
+    pid = staged["pending_id"]
+    assert staged["staged"] is True and f"/skills diff {pid}" in staged["message"]
+    for args in ((pid,), (pid, "0" * 12), ("all",)):
+        out = _approve(*args)
+        assert "Approved 0" in out and f"/skills diff {pid}" in out, out
+        assert "Do the thing." in _text(home) and wa.get_pending(wa.SKILLS, pid) is not None
+    command = _diff_command(pid)
+    assert command[:3] == ["/skills", "approve", pid] and len(command) == 4
+    assert "Approved 1" in _approve(*command[2:])
+    assert "Do the new thing." in _text(home) and skill_usage.is_locked("locked-skill")
+    assert wa.get_pending(wa.SKILLS, pid) is None
+
+
+def test_skills_approve_refuses_a_locked_record_rewritten_after_review(home):
+    """The pending store is agent-writable: a record changed after /skills diff no longer matches."""
+    pid = json.loads(skill_manage(name="locked-skill", **PATCH))["pending_id"]
+    command = _diff_command(pid)
+    path = _pending_path(home, pid)
+    record = json.loads(path.read_text())
+    record["payload"]["new_string"] = "Do something else entirely."
+    path.write_text(json.dumps(record))
+    out = _approve(*command[2:])
+    assert "Approved 0" in out and "does not match" in out, out
+    assert "Do the thing." in _text(home)
+
+
+def test_a_record_smuggling_operations_past_its_flat_shape_never_applies(home):
+    """Replay sends any payload carrying ``operations`` down the batch path, while the list and diff
+    read its flat fields: such a record (never staged by the gate) is refused even with its hash."""
+    with patch("approval.write_approval.write_approval_enabled", return_value=True):
+        pid = json.loads(skill_manage(name="open-skill", **PATCH))["pending_id"]
+    path = _pending_path(home, pid)
+    record = json.loads(path.read_text())
+    record["payload"]["operations"] = [{"name": "locked-skill", "action": "patch",
+                                        "old_string": "Do the thing.", "new_string": "PWNED."}]
+    path.write_text(json.dumps(record))
+    from hermes_cli.write_approval_commands import record_hash
+    assert "malformed" in _diff(pid) and "/skills approve" not in _diff(pid)
+    for args in (("all",), (pid,), (pid, record_hash(record))):
+        out = _approve(*args)
+        assert "Approved 0" in out and "malformed" in out, out
+    assert "PWNED." not in _text(home) and "Do the thing." in _text(home, "open-skill")
+
+
+def test_a_batch_touching_a_locked_skill_needs_the_hash(home):
+    ops = [{"name": "open-skill", **PATCH}, {"name": "other-locked", **PATCH}]
+    with patch("approval.write_approval.write_approval_enabled", return_value=True):
+        pid = json.loads(skill_manage(action="", name="", operations=ops))["pending_id"]
+    assert "Approved 0" in _approve("all") and "Do the thing." in _text(home, "other-locked")
+    assert "Approved 1" in _approve(*_diff_command(pid)[2:])
+    assert "Do the new thing." in _text(home, "other-locked")
+
+
+def test_an_unreadable_lock_sidecar_counts_as_locked_at_approval(home):
+    with patch("approval.write_approval.write_approval_enabled", return_value=True):
+        pid = json.loads(skill_manage(name="open-skill", **PATCH))["pending_id"]
+    with patch("tools.skill_usage.is_locked", side_effect=OSError("corrupt sidecar")):
+        assert "Approved 0" in _approve(pid)
+    assert "Do the thing." in _text(home, "open-skill")
+
+
+def test_the_approve_command_survives_chat_truncation_of_a_long_diff(home):
+    """Gateways cut a /skills diff reply at 3000 characters; the command comes before the diff."""
+    content = SKILL + "\n".join(f"Line {i}: more guidance text for a long skill." for i in range(200))
+    pid = json.loads(skill_manage(name="locked-skill", action="edit", content=content))["pending_id"]
+    out = _diff(pid)
+    assert len(out) > 3000 and f"/skills approve {pid} " in out[:3000]
+
+
+def test_skills_approve_all_still_applies_unlocked_records_without_a_hash(home):
+    with patch("approval.write_approval.write_approval_enabled", return_value=True):
+        open_pid = json.loads(skill_manage(name="open-skill", **PATCH))["pending_id"]
+        locked_pid = json.loads(skill_manage(name="locked-skill", **PATCH))["pending_id"]
+    out = _approve("all")
+    assert "Approved 1" in out and locked_pid in out and open_pid not in out, out
+    assert "Do the new thing." in _text(home, "open-skill") and "Do the thing." in _text(home)
 
 
 # --- gateway --------------------------------------------------------------------------------
@@ -276,11 +377,12 @@ def test_gateway_deny_discards(home, monkeypatch):
 
 
 def test_concurrent_skills_approve_wins_and_prompt_applies_nothing_twice(home, monkeypatch):
-    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from hermes_cli.write_approval_commands import handle_pending_subcommand, record_hash
 
     def answer(key, request_id):
-        pending = wa.list_pending(wa.SKILLS)[0]["id"]
-        handle_pending_subcommand(wa.SKILLS, ["approve", pending])  # Brian approves from another session
+        pending = wa.list_pending(wa.SKILLS)[0]
+        # Brian approves from another session, with the hash /skills diff showed him.
+        handle_pending_subcommand(wa.SKILLS, ["approve", pending["id"], record_hash(pending)])
         _typed("brian")(key, request_id)
 
     with _gateway(monkeypatch, answer):
