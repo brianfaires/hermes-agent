@@ -5,7 +5,9 @@ file per line. :class:`VoiceProgressLines` plays them one at a time in the order
 never over other speech (an ack, an earlier line, the reply) and never while someone in the call is
 talking; a line not yet started is dropped once the reply starts, the call changes, the turn ends or
 it goes stale. A line plays as a closed :class:`MixerSpeech`, with the receiver paused like every
-other bot utterance (the call's speakers would feed it back as a new turn).
+other bot utterance (the call's speakers would feed it back as a new turn). Each ticket ends up
+saying why its line was not played (``drop_reason``) or how far it got (``delivery``, ``cut_reason``),
+for the delivery ledger ``gateway/voice_progress.py`` reports it to.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ class _GuildLines:
     tail: Optional[asyncio.Future] = None  # the last queued line's done future
     waiting: int = 0
     playing: Optional[MixerSpeech] = None
+    yield_cut: Optional[MixerSpeech] = None  # the line a starting reply cut off
 
 
 @dataclass
@@ -41,6 +44,9 @@ class ProgressTicket:
     written: float = field(default_factory=time.monotonic)
     waiting: bool = True
     started_at: Optional[float] = None
+    drop_reason: Optional[str] = None  # why the line was not played
+    delivery: Optional[tuple] = None  # ``MixerSpeech.delivery()`` once a started line ended
+    cut_reason: Optional[str] = None  # why a started line stopped early
 
 
 class VoiceProgressLines:
@@ -138,13 +144,14 @@ class VoiceProgressLines:
 
         def skip(reason: str) -> bool:
             logger.info("[%s] Voice progress line not played (guild=%d): %s", adapter.name, gid, reason)
+            ticket.drop_reason = reason
             return False
 
         try:
             if ticket.prev is not None:
                 await asyncio.shield(ticket.prev)
             if audio_path is None:
-                return False
+                return skip(self._stale(ticket, mixer, still_current, turn_working) or "speech synthesis failed")
             if reason := self._stale(ticket, mixer, still_current, turn_working):
                 return skip(reason)
             voice_mixer = self._voice_mixer()
@@ -179,16 +186,25 @@ class VoiceProgressLines:
             while not speech.done:
                 if still_current is not None and not still_current():
                     logger.info("[%s] Voice progress line cut: the turn was interrupted (guild=%d)", adapter.name, gid)
+                    ticket.cut_reason = "the turn was interrupted"
                     break
                 if time.monotonic() > limit:
+                    ticket.cut_reason = "playback timed out"
                     break
                 await asyncio.sleep(0.05)
+            speech.abort()  # a no-op once it played out
+            ticket.delivery = speech.delivery()
+            if ticket.cut_reason is None and ticket.delivery[0]:
+                ticket.cut_reason = ("your reply started" if state.yield_cut is speech
+                                     else "the voice call ended" if getattr(mixer, "closed", False)
+                                     else "it was stopped")
             if self.ticket_current(ticket) and adapter._voice_mixers.get(gid) is mixer:
                 adapter._reset_voice_timeout(gid)  # not while a reply that yielded to it owns the timer
             return True
         finally:
             if speech is not None and not speech.done:
-                speech.abort()  # cut, timed out or cancelled mid-line
+                speech.abort()  # cancelled mid-line
+                ticket.delivery = speech.delivery()
             if speech is not None and state.playing is speech:
                 state.playing = None
             if receiver:
@@ -209,4 +225,5 @@ class VoiceProgressLines:
         while not speech.done and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
         if not speech.done:
+            state.yield_cut = speech  # the line's owner reports it as cut for the reply
             speech.abort()

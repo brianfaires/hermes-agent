@@ -57,6 +57,13 @@ def _profile_scope(adapter, source) -> contextlib.AbstractAsyncContextManager:
     return resolve(source)
 
 
+def reply_speaker_scope(adapter, source) -> contextlib.AbstractContextManager:
+    """The adapter's context naming who a reply being played answers (Discord's voice delivery
+    ledger keeps its outcome for that person); a no-op elsewhere."""
+    enter = getattr(adapter, "voice_reply_speaker", None)
+    return enter(source) if callable(enter) else contextlib.nullcontext()
+
+
 def _synthesize(adapter, text: str, output_path: str) -> tuple[list[str], Optional[str]]:
     """Worker-thread half: run the TTS tool -> ``(existing files, None)`` or ``([], why it failed)``."""
     from tools.tts_tool import text_to_speech_tool
@@ -189,6 +196,7 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
 
     started = time.monotonic()
     tasks = [asyncio.ensure_future(synthesize_clip(text)) for text in clips]
+    every_clip = [False]  # every clip was handed over: the reply did not end on a failed synthesis
 
     async def clip_paths():
         try:
@@ -200,6 +208,7 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
                     return
                 for path in paths:
                     yield path
+            every_clip[0] = True
         finally:
             halt.set()
 
@@ -208,7 +217,7 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
             return None  # nothing audible: the whole-file path tries the reply once more
         first_ready = time.monotonic() - started
         try:
-            result = await play(source.chat_id, clip_paths())
+            result = await play(source.chat_id, clip_paths(), complete=lambda: every_clip[0])
         except Exception as play_err:  # never fail the text reply; never replay audio that may have played
             logger.warning("[%s] Streamed TTS playback failed: %s", adapter.name, play_err, exc_info=True)
             return False
@@ -271,15 +280,17 @@ async def speak_reply(adapter, event, session_key: str, generation: Optional[int
     if adapter._wants_auto_tts(event, session_key, generation, text_content, extracted.media_files) \
             and not await voice_ack_played(response) \
             and not summary_replaces_auto_tts(runner, armed_final_summary(runner, event, session_key)):
-        spoken = await speak_streamed(adapter, event, text_content, record_delivery)
+        with reply_speaker_scope(adapter, event.source):
+            spoken = await speak_streamed(adapter, event, text_content, record_delivery)
         if spoken is not None:
             return spoken, False
         paths, requested_path = await adapter._synthesize_auto_tts(text_content, event.source)
     caption_delivered = False
     for index, path in enumerate(paths):
         try:
-            caption_delivered |= await adapter._play_tts_file(
-                event, text_content, path, index == 0, metadata, record_delivery)
+            with reply_speaker_scope(adapter, event.source):
+                caption_delivered |= await adapter._play_tts_file(
+                    event, text_content, path, index == 0, metadata, record_delivery)
         finally:
             with contextlib.suppress(OSError):
                 os.remove(path)

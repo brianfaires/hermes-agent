@@ -1,4 +1,4 @@
-# health: allow FILE_LINES -- fork seam: fallback_activated init-time emit (G3, +1 line); split belongs upstream
+# health: allow FILE_LINES -- fork seams: fallback_activated init-time emit (G3, +1 line), turn_notice_callback control slot (S7d voice delivery, +3 lines); split belongs upstream
 """Implementation of :meth:`AIAgent.__init__` as ``init_agent(agent, ...)``.
 
 ``init_agent`` is a thin, ordered orchestrator over ``_init_*`` / ``_build_*`` phase
@@ -444,6 +444,9 @@ _CONTROL_STATE: dict[str, Any] = {
     # rebuild the tail with the correction. Drained at a role-safe boundary.
     "_pending_redirect": None,
     "_pending_redirect_lock": threading.Lock,
+    # Host-owned per-turn source of short notices (Discord voice delivery: what the person in the
+    # call heard); drained only when it can ride the newest unpersisted tool result. Rebound each turn.
+    "turn_notice_callback": None,
     # Concurrent-tool worker tids: `_set_interrupt` on `_execution_thread_id` alone doesn't
     # reach ThreadPoolExecutor workers, so interrupt()/clear_interrupt() fan out to these.
     "_tool_worker_threads": set,

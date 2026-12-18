@@ -91,7 +91,7 @@ def _no_retry_pause(monkeypatch):
 def _streaming_adapter(platform=Platform.DISCORD):
     played = []
 
-    async def play_tts_clips(chat_id, clips):
+    async def play_tts_clips(chat_id, clips, **_kw):
         async for path in clips:
             assert os.path.isfile(path)
             played.append(path)
@@ -246,7 +246,7 @@ class _DiscordLike(BasePlatformAdapter):
     def streams_tts_for_chat(self, chat_id):
         return True
 
-    async def play_tts_clips(self, chat_id, clips):
+    async def play_tts_clips(self, chat_id, clips, **_kw):
         async for path in clips:
             self.order.append(("clip", Path(path).suffix))
         return SendResult(success=True)
