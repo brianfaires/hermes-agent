@@ -29,8 +29,8 @@ def _maybe_inject_turn_notice(agent: Any, messages: Any) -> bool:
     call actually heard) to the newest tool result, as a block apart from the tool output. The
     callback is read only when that slot is open (an unpersisted tool result tail, no interrupt), so
     a notice it hands over is delivered exactly once; otherwise it stays with the host."""
-    take = getattr(agent, "turn_notice_callback", None)
-    if not callable(take) or getattr(agent, "_interrupt_requested", False):
+    take = agent.turn_notice_callback  # declared control state (agent_init._CONTROL_STATE)
+    if not callable(take) or agent._interrupt_requested:
         return False
     from agent.context_compressor import _DB_PERSISTED_MARKER
     message = messages[-1] if messages else None
