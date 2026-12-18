@@ -3577,8 +3577,8 @@ def unblock_task(
 def release_triage_task(
     conn: sqlite3.Connection, task_id: str, *, actor: str, reason: str,
 ) -> Optional[str]:
-    """Operator release ``triage`` -> ``ready`` (``todo`` while a parent is open)
-    with title/body/assignee untouched — the as-is exit that ``specify`` (which
+    """Operator release ``triage`` -> ``ready`` (``review`` for a reviewer-lane
+    card, ``todo`` while a parent is open) with title/body/assignee untouched — the as-is exit that ``specify`` (which
     rewrites the card) is not. ``reason`` is required: it lands on the event and
     as an ``actor``-authored comment the next worker sees. Returns the landing
     status, or None when the task is not in triage.
@@ -3600,7 +3600,14 @@ def release_triage_task(
             conn, task_id, statuses=("triage",), now=now,
             note="invariant recovery on triage release",
         )
-        new_status = _landing_status_after_parents(conn, task_id)
+        # Same landing rule as unblock_task: a reviewer-lane card that looped into
+        # triage (block_loop_detected.source_status == 'review') returns to review,
+        # never to 'ready' where its reviewer assignee would run as implementer.
+        resume_status = _resume_status_from_events(conn, task_id)
+        landing_status = _landing_status_after_parents(conn, task_id)
+        new_status = (
+            "review" if landing_status == "ready" and resume_status == "review" else landing_status
+        )
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
             "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
@@ -3616,7 +3623,8 @@ def release_triage_task(
         _append_event(conn, task_id, "commented", {"author": actor, "len": len(body)})
         _append_event(
             conn, task_id, "unblocked",
-            {"from_status": "triage", "status": new_status, "actor": actor, "reason": reason},
+            {"from_status": "triage", "status": new_status, "resume_status": resume_status,
+             "actor": actor, "reason": reason},
         )
     return new_status
 

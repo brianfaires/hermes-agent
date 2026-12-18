@@ -69,7 +69,7 @@ def test_release_keeps_card_and_records_reason(kanban_home: Path) -> None:
         # Loop memory survives (as with unblock): the same cause returns it to triage.
         assert (after.block_kind, after.block_recurrences) == (before.block_kind, before.block_recurrences)
         ev = [e for e in kb.list_events(conn, tid) if e.kind == "unblocked"][-1]
-        assert ev.payload == {"from_status": "triage", "status": "ready",
+        assert ev.payload == {"from_status": "triage", "status": "ready", "resume_status": "ready",
                               "actor": "rook", "reason": "creds granted"}
         assert not [e for e in kb.list_events(conn, tid) if e.kind in ("specified", "edited")]
         comment = kb.list_comments(conn, tid)[-1]
@@ -96,6 +96,26 @@ def test_release_is_parent_gated_and_not_sticky(kanban_home: Path) -> None:
         assert kb.complete_task(conn, parent, result="done")
         kb.recompute_ready(conn)
         assert kb.get_task(conn, child).status == "ready"
+
+
+def test_release_returns_reviewer_lane_card_to_review(kanban_home: Path) -> None:
+    """A review run that loops into triage goes back to review, not to ready where
+    the reviewer assignee would be spawned as the implementer."""
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="impl", body="as is", assignee="worker")
+        _claim(conn, tid)
+        assert kb.request_review(conn, tid, summary="done", reviewer="ang")
+        for _ in range(2):
+            assert kb.claim_review_task(conn, tid, claimer="ang") is not None
+            assert kb.block_task(conn, tid, reason="need a decision", kind="needs_input")
+            if kb.get_task(conn, tid).status == "blocked":
+                assert kb.unblock_task(conn, tid)
+                assert kb.get_task(conn, tid).status == "review"
+        assert kb.get_task(conn, tid).status == "triage"
+
+        assert kb.release_triage_task(conn, tid, actor="rook", reason="decided") == "review"
+        t = kb.get_task(conn, tid)
+        assert (t.status, t.assignee, t.body) == ("review", "ang", "as is")
 
 
 def test_release_refuses_blank_reason_and_non_triage(kanban_home: Path) -> None:

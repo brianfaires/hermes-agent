@@ -452,8 +452,9 @@ parent, missing input, unmet capability) before unblocking, or raise
 
 Once the cause is resolved, release a triage task as-is with
 `hermes kanban unblock --reason "..." <id>` (or `kanban_unblock` with a
-`reason`). Title, body and assignee stay unchanged; it lands in `ready`, or
-`todo` while a parent remains open, and the reason is recorded as a comment and
+`reason`). Title, body and assignee stay unchanged; it lands where `unblock`
+would (`review` for reviewer-lane work, else `ready`), or `todo` while a parent
+remains open, and the reason is recorded as a comment and
 on the `unblocked` event. A triage release requires a reason. `specify` remains
 the path that rewrites the card on its way out of triage. The recurrence counter
 still survives the release, so a same-cause re-block returns the task to triage.
