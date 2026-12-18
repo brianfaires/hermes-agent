@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from agent.diff_image import render_png
+from agent.diff_image import missing_glyphs, render_png
 from approval import write_approval as wa
 from approval.context import _get_session_platform, _session_env
 from gateway.config import Platform, load_gateway_config
@@ -48,9 +48,15 @@ _SEND_TIMEOUT_S = 60
 # a taller picture goes as a document, uncompressed.
 _PHOTO_MAX_HEIGHT = 2560
 # Past any of these the change goes as text: drawing it would be slow, huge or unreadable.
-_PICTURE_MAX_HEIGHT = 20_000
+_PICTURE_MAX_HEIGHT = 8_000        # past this it is unreadable on a phone, and slow to compress
 _PICTURE_MAX_CHARS = 64_000        # old + new, every file
-_PICTURE_MAX_CHANGED_LINES = 200
+_PICTURE_MAX_CHANGED_LINES = 120
+_PICTURE_MAX_LINE = 1_000          # characters in one changed line
+# The renderer compares every removed line of a block with every added one, word by word: bound
+# (removed chars x added chars) per block. Prose costs ~20 ms per 1000-char pair; repetitive text
+# up to ~1 s.
+_PICTURE_MAX_PAIR_CHARS = 2_000_000
+_PICTURE_MAX_CHANGED_CHARS = 10_000  # ~170 wrapped lines on the picture: about the height cap
 _PICTURE_MAX_TOKEN = 200           # one unbroken run of characters in a changed line
 _CAPTION_TEXT_MAX = 300            # gist / skill list, so the caption stays on the picture (1024)
 APPROVE_PREFIX = "sk:a:"
@@ -85,17 +91,23 @@ def _png_height(png: bytes) -> int:
 
 
 def _drawable(changes: list[tuple[str, str, str]]) -> bool:
-    """Whether the picture stays cheap to draw: bounded input, changed lines and unbroken runs."""
+    """Whether the picture stays cheap to draw and readable: bounded input, changed lines, line
+    length and unbroken runs, and every changed character in the font."""
     if sum(len(old) + len(new) for _label, old, new in changes) > _PICTURE_MAX_CHARS:
         return False
     changed: list[str] = []
+    pairs = 0
     for _label, old, new in changes:
         a, b = old.splitlines(), new.splitlines()
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
             if tag != "equal":
                 changed += a[i1:i2] + b[j1:j2]
-    return (len(changed) <= _PICTURE_MAX_CHANGED_LINES
-            and all(len(run) <= _PICTURE_MAX_TOKEN for line in changed for run in line.split()))
+                pairs += sum(map(len, a[i1:i2])) * sum(map(len, b[j1:j2]))
+    return (len(changed) <= _PICTURE_MAX_CHANGED_LINES and pairs <= _PICTURE_MAX_PAIR_CHARS
+            and sum(map(len, changed)) <= _PICTURE_MAX_CHANGED_CHARS
+            and all(len(line) <= _PICTURE_MAX_LINE for line in changed)
+            and all(len(run) <= _PICTURE_MAX_TOKEN for line in changed for run in line.split())
+            and not missing_glyphs("".join(changed)))  # a character drawn as an empty box hides the change
 
 
 def _text_diff(changes: list[tuple[str, str, str]]) -> str:
@@ -109,12 +121,12 @@ def _write_media(record: dict, changes: list[tuple[str, str, str]], profile: str
     file when it is too big to draw or cannot be drawn."""
     title = f"{profile} · {changes[0][0] if len(changes) == 1 else ', '.join(locked)}"
     rendered = None
-    if _drawable(changes):
-        try:
+    try:
+        if _drawable(changes):
             rendered = render_png(changes, title=title, max_height=_PICTURE_MAX_HEIGHT)
-        except Exception:  # too tall, no Pillow or no DejaVu font: text instead, never lose the request
-            logger.info("locked skill approval: no diff picture for %s; sending it as text", record["id"],
-                        exc_info=True)
+    except Exception:  # too tall, no Pillow or no DejaVu font: text instead, never lose the request
+        logger.info("locked skill approval: no diff picture for %s; sending it as text", record["id"],
+                    exc_info=True)
     if rendered is not None:
         path = folder / f"skill-edit-{record['id']}.png"
         path.write_bytes(rendered.png)

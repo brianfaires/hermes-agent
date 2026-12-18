@@ -205,7 +205,7 @@ def test_path_and_name_aliases_fold_into_one_file():
         {"action": "patch", "name": "cat/locked-skill", "file_path": "./references//a.md",
          "old_string": "one", "new_string": "two"}]}}
     with patch("approval.write_approval._find_skill_path", return_value=None):
-        assert wa.skill_pending_file_changes(rec) == [("locked-skill/references/a.md", "", "two\n")]
+        assert wa.skill_pending_file_changes(rec) == [("locked-skill/references/a.md (new file)", "", "two\n")]
 
 
 @pytest.mark.parametrize("call", [
@@ -227,4 +227,46 @@ def test_a_group_home_channel_gets_no_request(home, monkeypatch):
 def test_an_unsaved_staged_write_gets_no_request(home, monkeypatch):
     with patch("approval.write_approval.get_pending", return_value=None):
         res, sent = _requested(monkeypatch, **PATCH)
+    assert sent == [] and "approval_requested" not in res
+
+
+def test_removed_binary_and_empty_files_and_whole_skill_deletes_all_show(tmp_path):
+    """Every file approving would remove or create shows, even one with no text to diff."""
+    one, two = tmp_path / "a" / "dup", tmp_path / "b" / "dup"
+    for d in (one, two):
+        (d / "assets").mkdir(parents=True)
+        (d / "SKILL.md").write_text(f"{d.parent.name}\n")
+    (one / "assets" / "logo.png").write_bytes(PNG_MAGIC + b"\xff\x00")
+    (one / "empty.md").write_text("")
+    dirs = {"a/dup": one, "b/dup": two}
+    rec = {"id": "deadbeef", "payload": {"action": "batch", "operations": [
+        {"action": "remove_file", "name": "a/dup", "file_path": "assets/logo.png"},
+        {"action": "remove_file", "name": "a/dup", "file_path": "empty.md"},
+        {"action": "write_file", "name": "a/dup", "file_path": "new.md", "file_content": ""},
+        {"action": "patch", "name": "b/dup", "content": "rewritten\n"},
+        {"action": "delete", "name": "a/dup"}]}}
+    with patch("approval.write_approval._find_skill_path", side_effect=dirs.get):
+        changes = {label: (old, new) for label, old, new in wa.skill_pending_file_changes(rec)}
+    assert changes["dup/assets/logo.png (deleted)"][0].startswith("(binary file, 10 bytes, sha256 ")
+    assert changes["dup/empty.md (deleted)"] == ("(empty file)\n", "")
+    assert changes["dup/SKILL.md (deleted)"] == ("a\n", "")         # the skill a/dup, deleted whole
+    assert changes["dup/SKILL.md"] == ("b\n", "rewritten\n")        # b/dup: its own entry, not a/dup's
+    assert "dup/new.md (new file)" not in changes                    # created then deleted with the skill
+    assert len(changes) == 4
+
+
+def test_a_change_the_font_cannot_draw_or_that_draws_too_tall_goes_as_text(tmp_path):
+    from tools import skill_lock_telegram as slt
+    rec = {"id": "deadbeef"}
+    cjk = [("x/SKILL.md", "Step one.\n", "Step 中文 one.\n")]
+    path, as_document = slt._write_media(rec, cjk, "ang", ["x"], tmp_path)
+    assert path.suffix == ".txt" and as_document and "+Step 中文 one." in path.read_text()
+    tall = [("x/SKILL.md", "", "".join(f"line {i}\n" for i in range(100)))]
+    with patch.object(slt, "_PICTURE_MAX_HEIGHT", 1000):
+        path, as_document = slt._write_media(rec, tall, "ang", ["x"], tmp_path)
+    assert path.suffix == ".txt" and as_document and "+line 99\n" in path.read_text()
+
+
+def test_an_edit_that_changes_nothing_sends_no_request(home, monkeypatch):
+    res, sent = _requested(monkeypatch, action="patch", content=SKILL)
     assert sent == [] and "approval_requested" not in res

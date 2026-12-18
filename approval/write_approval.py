@@ -15,6 +15,7 @@ the write under
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -447,11 +448,25 @@ def _preview_label(action: str, op: dict[str, Any]) -> str:
     return label
 
 
+def _preview_read(path: Optional[Path]) -> Optional[str]:
+    """A file's text for the preview, None when it does not exist; a file that is not UTF-8 text
+    reads as a one-line stand-in naming its size and hash, so removing it still shows."""
+    if path is None or not path.is_file():
+        return None
+    data = path.read_bytes()
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return f"(binary file, {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:12]})\n"
+
+
 def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Fork: ``(skill/file, before, after)`` for every file a staged skill write changes, with a
     batch's ops folded in order (one entry per file, first base to final content), for the diff
-    picture of a locked-skill approval request. ``before`` is what is on disk now; a removed file
-    or deleted skill ends as ``""``.
+    picture of a locked-skill approval request. Files are keyed by the skill directory the write
+    resolves to, so two spellings of one skill or file fold together and two skills sharing a
+    name stay apart. A created or deleted file says so in its label; deleting a skill lists every
+    file in it.
 
     The picture is what the user approves, so it must show everything approving applies. Raises
     ``ValueError`` when it cannot: an op without a name, an action it cannot fold, or a patch
@@ -460,27 +475,42 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
     ops = payload.get("operations") if payload.get("action") == "batch" else [payload]
     if not isinstance(ops, list) or not ops:
         raise ValueError("no operations")
-    before: dict[tuple[str, str], str] = {}
-    current: dict[tuple[str, str], str] = {}
+    names: dict[Any, str] = {}
+    before: dict[tuple[Any, str], Optional[str]] = {}
+    current: dict[tuple[Any, str], Optional[str]] = {}
 
-    def touch(name: str, label: str, *, fresh: bool = False) -> tuple[str, str]:
-        key = (name, label)
+    def touch(skill: Any, skill_dir: Optional[Path], label: str) -> tuple[Any, str]:
+        key = (skill, label)
         if key not in current:
-            before[key] = current[key] = "" if fresh else _staged_base(name, label, None)
+            before[key] = current[key] = _preview_read(skill_dir / label if skill_dir else None)
         return key
 
     for op in ops:
         if not isinstance(op, dict) or not isinstance(op.get("name"), str) or not op["name"]:
             raise ValueError("an operation without its own skill name")
         action = op.get("action", "")
-        found = _find_skill_path(op["name"]) if action != "create" else None
-        name = found.name if found else Path(op["name"]).name  # ``cat/skill`` and ``skill`` are one skill
+        skill_dir = _find_skill_path(op["name"]) if action != "create" else None
+        skill = skill_dir.resolve() if skill_dir else Path(op["name"]).name
+        names.setdefault(skill, skill_dir.name if skill_dir else Path(op["name"]).name)
         if action == "delete":
-            for key in [touch(name, "SKILL.md"), *(k for k in current if k[0] == name)]:
-                current[key] = ""
+            files = sorted(p.relative_to(skill_dir).as_posix() for p in skill_dir.rglob("*") if p.is_file()) \
+                if skill_dir else ["SKILL.md"]
+            for key in [*(touch(skill, skill_dir, f) for f in files), *(k for k in current if k[0] == skill)]:
+                current[key] = None
             continue
         if (fold := _FILE_FOLDS.get(action)) is None:
             raise ValueError(f"cannot preview a {action!r} operation")
-        key = touch(name, _preview_label(action, op), fresh=action == "create")
-        current[key] = fold(current[key], op)
-    return [(f"{name}/{label}", before[(name, label)], current[(name, label)]) for name, label in current]
+        key = touch(skill, skill_dir, _preview_label(action, op))
+        current[key] = None if action == "remove_file" else fold(current[key] or "", op)
+
+    changes = []
+    for (skill, label), old in before.items():
+        new = current[(skill, label)]
+        if old == new:
+            continue
+        suffix = " (new file)" if old is None else " (deleted)" if new is None else ""
+        old_text, new_text = old or "", new or ""
+        if old_text == new_text:  # an empty file created or deleted: still show it
+            old_text, new_text = ("", "(empty file)\n") if old is None else ("(empty file)\n", "")
+        changes.append((f"{names[skill]}/{label}{suffix}", old_text, new_text))
+    return changes

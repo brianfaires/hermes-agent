@@ -178,6 +178,27 @@ def build_rows(old: list[str], new: list[str], context: int, threshold: float,
     return rows
 
 
+def missing_glyphs(text: str) -> str:
+    """The characters of *text* the picture's fonts cannot draw (they would show as empty boxes),
+    in first-seen order. Compares each non-ASCII character's glyph with the font's missing-glyph
+    box."""
+    from PIL import ImageFont
+    fonts = [ImageFont.truetype(path, SIZE) for path in (FONT_PATH, FONT_BOLD)]
+
+    def shape(font, ch):
+        mask = font.getmask(ch)
+        return mask.size, bytes(mask)
+
+    notdef = [shape(font, "\U0010fffd") for font in fonts]
+    seen: dict[str, None] = {}
+    for ch in text:
+        if ord(ch) < 128 or ch in seen or ch.isspace():
+            continue
+        if any(shape(font, ch) == box for font, box in zip(fonts, notdef)):
+            seen[ch] = None
+    return "".join(seen)
+
+
 class TooTall(ValueError):
     """The picture would exceed ``render_png``'s ``max_height``; nothing was drawn."""
 
