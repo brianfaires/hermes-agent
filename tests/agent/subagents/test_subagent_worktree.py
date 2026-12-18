@@ -115,6 +115,25 @@ class SubagentWorktreeTests(unittest.TestCase):
         branches = _git(["branch", "--list", info["branch"]], repo).stdout
         self.assertEqual(branches.strip(), "")
 
+    def test_finalize_keeps_a_branch_under_checkout_custody(self):
+        """Fork (W1): the finished-child prune deletes its branch through the custody guard like every
+        other cleaner. Here custody retains the child's branch for another (trashed) checkout record,
+        so the clean tree is removed but the held branch is kept."""
+        from dataclasses import replace
+        from hermes_cli.worktree_registry import (
+            CheckoutOwner, lifecycle_common, observe_checkout, save_checkout_records)
+        repo = _make_repo(self.tmp)
+        info = sw.create_subagent_worktree(str(repo), "held1")
+        other = sw.create_subagent_worktree(str(repo), "owner1")
+        assert info is not None and other is not None
+        record = observe_checkout(Path(other["path"]).resolve(), CheckoutOwner("kanban.db", "t_held"))
+        save_checkout_records(lifecycle_common(repo), {record.path: replace(
+            record, branch=f"refs/heads/{info['branch']}", state="trashed", source="retain")})
+        payload = sw.finalize_subagent_worktree(info)
+        self.assertFalse(os.path.isdir(info["path"]))
+        self.assertIn(info["branch"], _git(["branch", "--list", info["branch"]], repo).stdout)
+        self.assertTrue(payload["pruned"])
+
     def test_finalize_archives_worktree_with_commits(self):
         repo = _make_repo(self.tmp)
         info = sw.create_subagent_worktree(str(repo), "work1")
