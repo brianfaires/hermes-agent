@@ -167,7 +167,7 @@ def normalize_response_for_agent(agent: Any, response: Any) -> Any:
         return agent._get_transport().normalize_response(
             response, strip_tool_prefix=agent._is_anthropic_oauth,
             tool_names=getattr(agent, "valid_tool_names", None),
-            progress_updates=getattr(agent, "_wire_thinking_display", None) == "updates",
+            progress_updates=agent._wire_thinking_display == "updates",
         )
     return agent._get_transport().normalize_response(response)
 
