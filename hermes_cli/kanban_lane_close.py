@@ -399,7 +399,9 @@ def schedule(conn, task_id: str) -> bool:
     process once the pass was handed off (so it may follow the pass's own first lines): that it
     was requested and how, that the card left nothing, or why it could not be started (also a
     warning in this process's log). Where it did not, an info line in this process's log names
-    the data root it checked."""
+    the data root it checked. A managed worker of a named profile cannot read the data root's
+    config (:func:`_reads_config_of`): it records the request, and the pass records ``off``
+    where the root did not opt in."""
     audit = logger
     try:
         from hermes_constants_scratch import _open_prune_log
@@ -426,7 +428,8 @@ def schedule(conn, task_id: str) -> bool:
             audit.info("lane close %s: no pass (no tagged scratch, no orphan install state)", task_id)
             return False
         if decide:
-            how = f"{_spawn(task_id, scratch, str(installs), True)}, which reads the data root's opt-in and orphan rules"
+            how = (f"{_spawn(task_id, scratch, str(installs), True)}, "
+                   "which reads the data root's opt-in and orphan rules")
         else:
             how = _spawn(task_id, scratch, str(installs))
         audit.info("lane close %s: pass requested %s (by pid %d)", task_id, how, os.getpid())

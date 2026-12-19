@@ -538,13 +538,20 @@ def test_a_named_profile_worker_hands_the_opt_in_to_the_pass(board, monkeypatch)
     assert "could not start" not in record
 
 
-def test_a_named_profile_worker_whose_card_left_nothing_starts_no_pass(board, monkeypatch):
+def test_a_named_profile_worker_starts_no_pass_only_when_nothing_can_be_left(board, monkeypatch):
     _named_profile_worker(board, monkeypatch)
     calls = _spawns(monkeypatch)
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="finished", assignee="ang")
         assert kb.complete_task(conn, tid, summary="done")
     assert calls == []
+    # Any install state may be an orphan by the data root's rules, which only the pass can read.
+    _state(board / "hermes" / "installs", "aaaa", board / "hermes" / "cache" / "scratch" / "gone")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished", assignee="ang")
+        assert kb.complete_task(conn, tid, summary="done")
+    assert calls == [(tid, str(board / "hermes" / "profiles" / "ang" / "cache" / "scratch"),
+                      str(board / "hermes" / "installs"), True)]
 
 
 @pytest.mark.parametrize("opted_in", [True, False])
