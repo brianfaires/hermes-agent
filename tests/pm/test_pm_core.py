@@ -82,8 +82,10 @@ def pm_env(tmp_path, served, monkeypatch):
 
     # Restore the real registry wholesale on teardown. Tests must not
     # monkeypatch.setitem into the cleared dict: that undo runs after this
-    # restore and deletes the built-in entry from the live registry.
-    saved = dict(registry._packages)
+    # restore and deletes the built-in entry from the live registry. Every
+    # built-in module loads first, or one first imported inside the test would
+    # register into the cleared dict and be missing after the restore.
+    saved = dict(registry._builtins_loaded())
     registry._packages.clear()
     for cls in (FakeTool, DepTool, TopTool, SideTool, MultiTool, Venv):
         registry._packages[cls.name] = cls()

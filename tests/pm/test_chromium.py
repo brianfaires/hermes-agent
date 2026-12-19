@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from pm.lock import Facts, Lockfile
-from pm.packages import Chromium
+from pm.browser_packages import Chromium
 from pm.defaults import default_package_names
 from pm.paths import lockfile_path
 from pm.registry import walk

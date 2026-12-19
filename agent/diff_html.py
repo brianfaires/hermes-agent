@@ -86,7 +86,10 @@ def unified_diff(sections: list[tuple[str, str, str]], context: int = CONTEXT) -
     for label, old, new in sections:
         if old == new:
             continue
-        body = "".join(difflib.unified_diff(_lines(old), _lines(new), f"a/{label}", f"b/{label}", n=context))
+        rows = difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{label}", f"b/{label}", n=context)
+        # A last line without a newline is marked as git marks it, so adding or dropping only that
+        # newline still shows as a change.
+        body = "".join(row if row.endswith("\n") else f"{row}\n\\ No newline at end of file\n" for row in rows)
         out.append(f"diff --git a/{label} b/{label}\n{body}")
     return "".join(out)
 
@@ -103,14 +106,6 @@ def line_counts(sections: list[tuple[str, str, str]]) -> tuple[int, int]:
     return added, removed
 
 
-def _lines(text: str) -> list[str]:
-    # A last line without a newline still ends its diff line, as git prints it.
-    lines = text.splitlines(True)
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    return lines
-
-
 def _tools() -> tuple[str, str, str]:
     """``(chromium executable, diff2html bundle source, stylesheet)``; raises Unavailable."""
     if sys.platform == "win32":
@@ -124,11 +119,11 @@ def _tools() -> tuple[str, str, str]:
     installed = pm.installed_package("diff2html")
     if installed is None or installed.binary is None:
         raise Unavailable("no diff2html (hermes pm install diff2html)")
-    from pm.packages import Diff2html
+    from pm.browser_packages import Diff2html
 
     try:
-        bundle = (installed.path / Diff2html.BUNDLE).read_text(encoding="utf-8")
-        css = (installed.path / Diff2html.STYLESHEET).read_text(encoding="utf-8")
+        bundle = (installed.path / Diff2html.BUNDLE).read_text(encoding="utf-8-sig")
+        css = (installed.path / Diff2html.STYLESHEET).read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise Unavailable(f"diff2html is damaged: {exc}") from exc
     return exe, bundle, css
@@ -136,7 +131,9 @@ def _tools() -> tuple[str, str, str]:
 
 def _page(title: str, fragment: str, footer: str, css: str) -> str:
     head = f'<div class="title">{html.escape(title)}</div>' if title else ""
+    # The page loads nothing and runs nothing, in Chromium or wherever it is opened later.
     return ('<!doctype html><html><head><meta charset="utf-8">'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f"<title>{html.escape(title or 'diff')}</title><style>{css}</style><style>{_PAGE_CSS}</style>"
             f'</head><body>{head}{fragment}<div class="footer">{html.escape(footer)}</div></body></html>')
@@ -165,12 +162,17 @@ def render(sections: list[tuple[str, str, str]], *, title: str = "", footer: str
     return DiffPage(page, png, height)
 
 
+_CRASHED = frozenset({"Inspector.targetCrashed", "Target.targetCrashed", "Target.detachedFromTarget"})
+
+
 class _Chromium:
-    """A headless Chromium on a CDP pipe, one page attached (flat session)."""
+    """A headless Chromium on a CDP pipe, one page attached (flat session). Leaving the ``with``
+    always ends the browser and closes every fd, whatever raised and whenever."""
 
     def __init__(self, exe: str, tmp: Path):
         self._exe, self._tmp = exe, tmp
         self._pid = 0
+        self._read = self._write = -1
         self._next_id = 0
         self._buffer = b""
         self._events: list[dict] = []
@@ -178,32 +180,8 @@ class _Chromium:
         self._deadline = time.monotonic() + TIMEOUT_S
 
     def __enter__(self) -> _Chromium:
-        from browser.launcher import CHROMIUM_SANDBOX_BYPASS_ARGS, needs_chromium_sandbox_bypass
-
-        args = [self._exe, "--headless", "--remote-debugging-pipe", f"--user-data-dir={self._tmp / 'profile'}",
-                "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--hide-scrollbars",
-                "--mute-audio", "--disable-extensions", "--disable-background-networking", "--disable-sync",
-                "--disable-component-update", "--disable-default-apps", "--disable-features=Translate",
-                "--password-store=basic", "--use-mock-keychain",
-                *(CHROMIUM_SANDBOX_BYPASS_ARGS if needs_chromium_sandbox_bypass() else ()), "about:blank"]
-        to_child, self._write = map(_above_stdio, os.pipe())
-        os.set_blocking(self._write, False)  # a stalled browser cannot hold a big message past the deadline
-        self._read, from_child = map(_above_stdio, os.pipe())
-        log = _above_stdio(os.open(self._tmp / "chromium.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
-        env = {"HOME": str(self._tmp), "TMPDIR": str(self._tmp), "XDG_CONFIG_HOME": str(self._tmp / "config"),
-               "XDG_CACHE_HOME": str(self._tmp / "cache"), "PATH": os.defpath, "LANG": "C.UTF-8"}
         try:
-            self._pid = os.posix_spawn(self._exe, args, env, setpgroup=0, file_actions=[
-                (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
-                (os.POSIX_SPAWN_DUP2, log, 1), (os.POSIX_SPAWN_DUP2, log, 2),
-                (os.POSIX_SPAWN_DUP2, to_child, 3), (os.POSIX_SPAWN_DUP2, from_child, 4)])
-        except OSError as exc:
-            self._close_fds()
-            raise Unavailable(f"Chromium did not start: {exc}") from exc
-        finally:
-            for fd in (to_child, from_child, log):
-                os.close(fd)
-        try:
+            self._spawn()
             target = self._call("Target.createTarget", {"url": "about:blank"})["targetId"]
             self._session = self._call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
             self._call("Page.enable", session=True)
@@ -213,20 +191,58 @@ class _Chromium:
             raise
         return self
 
+    def _spawn(self) -> None:
+        from browser.launcher import CHROMIUM_SANDBOX_BYPASS_ARGS, needs_chromium_sandbox_bypass
+
+        args = [self._exe, "--headless", "--remote-debugging-pipe", f"--user-data-dir={self._tmp / 'profile'}",
+                "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--hide-scrollbars",
+                "--mute-audio", "--disable-extensions", "--disable-background-networking", "--disable-sync",
+                "--disable-component-update", "--disable-default-apps", "--disable-features=Translate",
+                "--password-store=basic", "--use-mock-keychain",
+                *(CHROMIUM_SANDBOX_BYPASS_ARGS if needs_chromium_sandbox_bypass() else ()), "about:blank"]
+        env = {"HOME": str(self._tmp), "TMPDIR": str(self._tmp), "XDG_CONFIG_HOME": str(self._tmp / "config"),
+               "XDG_CACHE_HOME": str(self._tmp / "cache"), "PATH": os.defpath, "LANG": "C.UTF-8"}
+        fds: dict[str, int] = {}  # every fd opened here; the child's ends close once it holds them
+        try:
+            fds["to_child"], fds["write"] = os.pipe()
+            fds["read"], fds["from_child"] = os.pipe()
+            fds["log"] = os.open(self._tmp / "chromium.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            for name, fd in list(fds.items()):
+                fds[name] = -1  # _above_stdio consumes fd, raising or not
+                fds[name] = _above_stdio(fd)
+            os.set_blocking(fds["write"], False)  # a stalled browser cannot hold a big message past the deadline
+            self._pid = os.posix_spawn(self._exe, args, env, setpgroup=0, file_actions=[
+                (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+                (os.POSIX_SPAWN_DUP2, fds["log"], 1), (os.POSIX_SPAWN_DUP2, fds["log"], 2),
+                (os.POSIX_SPAWN_DUP2, fds["to_child"], 3), (os.POSIX_SPAWN_DUP2, fds["from_child"], 4)])
+            self._read, self._write = fds.pop("read"), fds.pop("write")
+        except OSError as exc:
+            raise Unavailable(f"Chromium did not start: {exc}") from exc
+        finally:
+            for fd in fds.values():
+                if fd >= 0:
+                    os.close(fd)
+
     def __exit__(self, *_exc) -> None:
-        if self._pid:
-            try:
-                self._send("Browser.close", {})
-            except OSError:
-                pass
-            if not self._reaped(2.0):
-                try:
-                    os.killpg(self._pid, signal.SIGKILL)  # setpgroup=0: the group is this browser alone
-                except ProcessLookupError:
+        try:
+            if self._pid:
+                try:  # one try, never waiting: a browser past the deadline is killed below
+                    os.write(self._write, json.dumps({"id": 0, "method": "Browser.close"}).encode() + b"\0")
+                except OSError:
                     pass
-                self._reaped(5.0)
+                if not self._reaped(2.0):
+                    try:
+                        os.killpg(self._pid, signal.SIGKILL)  # windows-footgun: ok -- POSIX only; setpgroup=0: the group is this browser
+                    except ProcessLookupError:
+                        pass
+                    self._reaped(5.0)
+        finally:
             self._pid = 0
-        self._close_fds()
+            for name in ("_read", "_write"):
+                fd = getattr(self, name)
+                if fd >= 0:
+                    os.close(fd)
+                    setattr(self, name, -1)
 
     def _reaped(self, wait: float) -> bool:
         end = time.monotonic() + wait
@@ -240,13 +256,6 @@ class _Chromium:
             if time.monotonic() >= end:
                 return False
             time.sleep(0.05)
-
-    def _close_fds(self) -> None:
-        for name in ("_read", "_write"):
-            fd = getattr(self, name, -1)
-            if fd >= 0:
-                os.close(fd)
-                setattr(self, name, -1)
 
     def _metrics(self, height: int, scale: float = SCALE) -> None:
         self._call("Emulation.setDeviceMetricsOverride", {
@@ -273,12 +282,15 @@ class _Chromium:
                 raise Unavailable(f"Chromium did not answer within {TIMEOUT_S:g}s{self._log_tail()}")
 
     def _messages(self):
-        """Every message Chromium sends, until the deadline; events a call skips are kept for
-        :meth:`_event`."""
+        """Every message Chromium sends, until the deadline. A crashed or lost page ends it: no
+        answer would come."""
         while True:
             while b"\0" in self._buffer:
                 raw, self._buffer = self._buffer.split(b"\0", 1)
-                yield json.loads(raw)
+                message = json.loads(raw)
+                if message.get("method") in _CRASHED:
+                    raise Unavailable(f"Chromium's page went away ({message['method']}){self._log_tail()}")
+                yield message
             self._wait(self._read, selectors.EVENT_READ)
             chunk = os.read(self._read, 1 << 20)
             if not chunk:
@@ -287,12 +299,13 @@ class _Chromium:
 
     def _log_tail(self) -> str:
         try:
-            tail = (self._tmp / "chromium.log").read_text(encoding="utf-8", errors="replace").strip()[-300:]
+            tail = (self._tmp / "chromium.log").read_text(encoding="utf-8-sig", errors="replace").strip()[-300:]
         except OSError:
             return ""
         return f": {tail}" if tail else ""
 
     def _call(self, method: str, params: dict | None = None, *, session: bool = False) -> dict:
+        """The result of *method*; events that arrive meanwhile are kept for :meth:`_event`."""
         wanted = self._send(method, params or {}, session)
         for message in self._messages():
             if message.get("id") == wanted:
@@ -327,7 +340,9 @@ class _Chromium:
         MAX_PNG_BYTES even drawn at 1x."""
         self._call("Emulation.setScriptExecutionDisabled", {"value": True}, session=True)
         self._events.clear()
-        self._call("Page.navigate", {"url": url}, session=True)
+        navigated = self._call("Page.navigate", {"url": url}, session=True)
+        if navigated.get("errorText"):  # Chromium would load, and fire load for, its error page
+            raise Unavailable(f"the page did not load: {navigated['errorText']}")
         self._event("Page.loadEventFired")
         metrics = self._call("Page.getLayoutMetrics", session=True)
         css_height = math.ceil((metrics.get("cssContentSize") or metrics["contentSize"])["height"])
@@ -342,14 +357,16 @@ class _Chromium:
 
 
 def _above_stdio(fd: int) -> int:
-    """*fd* moved to 10 or above (close-on-exec), so the child's dup2 onto 0-4 never clobbers it."""
+    """*fd* moved to 10 or above (close-on-exec), so the child's dup2 onto 0-4 never clobbers it.
+    Consumes *fd*: closed once moved, and when the move fails."""
     import fcntl  # POSIX only, as is every caller
 
     if fd >= 10:
         return fd
-    moved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
-    os.close(fd)
-    return moved
+    try:
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
+    finally:
+        os.close(fd)
 
 
 def _png_height(png: bytes) -> int:
@@ -366,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("out")
     p.add_argument("--title", default="")
     a = p.parse_args(argv)
-    old, new = Path(a.old).read_text(encoding="utf-8"), Path(a.new).read_text(encoding="utf-8")
+    old, new = Path(a.old).read_text(encoding="utf-8-sig"), Path(a.new).read_text(encoding="utf-8-sig")
     label = a.title or Path(a.new).name
     added, removed = line_counts([(label, old, new)])
     try:

@@ -8,7 +8,7 @@ attended session alike, and nothing applies until that command runs.
 
 The diff2html picture needs pm's Chromium and diff2html: these tests replace ``diff_html.render``
 (unavailable by default, so the Pillow picture stands in; a stub page where the diff2html route is
-under test). ``tests/agent/test_diff_html.py`` drives the real Chromium.
+under test). ``tests/agent/test_diff_html.py`` covers the renderer itself.
 """
 
 import hashlib
@@ -433,7 +433,7 @@ class _Pages:
     def __call__(self, changes, *, title="", footer=""):
         self.calls.append({"changes": changes, "title": title, "footer": footer})
         png = _png(self.png_height) if self.png_height else None
-        return diff_html.DiffPage(self.html, png, self.png_height or 0)
+        return diff_html.DiffPage(self.html, png, self.png_height)
 
 
 def _lines(n: int) -> str:

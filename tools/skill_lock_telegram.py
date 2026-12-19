@@ -96,14 +96,17 @@ def _png_height(png: bytes) -> int:
     return int.from_bytes(png[20:24], "big") if png[12:16] == b"IHDR" else 0
 
 
-def _changed_lines(changes: list[tuple[str, str, str]]) -> list[str]:
-    lines: list[str] = []
+def _diff_lines(changes: list[tuple[str, str, str]]) -> tuple[list[str], list[str]]:
+    """``(removed lines, added lines)``, every file."""
+    removed: list[str] = []
+    added: list[str] = []
     for _label, old, new in changes:
         a, b = old.splitlines(), new.splitlines()
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
             if tag != "equal":
-                lines += a[i1:i2] + b[j1:j2]
-    return lines
+                removed += a[i1:i2]
+                added += b[j1:j2]
+    return removed, added
 
 
 def _drawable(changes: list[tuple[str, str, str]]) -> bool:
@@ -132,34 +135,36 @@ def _text_diff(changes: list[tuple[str, str, str]]) -> str:
 
 
 def _write_page(record: dict, changes: list[tuple[str, str, str]], title: str,
-                folder: Path) -> tuple[Path | None, Path | None]:
-    """``(diff2html picture, its page)`` in *folder*, either None when not made: the page only
-    for a change of more than 10 lines, the picture only when it fits (``diff_html.MAX_HEIGHT``).
-    Neither for a change with a character the fallback font lacks: Chromium has no better way to
-    say it drew an empty box, and a box hides the change."""
-    added, removed = diff_html.line_counts(changes)
+                folder: Path) -> tuple[Path | None, int, Path | None]:
+    """``(diff2html picture, its height, its page)`` in *folder*, the paths None when not made: the
+    page only for a change of more than 10 lines, the picture only when it fits
+    (``diff_html.MAX_HEIGHT``). Neither for a change with a character the fallback font lacks:
+    Chromium has no way to say it drew an empty box, and a box hides the change."""
     try:
-        if missing_glyphs("".join(_changed_lines(changes))):
+        if sum(len(old) + len(new) for _label, old, new in changes) > diff_html.MAX_DIFF_CHARS:
+            raise diff_html.Unavailable("the change is too big to compare cheaply")
+        removed, added = _diff_lines(changes)
+        if missing_glyphs("".join(removed + added)):
             raise diff_html.Unavailable("a changed character may not be drawable")
-        page = diff_html.render(changes, title=title, footer=f"{added} added · {removed} removed")
+        page = diff_html.render(changes, title=title, footer=f"{len(added)} added · {len(removed)} removed")
     except diff_html.Unavailable as exc:
         logger.info("locked skill approval: no diff2html picture for %s (%s); drawing it instead", record["id"], exc)
-        return None, None
+        return None, 0, None
     except Exception:  # never lose the request over the picture: the drawn one stands in
         logger.warning("locked skill approval: diff2html picture for %s failed; drawing it instead", record["id"],
                        exc_info=True)
-        return None, None
+        return None, 0, None
     if page is None:
-        return None, None
+        return None, 0, None
     html_path = None
-    if added + removed >= _PAGE_MIN_CHANGED_LINES:
+    if len(added) + len(removed) >= _PAGE_MIN_CHANGED_LINES:
         html_path = folder / f"skill-edit-{record['id']}.html"
         html_path.write_text(page.html, encoding="utf-8")
     png_path = None
     if page.png is not None:
         png_path = folder / f"skill-edit-{record['id']}.png"
         png_path.write_bytes(page.png)
-    return png_path, html_path
+    return png_path, page.height, html_path
 
 
 def _write_media(record: dict, changes: list[tuple[str, str, str]], profile: str, locked: list[str],
@@ -167,9 +172,9 @@ def _write_media(record: dict, changes: list[tuple[str, str, str]], profile: str
     """``(file, send it as a document, HTML page to send after it)``: the whole diff as a picture,
     or as a unified diff text file when it is too big to draw or cannot be drawn."""
     title = f"{profile} · {changes[0][0] if len(changes) == 1 else ', '.join(locked)}"
-    png_path, html_path = _write_page(record, changes, f"{profile} · {', '.join(locked)}", folder)
+    png_path, height, html_path = _write_page(record, changes, f"{profile} · {', '.join(locked)}", folder)
     if png_path is not None:
-        return png_path, _png_height(png_path.read_bytes()) > _PHOTO_MAX_HEIGHT, html_path
+        return png_path, height > _PHOTO_MAX_HEIGHT, html_path
     rendered = None
     try:
         if _drawable(changes):
