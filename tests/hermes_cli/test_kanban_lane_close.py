@@ -285,7 +285,7 @@ def test_a_systemd_without_expand_environment_is_asked_again_without_it(monkeypa
         return subprocess.CompletedProcess(cmd, 1 if old else 0, b"", b"unrecognized option '--expand-environment=no'" if old else b"")
 
     monkeypatch.setattr(lane.subprocess, "run", run)
-    assert lane._start_user_service([sys.executable, "-c", "pass"], TASK)
+    assert lane._start_user_service([sys.executable, "-c", "pass"], TASK)[0]
     assert [("--expand-environment=no" in cmd) for cmd in runs] == [True, False]
 
 
@@ -303,7 +303,8 @@ def test_a_user_service_that_does_not_start_falls_back_to_the_detached_pass(monk
     monkeypatch.setattr(compat, "popen_detached", lambda argv, **k: detached.append(argv) or _Done())
     lane._spawn(TASK, "/s", "/i")
     assert len(runs) == 1 and len(detached) == 1
-    assert detached[0][-len(sys.path) - 3:-len(sys.path)] == [TASK, "/s", "/i"]
+    at = detached[0].index(TASK)
+    assert detached[0][at:at + 3] == [TASK, "/s", "/i"]
 
 
 @pytest.fixture
@@ -373,13 +374,16 @@ def test_a_failing_pass_start_never_fails_the_completion(board, monkeypatch):
         tid = kb.create_task(conn, title="finished")
         assert kb.complete_task(conn, tid, summary="done")
         assert (task := kb.get_task(conn, tid)) is not None and task.status == "done"
+    # ...and says why on the record, rather than leaving a completion with no trace of the pass.
+    record = (board / "hermes" / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert f"lane close {tid}: could not start the pass (OSError: no fork)" in record
 
 
 @pytest.mark.platforms("posix")
 def test_detached_pass_runs_to_the_end_after_its_launcher_returns(tmp_path, monkeypatch):
     """The real child: ``-I`` with the launcher's ``sys.path``, handed to init (the path taken
     where no user service manager can start it; a test never asks the host's)."""
-    monkeypatch.setattr(lane, "_start_user_service", lambda argv, task_id: False)
+    monkeypatch.setattr(lane, "_start_user_service", lambda argv, task_id: (False, "no user bus"))
     scratch = tmp_path / "home" / "cache" / "scratch"
     entry = scratch / f"{TASK}-base"
     entry.mkdir(parents=True)
@@ -392,3 +396,127 @@ def test_detached_pass_runs_to_the_end_after_its_launcher_returns(tmp_path, monk
     while not log.is_file() and time.monotonic() < deadline:
         time.sleep(0.2)
     assert f"lane close {TASK}: removed" in log.read_text(encoding="utf-8")
+
+
+def _opted_in_assignee(board, monkeypatch) -> Path:
+    import hermes_cli.profiles
+
+    (board / "hermes" / "config.yaml").write_text("worktrees:\n  lane_close_cleanup: true\n", encoding="utf-8")
+    profile_home = board / "hermes" / "profiles" / "ang"
+    (profile_home / "cache" / "scratch").mkdir(parents=True)
+    monkeypatch.setattr(hermes_cli.profiles, "resolve_profile_env", lambda name: str(board / "hermes" / "profiles" / name))
+    return profile_home
+
+
+def test_the_completing_process_records_that_it_requested_the_pass_and_how(board, monkeypatch):
+    """A completion that started no pass left no trace at all: requested, refused and never
+    reached looked the same. The requester now writes the first line."""
+    profile_home = _opted_in_assignee(board, monkeypatch)
+    monkeypatch.setattr(lane, "_start_user_service", lambda argv, task_id: (True, f"hermes-lane-close-{task_id}-0.service"))
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished", assignee="ang")
+        (profile_home / "cache" / "scratch" / f"{tid}-base").mkdir()
+        assert kb.complete_task(conn, tid, summary="done")
+    record = (profile_home / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert f"lane close {tid}: pass requested as user service hermes-lane-close-{tid}-0.service (by pid {os.getpid()})" in record
+
+
+def test_a_card_that_left_nothing_is_recorded_as_such(board, monkeypatch):
+    profile_home = _opted_in_assignee(board, monkeypatch)
+    calls = _spawns(monkeypatch)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished", assignee="ang")
+        assert kb.complete_task(conn, tid, summary="done")
+    assert calls == []
+    record = (profile_home / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert f"lane close {tid}: no pass (no tagged scratch, no orphan install state)" in record
+
+
+def test_a_refused_user_service_is_recorded_with_the_managers_reason(monkeypatch):
+    _fake_user_manager(monkeypatch, 1)
+    assert lane._start_user_service([sys.executable, "-c", "pass"], TASK) == (False, "systemd-run refused (rc=1: refused)")
+
+
+@pytest.mark.platforms("posix")
+def test_a_detached_pass_that_dies_before_its_first_line_leaves_its_error_on_the_record(tmp_path, monkeypatch):
+    monkeypatch.setattr(lane, "_start_user_service", lambda argv, task_id: (False, "no user bus"))
+    monkeypatch.setattr(lane, "_CHILD", "raise SystemExit('lane-close child could not start')")
+    scratch = tmp_path / "home" / "cache" / "scratch"
+    scratch.mkdir(parents=True)
+    assert lane._spawn(TASK, str(scratch), "") == "detached (no user bus)"
+    log = tmp_path / "home" / "logs" / "scratch-prune.log"
+    deadline = time.monotonic() + 60
+    while "could not start" not in (log.read_text(encoding="utf-8") if log.is_file() else "") and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert "lane-close child could not start" in log.read_text(encoding="utf-8")
+
+
+def test_a_timed_out_user_manager_is_recorded_without_the_command_line(monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", "/h/profiles/ang")
+    _fake_user_manager(monkeypatch, None)
+    assert lane._start_user_service([sys.executable, "-c", "pass"], TASK) == (False, "systemd-run timed out")
+
+
+def test_the_fallback_is_recorded_with_why_no_user_service_started(board, monkeypatch):
+    import hermes_cli._subprocess_compat as compat
+
+    profile_home = _opted_in_assignee(board, monkeypatch)
+    monkeypatch.setattr(lane, "_start_user_service", lambda argv, task_id: (False, "no user bus"))
+
+    class _Done:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(compat, "popen_detached", lambda argv, **k: _Done())
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished", assignee="ang")
+        (profile_home / "cache" / "scratch" / f"{tid}-base").mkdir()
+        assert kb.complete_task(conn, tid, summary="done")
+    record = (profile_home / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert f"lane close {tid}: pass requested detached (no user bus)" in record
+
+
+@pytest.mark.platforms("posix")
+def test_an_unwritable_record_never_closes_the_processs_shared_log_handlers(board, monkeypatch):
+    """With no log dir to make, the record is the shared module logger: closing it after the
+    pass request would silence every later scratch-prune record in a long-lived worker."""
+    import logging
+
+    import hermes_constants_scratch
+
+    profile_home = _opted_in_assignee(board, monkeypatch)
+    (profile_home / "logs").write_text("not a directory", encoding="utf-8")
+    calls = _spawns(monkeypatch)
+
+    class _Watch(logging.Handler):
+        closed = False
+
+        def emit(self, record):
+            pass
+
+        def close(self):
+            type(self).closed = True
+            super().close()
+
+    watch = _Watch()
+    hermes_constants_scratch.logger.addHandler(watch)
+    try:
+        with kbc.connect_closing() as conn:
+            tid = kb.create_task(conn, title="finished", assignee="ang")
+            (profile_home / "cache" / "scratch" / f"{tid}-base").mkdir()
+            assert kb.complete_task(conn, tid, summary="done")
+    finally:
+        hermes_constants_scratch.logger.removeHandler(watch)
+    assert calls and not _Watch.closed
+
+
+def test_the_pass_finds_this_checkout_from_slash_whatever_this_processs_path_says(monkeypatch, tmp_path):
+    """The pass runs with ``/`` as its cwd: a relative ``sys.path`` entry named ``/`` there, and a
+    checkout reached through an editable install's hook was not found at all."""
+    from hermes_cli._startup_fast import project_root_str
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(lane.sys, "path", ["", ".", "rel/dir", "/abs/dir"])
+    paths = lane._child_path()
+    assert paths[0] == project_root_str() and (Path(paths[0]) / "hermes_cli" / "kanban_lane_close.py").is_file()
+    assert paths[1:] == [str(tmp_path), str(tmp_path / "rel" / "dir"), "/abs/dir"]
