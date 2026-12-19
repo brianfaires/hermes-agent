@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import difflib
 import html
+import itertools
 import json
 import math
 import os
@@ -37,6 +38,10 @@ SCALE = 2.25
 MAX_HEIGHT = 16_000         # px at SCALE; past this a phone picture is unreadable
 MAX_PNG_BYTES = 10_000_000  # Telegram's photo upload limit
 MAX_DIFF_CHARS = 400_000    # unified diff text handed to the page
+# Lines compared, old + new, every section. difflib's matcher grows faster than quadratically on
+# lines that repeat just under its junk threshold: 4,000 is under half a second at worst, 10,000
+# over half a minute.
+MAX_DIFF_LINES = 4_000
 TIMEOUT_S = 30.0
 CONTEXT = 1                 # unchanged lines around a change: long prose lines are tall on a phone
 
@@ -82,6 +87,7 @@ class DiffPage:
 
 def unified_diff(sections: list[tuple[str, str, str]], context: int = CONTEXT) -> str:
     """A git-style unified diff of ``(label, old, new)`` sections, one file per changed one."""
+    _check_lines(sections)
     out = []
     for label, old, new in sections:
         if old == new:
@@ -94,16 +100,32 @@ def unified_diff(sections: list[tuple[str, str, str]], context: int = CONTEXT) -
     return "".join(out)
 
 
-def line_counts(sections: list[tuple[str, str, str]]) -> tuple[int, int]:
-    """``(lines added, lines removed)``, every section: the ``+`` and ``-`` rows of the diff."""
-    added = removed = 0
+def changed_lines(sections: list[tuple[str, str, str]]) -> tuple[list[str], list[str]]:
+    """``(removed lines, added lines)``, every section: the ``-`` and ``+`` rows of the diff the
+    page draws (difflib's own matcher, whose junk heuristic keeps repetitive text cheap)."""
+    _check_lines(sections)
+    removed: list[str] = []
+    added: list[str] = []
     for _label, old, new in sections:
-        sm = difflib.SequenceMatcher(None, old.splitlines(), new.splitlines(), autojunk=False)
-        for tag, i1, i2, j1, j2 in sm.get_opcodes():
-            if tag != "equal":
-                removed += i2 - i1
-                added += j2 - j1
-    return added, removed
+        if old == new:
+            continue
+        rows = difflib.unified_diff(old.splitlines(True), new.splitlines(True), n=0)
+        for row in itertools.islice(rows, 2, None):  # past the ---/+++ header
+            if row[0] in "+-":
+                (added if row[0] == "+" else removed).append(row[1:].rstrip("\r\n"))
+    return removed, added
+
+
+def _check_lines(sections: list[tuple[str, str, str]]) -> None:
+    lines = sum(old.count("\n") + new.count("\n") + 2 for _label, old, new in sections if old != new)
+    if lines > MAX_DIFF_LINES:
+        raise Unavailable(f"{lines} lines to compare (limit {MAX_DIFF_LINES})")
+
+
+def line_counts(sections: list[tuple[str, str, str]]) -> tuple[int, int]:
+    """``(lines added, lines removed)``, every section."""
+    removed, added = changed_lines(sections)
+    return len(added), len(removed)
 
 
 def _tools() -> tuple[str, str, str]:
@@ -211,10 +233,12 @@ class _Chromium:
                 fds[name] = -1  # _above_stdio consumes fd, raising or not
                 fds[name] = _above_stdio(fd)
             os.set_blocking(fds["write"], False)  # a stalled browser cannot hold a big message past the deadline
-            self._pid = os.posix_spawn(self._exe, args, env, setpgroup=0, file_actions=[
-                (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
-                (os.POSIX_SPAWN_DUP2, fds["log"], 1), (os.POSIX_SPAWN_DUP2, fds["log"], 2),
-                (os.POSIX_SPAWN_DUP2, fds["to_child"], 3), (os.POSIX_SPAWN_DUP2, fds["from_child"], 4)])
+            actions = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+                       (os.POSIX_SPAWN_DUP2, fds["log"], 1), (os.POSIX_SPAWN_DUP2, fds["log"], 2),
+                       (os.POSIX_SPAWN_DUP2, fds["to_child"], 3), (os.POSIX_SPAWN_DUP2, fds["from_child"], 4)]
+            if hasattr(os, "POSIX_SPAWN_CLOSEFROM"):  # 3.13+: an inheritable fd some library left open stays here
+                actions.append((os.POSIX_SPAWN_CLOSEFROM, 5))
+            self._pid = os.posix_spawn(self._exe, args, env, setpgroup=0, file_actions=actions)
             self._read, self._write = fds.pop("read"), fds.pop("write")
         except OSError as exc:
             raise Unavailable(f"Chromium did not start: {exc}") from exc
@@ -230,12 +254,15 @@ class _Chromium:
                     os.write(self._write, json.dumps({"id": 0, "method": "Browser.close"}).encode() + b"\0")
                 except OSError:
                     pass
-                if not self._reaped(2.0):
+                # Unreaped, the browser's pid still names its group (setpgroup=0), so the kill also
+                # takes any helper that outlived it, and can never reach a recycled group.
+                if self._exited(2.0) is not None:
                     try:
-                        os.killpg(self._pid, signal.SIGKILL)  # windows-footgun: ok -- POSIX only; setpgroup=0: the group is this browser
+                        os.killpg(self._pid, signal.SIGKILL)  # windows-footgun: ok -- POSIX only
                     except ProcessLookupError:
                         pass
-                    self._reaped(5.0)
+                    if self._exited(5.0):
+                        os.waitpid(self._pid, os.WNOHANG)
         finally:
             self._pid = 0
             for name in ("_read", "_write"):
@@ -244,15 +271,19 @@ class _Chromium:
                     os.close(fd)
                     setattr(self, name, -1)
 
-    def _reaped(self, wait: float) -> bool:
+    def _exited(self, wait: float) -> bool | None:
+        """Within *wait*: True once the browser exited (left unreaped), False while it runs,
+        None once it is reaped (where waitid cannot peek, an exit is reaped at once)."""
         end = time.monotonic() + wait
         while True:
             try:
-                pid, _status = os.waitpid(self._pid, os.WNOHANG)
+                if hasattr(os, "waitid"):
+                    if os.waitid(os.P_PID, self._pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                        return True
+                elif os.waitpid(self._pid, os.WNOHANG)[0]:
+                    return None
             except ChildProcessError:
-                return True
-            if pid:
-                return True
+                return None
             if time.monotonic() >= end:
                 return False
             time.sleep(0.05)
@@ -345,7 +376,10 @@ class _Chromium:
             raise Unavailable(f"the page did not load: {navigated['errorText']}")
         self._event("Page.loadEventFired")
         metrics = self._call("Page.getLayoutMetrics", session=True)
-        css_height = math.ceil((metrics.get("cssContentSize") or metrics["contentSize"])["height"])
+        size = metrics.get("cssContentSize") or metrics["contentSize"]
+        if size["width"] > VIEWPORT_WIDTH + 0.5:  # the screenshot is the viewport's width: the rest would be cut off
+            raise Unavailable(f"the page is {size['width']:g} px wide, past the {VIEWPORT_WIDTH} px picture")
+        css_height = math.ceil(size["height"])
         if css_height * SCALE > MAX_HEIGHT:
             return None, 0
         for scale in (SCALE, 1.5, 1.0):  # a smaller picture of the same page, under the upload limit
@@ -385,8 +419,8 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     old, new = Path(a.old).read_text(encoding="utf-8-sig"), Path(a.new).read_text(encoding="utf-8-sig")
     label = a.title or Path(a.new).name
-    added, removed = line_counts([(label, old, new)])
     try:
+        added, removed = line_counts([(label, old, new)])
         page = render([(label, old, new)], title=a.title, footer=f"{added} added · {removed} removed")
     except Unavailable as exc:
         print(f"error: {exc}", file=sys.stderr)

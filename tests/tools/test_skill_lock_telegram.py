@@ -510,3 +510,22 @@ def test_a_character_the_font_lacks_is_never_drawn_by_chromium(home, monkeypatch
     monkeypatch.setattr(diff_html, "render", pages)
     _res, (request,) = _requested(monkeypatch, action="patch", old_string="Do the thing", new_string="Do 中文")
     assert pages.calls == [] and request["path"].endswith(".diff.txt")
+
+
+@pytest.mark.parametrize("hidden", ["\u202e", "\u2066", "\u200b"], ids=["rlo", "lri", "zwsp"])
+def test_a_direction_or_invisible_character_is_never_drawn_by_chromium(home, monkeypatch, hidden):
+    # Chromium reorders bidi text: the picture would not show the bytes the approval binds.
+    pages = _Pages()
+    monkeypatch.setattr(diff_html, "render", pages)
+    _res, (request,) = _requested(monkeypatch, action="patch", old_string="Do the thing",
+                                  new_string=f"Do {hidden}the thing")
+    assert pages.calls == [] and request["buttons"]
+
+
+def test_the_footer_counts_the_rows_the_page_draws(home, monkeypatch):
+    pages = _Pages()
+    monkeypatch.setattr(diff_html, "render", pages)
+    _requested(monkeypatch, **PATCH)
+    (call,) = pages.calls
+    removed, added = diff_html.changed_lines(call["changes"])
+    assert call["footer"] == f"{len(added)} added · {len(removed)} removed" == "1 added · 1 removed"

@@ -32,6 +32,7 @@ import difflib
 import html
 import logging
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
@@ -96,19 +97,6 @@ def _png_height(png: bytes) -> int:
     return int.from_bytes(png[20:24], "big") if png[12:16] == b"IHDR" else 0
 
 
-def _diff_lines(changes: list[tuple[str, str, str]]) -> tuple[list[str], list[str]]:
-    """``(removed lines, added lines)``, every file."""
-    removed: list[str] = []
-    added: list[str] = []
-    for _label, old, new in changes:
-        a, b = old.splitlines(), new.splitlines()
-        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-            if tag != "equal":
-                removed += a[i1:i2]
-                added += b[j1:j2]
-    return removed, added
-
-
 def _drawable(changes: list[tuple[str, str, str]]) -> bool:
     """Whether the picture stays cheap to draw and readable: bounded input, changed lines, line
     length and unbroken runs, and every changed character in the font."""
@@ -138,13 +126,17 @@ def _write_page(record: dict, changes: list[tuple[str, str, str]], title: str,
                 folder: Path) -> tuple[Path | None, int, Path | None]:
     """``(diff2html picture, its height, its page)`` in *folder*, the paths None when not made: the
     page only for a change of more than 10 lines, the picture only when it fits
-    (``diff_html.MAX_HEIGHT``). Neither for a change with a character the fallback font lacks:
-    Chromium has no way to say it drew an empty box, and a box hides the change."""
+    (``diff_html.MAX_HEIGHT``). Neither for a change with a character the fallback font lacks
+    (Chromium has no way to say it drew an empty box, and a box hides the change) nor with a format
+    character (U+202E and kin): Chromium would reorder or hide what the approval binds."""
     try:
         if sum(len(old) + len(new) for _label, old, new in changes) > diff_html.MAX_DIFF_CHARS:
             raise diff_html.Unavailable("the change is too big to compare cheaply")
-        removed, added = _diff_lines(changes)
-        if missing_glyphs("".join(removed + added)):
+        removed, added = diff_html.changed_lines(changes)
+        changed = "".join(removed + added)
+        if any(unicodedata.category(ch) == "Cf" for ch in changed):
+            raise diff_html.Unavailable("a changed line holds a direction or invisible format character")
+        if missing_glyphs(changed):
             raise diff_html.Unavailable("a changed character may not be drawable")
         page = diff_html.render(changes, title=title, footer=f"{len(added)} added · {len(removed)} removed")
     except diff_html.Unavailable as exc:

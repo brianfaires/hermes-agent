@@ -37,6 +37,20 @@ def test_line_counts_are_the_added_and_removed_rows():
     assert diff_html.line_counts([("x", OLD, NEW), ("y", "a\nb\n", "")]) == (2, 3)
 
 
+def test_changed_lines_count_a_dropped_final_newline_as_the_page_draws_it():
+    assert diff_html.changed_lines([("x", "one\ntwo", "one\ntwo\n")]) == (["two"], ["two"])
+
+
+def test_too_many_lines_to_compare_is_unavailable_before_any_diffing(monkeypatch):
+    # difflib grows faster than quadratically on lines repeating just under its junk threshold.
+    monkeypatch.setattr(diff_html.difflib, "unified_diff", lambda *a, **k: pytest.fail("diffed"))
+    old = "".join(f"L{i % 101}\n" for i in range(diff_html.MAX_DIFF_LINES))
+    new = "".join(f"L{i * 7 % 103}\n" for i in range(diff_html.MAX_DIFF_LINES))
+    for call in (diff_html.changed_lines, diff_html.render):
+        with pytest.raises(diff_html.Unavailable, match="lines to compare"):
+            call([("x", old, new)])
+
+
 def test_nothing_changed_draws_nothing_and_starts_nothing(monkeypatch):
     def tools():
         raise AssertionError("no browser for an unchanged file")
@@ -82,6 +96,10 @@ while True:
         method, sid, result = msg["method"], msg.get("sessionId"), {{}}
         if MODE == "hang":
             continue
+        if method == "Browser.close" and MODE == "helper":  # a helper in the group outlives the browser
+            helper = os.posix_spawn("/bin/sleep", ["sleep", "60"], {{}})
+            open(os.path.join(os.path.dirname(sys.argv[0]), "helper.pid"), "w").write(str(helper))
+            sys.exit(0)
         if method == "Browser.close":
             sys.exit(0)
         if method == "Target.createTarget":
@@ -98,7 +116,7 @@ while True:
         elif method == "Page.navigate":  # the load event can beat the answer
             send({{"method": "Page.loadEventFired", "params": {{}}, "sessionId": sid}})
         elif method == "Page.getLayoutMetrics":
-            result = {{"cssContentSize": {{"height": 100_000 if MODE == "tall" else 444.4}}}}
+            result = {{"cssContentSize": {{"width": 900 if MODE == "wide" else 480, "height": 100_000 if MODE == "tall" else 444.4}}}}
         elif method == "Page.captureScreenshot":
             result = {{"data": base64.b64encode(PNG).decode()}}
         send({{"id": msg["id"], "result": result, **({{"sessionId": sid}} if sid else {{}})}})
@@ -161,7 +179,7 @@ def test_a_page_too_tall_to_read_gets_no_picture_but_keeps_its_page(browser):
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("mode, why", [("navigate-error", "did not load"), ("crash", "went away")])
+@pytest.mark.parametrize("mode, why", [("navigate-error", "did not load"), ("crash", "went away"), ("wide", "wide")])
 def test_a_page_that_failed_is_never_pictured(browser, mode, why):
     make, spawned = browser
     make(mode)
@@ -170,6 +188,26 @@ def test_a_page_that_failed_is_never_pictured(browser, mode, why):
         diff_html.render([("x/SKILL.md", OLD, NEW)])
     assert time.monotonic() - started < diff_html.TIMEOUT_S / 2  # at once, not at the deadline
     assert all(_gone(pid) for pid in spawned)
+
+
+@pytest.mark.platforms("linux")  # /proc tells a reaped helper from a zombie one
+def test_a_helper_that_outlives_the_browser_is_killed_with_it(browser, tmp_path):
+    from tests.waiting import wait_until
+
+    make, spawned = browser
+    make("helper")
+    diff_html.render([("x/SKILL.md", OLD, NEW)])
+    helper = int((tmp_path / "helper.pid").read_text())
+    (pid,) = spawned
+    assert _gone(pid)
+    wait_until(lambda: _gone(helper) or _zombie(helper), what="the helper killed")
+
+
+def _zombie(pid: int) -> bool:
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
+    except OSError:
+        return True
 
 
 @pytest.mark.platforms("posix")
