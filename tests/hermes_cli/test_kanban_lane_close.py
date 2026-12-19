@@ -579,3 +579,17 @@ def test_the_pass_finds_this_checkout_from_slash_whatever_this_processs_path_say
     paths = lane._child_path()
     assert paths[0] == project_root_str() and (Path(paths[0]) / "hermes_cli" / "kanban_lane_close.py").is_file()
     assert paths[1:] == [str(tmp_path), str(tmp_path / "rel" / "dir"), "/abs/dir"]
+
+
+def test_a_worker_whose_cwd_was_removed_still_builds_the_passs_path(monkeypatch, tmp_path):
+    """A completing worker's cwd is its scratch workspace, which the completion's cleanup removes
+    before the pass is scheduled: ``abspath`` of a relative entry then raised FileNotFoundError
+    (``getcwd``) and no pass started. A relative entry names a directory that is gone; drop it."""
+    from hermes_cli._startup_fast import project_root_str
+
+    gone = tmp_path / "workspace"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    monkeypatch.setattr(lane.sys, "path", ["", ".", "rel/dir", "/abs/dir"])
+    assert lane._child_path() == [project_root_str(), "/abs/dir"]
