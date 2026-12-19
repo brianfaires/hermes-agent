@@ -107,6 +107,14 @@ _MANDATORY_THINKING_CLAUDE_SUBSTRINGS = ("claude-fable", "claude-mythos", "claud
 # Families whose documented "off" is ``thinking: {"type": "between_tools"}`` (no up-front thinking,
 # short notes between tool calls): ``disabled`` 400s there with a message pointing at it.
 _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS = ("claude-sonnet-5-5", "claude-sonnet-5.5")
+# Families that write their between-tool-call notes as progress-update ``thinking`` blocks instead
+# of ``text`` (only a short note still comes back as text). Under ``display: "summarized"`` an
+# update is indistinguishable from reasoning; ``display: "updates"`` keeps reasoning empty and gives
+# each update its summary text. A missing entry keeps the old behaviour (updates read as reasoning).
+_PROGRESS_UPDATE_CLAUDE_SUBSTRINGS = (
+    "claude-fable", "claude-mythos-5-1", "claude-mythos-5.1", "claude-mythos-5-2", "claude-mythos-5.2",
+    "claude-opus-5-5", "claude-opus-5.5", "claude-sonnet-5-5", "claude-sonnet-5.5",
+)
 
 
 def _is_claude_model(model: str | None) -> bool:
@@ -237,6 +245,8 @@ _TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14"
 _COMMON_BETAS = ["interleaved-thinking-2025-05-14", _TOOL_STREAMING_BETA]
 _CONTEXT_1M_BETA = "context-1m-2025-08-07"
 _FAST_MODE_BETA = "fast-mode-2026-02-01"
+# Enables ``thinking.display: "updates"`` (without it the value 400s like an unknown one).
+_THINKING_UPDATES_BETA = "thinking-display-updates-2026-08-18"
 # Required for OAuth/subscription auth; matches Claude Code / pi-ai / OpenCode.
 _OAUTH_ONLY_BETAS = ["claude-code-20250219", "oauth-2025-04-20"]
 
@@ -732,12 +742,15 @@ def _apply_claude_code_identity(system, anthropic_tools, anthropic_messages, to_
     return system
 
 
-def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max_tokens: int) -> dict[str, Any]:
+def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max_tokens: int,
+                     *, progress_updates: bool = False) -> dict[str, Any]:
     """Map ``reasoning_config`` to Anthropic thinking kwargs. Adaptive models (Claude 4.6+,
     Kimi/Moonshot) get ``thinking.type=adaptive`` + ``output_config.effort``; older models and
     manual-only compat endpoints (MiniMax) get budget_tokens. Haiku through 4.5 gets none. On
     4.7+ ``thinking.display`` defaults to "omitted", hiding the reasoning Hermes shows in its CLI,
-    so "summarized" is requested to keep the activity feed populated."""
+    so "summarized" is requested to keep the activity feed populated. ``progress_updates``
+    (caller-checked for model and endpoint) requests "updates" instead: the model's notes between
+    tool calls come back as text the caller can show as commentary, and reasoning stays hidden."""
     if reasoning_config.get("enabled") is False:
         # Adaptive models think by DEFAULT, so omitting the parameter is not a disable — the user
         # silently keeps paying. Mandatory-thinking models 400 on the disable, so they keep the
@@ -752,7 +765,8 @@ def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max
         adaptive_effort = ADAPTIVE_EFFORT_MAP.get(effort, "medium")
         if adaptive_effort == "xhigh" and not _supports_xhigh_effort(model):
             adaptive_effort = "max"
-        return {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": adaptive_effort}}
+        return {"thinking": {"type": "adaptive", "display": "updates" if progress_updates else "summarized"},
+                "output_config": {"effort": adaptive_effort}}
     budget = THINKING_BUDGET.get(effort, 8000)
     return {
         "thinking": {"type": "enabled", "budget_tokens": budget},
@@ -770,6 +784,7 @@ def build_anthropic_kwargs(
     reasoning_config: Optional[dict[str, Any]], tool_choice: Optional[str] = None,
     is_oauth: bool = False, preserve_dots: bool = False, context_length: Optional[int] = None,
     base_url: str | None = None, fast_mode: bool = False, drop_context_1m_beta: bool = False,
+    progress_updates: bool = False,
 ) -> dict[str, Any]:
     """Build kwargs for anthropic.messages.create(). ``max_tokens`` is the OUTPUT cap for one
     response; ``context_length`` is the TOTAL window (input + output). ``max_tokens=None`` uses the
@@ -778,7 +793,9 @@ def build_anthropic_kwargs(
     "max_tokens too large given prompt" and retry smaller (parse_available_output_tokens_from_error).
     ``is_oauth`` applies Claude Code compatibility transforms; ``preserve_dots`` keeps model-name
     dots (DashScope: qwen3.5-plus); a third-party ``base_url`` strips thinking signatures;
-    ``fast_mode`` adds ``extra_body.speed="fast"`` plus the fast-mode beta on native Anthropic only."""
+    ``fast_mode`` adds ``extra_body.speed="fast"`` plus the fast-mode beta on native Anthropic only;
+    ``progress_updates`` requests ``thinking.display="updates"`` plus its beta, likewise native only.
+    """
     # tool_use/tool_result blocks without ``tools`` are a hard 400: a tools-free request sends that history as text.
     messages = tool_history_for_request(messages, tools, tool_choice)
     system, anthropic_messages = convert_messages_to_anthropic(messages, base_url=base_url, model=model)
@@ -817,9 +834,12 @@ def build_anthropic_kwargs(
     # ChatCompletionsTransport — see #13503.) On 4.7+ the `thinking.display` field defaults to "omitted",
     # which silently hides reasoning text that Hermes surfaces in its CLI. We request "summarized" so the
     # reasoning blocks stay populated — matching 4.6 behavior and preserving the activity-feed UX during
-    # long tool runs.
+    # long tool runs. ``progress_updates`` asks for ``display: "updates"`` instead (native Anthropic, models
+    # that write progress updates): see ``_thinking_kwargs``.
+    progress_updates = (progress_updates and not _is_third_party_anthropic_endpoint(base_url)
+                        and _model_matches(model, _PROGRESS_UPDATE_CLAUDE_SUBSTRINGS))
     if reasoning_config and isinstance(reasoning_config, dict):
-        kwargs.update(_thinking_kwargs(reasoning_config, model, effective_max_tokens))
+        kwargs.update(_thinking_kwargs(reasoning_config, model, effective_max_tokens, progress_updates=progress_updates))
     # Safety net so upstream 4.6 -> 4.7 migrations don't need coordinated edits everywhere callers
     # (auxiliary_client, ...) set sampling params.
     if _forbids_sampling_params(model):
@@ -828,10 +848,15 @@ def build_anthropic_kwargs(
     # Fast mode: native Anthropic only — third-party providers reject the unknown beta/param and
     # Anthropic scopes it to the Claude API (not Bedrock/Vertex/Foundry). Per-request extra_headers
     # OVERRIDE the client-level anthropic-beta header, so rebuild the full beta list.
+    request_betas = []
     if fast_mode and not _is_third_party_anthropic_endpoint(base_url) and _supports_fast_mode(model):
         kwargs.setdefault("extra_body", {})["speed"] = "fast"
+        request_betas.append(_FAST_MODE_BETA)
+    if (kwargs.get("thinking") or {}).get("display") == "updates":
+        request_betas.append(_THINKING_UPDATES_BETA)
+    if request_betas:
         betas = _common_betas_for_base_url(base_url, drop_context_1m_beta=drop_context_1m_beta)
-        kwargs["extra_headers"] = _beta_header(betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + [_FAST_MODE_BETA])
+        kwargs["extra_headers"] = _beta_header(betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + request_betas)
     return kwargs
 
 

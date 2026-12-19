@@ -6,6 +6,7 @@ from time import time as wall_time
 from typing import overload, Any, List, Mapping, MutableMapping, Optional, TypeVar
 
 from agent.conversation_compression_archive import MERGED_DURABLE_ROWS, RETIRED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS
+from agent.redact import redact_sensitive_text
 from session_rules.turns import (
     INFLIGHT_TASK_RESTATEMENT, _display_metadata_str, index_tool_call_uids, message_uid_or_none, mint_uid, resolve_tool_call_uid,
     withheld_prompt_text,
@@ -171,6 +172,28 @@ def drop_request_reasoning_tokens(messages: Any) -> None:
     for message in messages if isinstance(messages, list) else ():
         if isinstance(message, dict):
             message.pop(REQUEST_REASONING_TOKENS, None)
+
+
+# The text of an Anthropic response's progress-update thinking blocks (``thinking.display="updates"``):
+# what the model wrote for the user between tool calls. The blocks themselves replay unchanged from
+# ``reasoning_details``; this display-only copy is what interim delivery shows for the row.
+PROGRESS_UPDATES = "progress_updates"
+
+
+def stamp_progress_updates(message: MutableMapping[str, Any], updates: Any) -> None:
+    """Record the non-empty strings in *updates*, secret-redacted (the storage boundary, as for content
+    and reasoning), as *message*'s progress updates; no-op when there are none."""
+    if not isinstance(updates, list):
+        return
+    if texts := [redact_sensitive_text(text) for text in updates if isinstance(text, str) and text.strip()]:
+        _set_display_metadata_key(message, PROGRESS_UPDATES, texts)
+
+
+def progress_update_texts(message: Any) -> list[str]:
+    """The progress updates stamped on *message*, else ``[]``."""
+    metadata = message.get("display_metadata") if isinstance(message, Mapping) else None
+    texts = metadata.get(PROGRESS_UPDATES) if isinstance(metadata, Mapping) else None
+    return [text for text in texts if isinstance(text, str)] if isinstance(texts, list) else []
 
 
 # Replay carriers the preflight estimate prices at 0, exactly as the compaction tail walk does (opaque signatures,

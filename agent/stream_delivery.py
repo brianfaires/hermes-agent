@@ -9,6 +9,7 @@ import threading
 from typing import Any, Dict, List
 
 from agent.memory_context import fence_recalled_context
+from agent.message_metadata import progress_update_texts
 from session_rules.turns import (
     _HANDOFF_MARKER_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, flatten_message_text, sanitize_context,
 )
@@ -110,6 +111,16 @@ def settle_handoff_hold(agent: Any, *, deliver: bool) -> None:
     if agent._deliver_to_stream_callbacks(text):
         agent._record_streamed_assistant_text(text)
     agent._enqueue_stream_hook("on_stream_delta", delta=text, kind="text")
+
+
+def wants_progress_updates(agent: Any) -> bool:
+    """Whether this turn shows the model's notes between tool calls as interim messages rather than
+    reasoning: interim commentary is wired, ``display.show_commentary`` is on, and nothing streams
+    reasoning (a TUI/desktop/local viewer reading the reasoning pane keeps the summarized display,
+    where those notes still appear as reasoning). Read when each Anthropic request is built."""
+    return (getattr(agent, "interim_assistant_callback", None) is not None
+            and getattr(agent, "reasoning_callback", None) is None
+            and bool(getattr(agent, "show_commentary", True)))
 
 
 def _codex_commentary_texts(agent, assistant_msg: dict[str, Any]) -> list[str]:
@@ -267,10 +278,13 @@ class StreamDeliveryMixin:
     def _interim_assistant_visible_text(self, assistant_msg: dict[str, Any]) -> str:
         """Assistant text eligible for interim delivery: structured Codex commentary first — a response can
         hold commentary AND a partial final answer while tools are pending, and treating content as
-        progress leaks the answer early — else top-level content (may be a parts list)."""
+        progress leaks the answer early — else top-level content (may be a parts list) followed by any
+        Anthropic progress updates (notes between tool calls that came back as thinking blocks)."""
         if _codex_commentary_texts(self, assistant_msg):  # filtered to nothing is still commentary
             return self._extract_codex_interim_visible_text(assistant_msg)
-        return fence_recalled_context(self._strip_think_blocks(flatten_message_text(assistant_msg.get("content"))).strip())
+        content = fence_recalled_context(self._strip_think_blocks(flatten_message_text(assistant_msg.get("content"))).strip())
+        updates = (self._visible_commentary(text) for text in progress_update_texts(assistant_msg))
+        return "\n\n".join(part for part in (content, *updates) if part)
 
     def _interim_text_was_delivered(self, text: str) -> bool:
         normalized = self._normalize_interim_visible_text(text)

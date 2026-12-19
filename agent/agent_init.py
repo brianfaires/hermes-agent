@@ -490,6 +490,8 @@ _TURN_STATE: dict[str, Any] = {
     "_credits_state": None,
     "_credits_session_start_micros": None,
     "_or_cache_hits": 0,  # X-OpenRouter-Cache-Status: HIT count
+    # thinking.display the last Anthropic request asked for ("updates" = progress-update text).
+    "_wire_thinking_display": None,
 }
 
 # Session persistence state.

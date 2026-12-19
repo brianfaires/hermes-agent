@@ -94,7 +94,7 @@ class TestAnthropicMcpPrefixStrip:
         """The agent's live tool surface is what the main loop resolves against."""
         from types import SimpleNamespace as NS
         from agent.turn_truncation import normalize_response_for_agent
-        agent = NS(api_mode="anthropic_messages", _is_anthropic_oauth=True,
+        agent = NS(api_mode="anthropic_messages", _is_anthropic_oauth=True, _wire_thinking_display=None,
                    valid_tool_names={"tool_call"}, _get_transport=self._get_transport)
         with patch("tools.registry.registry", _FakeRegistry(set())):
             result = normalize_response_for_agent(agent, _make_response(_make_tool_use_block("mcp__tool_call")))

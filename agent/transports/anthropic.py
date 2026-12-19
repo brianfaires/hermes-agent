@@ -33,6 +33,7 @@ def _unprefix_oauth_tool_name(name: str, offered: Collection[str] = ()) -> str:
 _BUILD_KWARG_DEFAULTS = {
     "max_tokens": 16384, "reasoning_config": None, "tool_choice": None, "is_oauth": False, "preserve_dots": False,
     "context_length": None, "base_url": None, "fast_mode": False, "drop_context_1m_beta": False,
+    "progress_updates": False,
 }
 
 
@@ -69,12 +70,16 @@ class AnthropicTransport(ProviderTransport):
         )
 
     def normalize_response(self, response: Any, **kwargs) -> NormalizedResponse:
-        """Parse content blocks (text/thinking/tool_use), map stop_reason, collect reasoning_details."""
+        """Parse content blocks (text/thinking/tool_use), map stop_reason, collect reasoning_details.
+        ``progress_updates=True`` says the request used ``thinking.display="updates"``: reasoning
+        blocks then come back empty, so any thinking text is a progress update for the user and
+        goes to ``provider_data["progress_updates"]`` instead of ``reasoning``."""
         import json
         from agent.anthropic_message_convert import _sanitize_replay_block, _to_plain_data
         strip_tool_prefix = kwargs.get("strip_tool_prefix", False)
         offered_tool_names = kwargs.get("tool_names") or ()
-        text_parts, reasoning_parts, reasoning_details, tool_calls = [], [], [], []
+        progress_updates = kwargs.get("progress_updates", False)
+        text_parts, reasoning_parts, reasoning_details, tool_calls, updates = [], [], [], [], []
         # Anthropic signs each thinking block against the blocks PRECEDING it; when thinking
         # interleaves with tool_use the parallel lists lose that order and replay -> HTTP 400.
         ordered_blocks = []
@@ -87,7 +92,10 @@ class AnthropicTransport(ProviderTransport):
             if block.type == "text":
                 text_parts.append(block.text)
             elif block.type in _THINKING_TYPES:
-                if block.type == "thinking":
+                if block.type == "thinking" and progress_updates:
+                    if block.thinking:
+                        updates.append(block.thinking)
+                elif block.type == "thinking":
                     reasoning_parts.append(block.thinking)
                 detail = clean_block if clean_block is not None else block_dict  # raw only if sanitize dropped it
                 if isinstance(detail, dict):
@@ -98,6 +106,8 @@ class AnthropicTransport(ProviderTransport):
                     name = _unprefix_oauth_tool_name(name, offered_tool_names)
                 tool_calls.append(ToolCall(id=block.id, name=name, arguments=json.dumps(block.input)))
         provider_data = {"reasoning_details": reasoning_details} if reasoning_details else {}
+        if updates:
+            provider_data["progress_updates"] = updates
         stop_details = _to_plain_data(getattr(response, "stop_details", None))
         if stop_details is not None:
             provider_data["stop_details"] = stop_details

@@ -161,11 +161,13 @@ def _prompt_filled_window(agent: Any, response: Any) -> Optional[tuple[int, int]
 
 
 def normalize_response_for_agent(agent: Any, response: Any) -> Any:
-    """One OpenAI-style message from any transport; Anthropic strips the OAuth tool prefix."""
+    """One OpenAI-style message from any transport; Anthropic strips the OAuth tool prefix and, when
+    the request asked for ``thinking.display="updates"``, reads thinking text as progress updates."""
     if agent.api_mode == "anthropic_messages":
         return agent._get_transport().normalize_response(
             response, strip_tool_prefix=agent._is_anthropic_oauth,
             tool_names=getattr(agent, "valid_tool_names", None),
+            progress_updates=agent._wire_thinking_display == "updates",
         )
     return agent._get_transport().normalize_response(response)
 
