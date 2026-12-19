@@ -21,7 +21,8 @@ delete); on Linux a transient user service, so it outlives the worker scope it w
 What this pass keeps or never sees (untagged scratch, a lane closed outside Kanban) stays with the
 existing backstops: the hourly idle-scratch prune and the cron tick's worktree sweep, which runs
 the same install-state collectors. Every removal, as it happens, and every kept entry is one
-line in the assignee's ``logs/scratch-prune.log``, between the pass's start and finish lines. A
+line in the assignee's ``logs/scratch-prune.log``, between the pass's start and finish lines; the
+completing process first writes whether it requested a pass, and how, or why not. A
 card that left nothing starts no pass, and passes run
 one at a time (``<data root>/.lane-close.lock``), so a bulk archive does not fan out.
 """
@@ -207,6 +208,23 @@ def remove_lane_scratch(scratch: Path, task_id: str, audit: logging.Logger = log
     return removed
 
 
+def _audit_log_file(scratch: str, installs: str) -> Path | None:
+    """The pass's record: the assignee's ``logs/scratch-prune.log`` (*scratch* is
+    ``<home>/cache/scratch``); a card with no assignee scratch records in the data root's."""
+    home = Path(scratch).parent.parent if scratch else Path(installs).parent if installs else None
+    return home / "logs" / "scratch-prune.log" if home else None
+
+
+def _close_audit(audit: logging.Logger) -> None:
+    """Close a record opened by ``_open_prune_log``: an unregistered logger of its own. A
+    registered one (a home whose log dir could not be made hands back its module logger) is
+    shared with the rest of the process and keeps its handlers."""
+    if audit is not logging.getLogger(audit.name):
+        for handler in audit.handlers:
+            with contextlib.suppress(Exception):
+                handler.close()
+
+
 def run(task_id: str, scratch: str, installs: str) -> None:
     """The pass's entry (its own process): the lane's scratch, then orphan install states. Never
     raises an Exception; the record is the assignee's ``scratch-prune.log``, one line per removal
@@ -217,9 +235,8 @@ def run(task_id: str, scratch: str, installs: str) -> None:
     from pm.filesystem import lock_fd
 
     scratch_dir = Path(scratch) if scratch else None
-    # The assignee's home; a card with no assignee scratch records in the data root's log.
-    home = scratch_dir.parent.parent if scratch_dir else Path(installs).parent if installs else None
-    audit = _open_prune_log(home / "logs" / "scratch-prune.log") if home else logger
+    log_file = _audit_log_file(scratch, installs)
+    audit = _open_prune_log(log_file) if log_file else logger
     fd = -1
     try:
         if installs:  # one pass at a time per data root: a bulk archive queues, it does not fan out
@@ -243,9 +260,7 @@ def run(task_id: str, scratch: str, installs: str) -> None:
     finally:
         if fd >= 0:
             os.close(fd)
-        if audit is not logger:
-            for handler in audit.handlers:
-                handler.close()
+        _close_audit(audit)
 
 
 def _assignee_scratch(assignee: str | None) -> str:
@@ -259,28 +274,29 @@ def _assignee_scratch(assignee: str | None) -> str:
     return ""
 
 
-def _start_user_service(argv: list[str], task_id: str) -> bool:
+def _start_user_service(argv: list[str], task_id: str) -> tuple[bool, str]:
     """Linux: start *argv* as a transient service of this user's systemd manager
     (``hermes-lane-close-<card>-<nonce>.service``), outside this process's cgroup. A Kanban worker
     runs in its own scope, which is torn down with everything in it once the worker exits; a pass
     left there (even detached to init) was killed mid-collect. The service gets ``/`` as its cwd,
     this process's ``HOME``, ``HERMES_HOME`` and ``PATH``, and its output goes to the journal.
 
-    False when there is no user manager to ask or it refused (no ``systemd-run``, no user bus);
-    the caller then detaches the pass as before. A
+    ``(True, unit)`` when the manager started it; ``(False, why)`` when there is no user manager
+    to ask or it refused (no ``systemd-run``, no user bus), and the caller then detaches the pass
+    as before. A
     ``systemd-run`` that times out may still have started the unit: the fallback pass then waits
     on the data root's lane-close lock behind it and finds nothing left to take (and, being in
     the caller's cgroup again, may itself be cut short; the service's pass is not)."""
     if sys.platform != "linux":
-        return False
+        return False, f"no systemd on {sys.platform}"
     binary = shutil.which("systemd-run")
     if binary is None:
-        return False
+        return False, "no systemd-run on PATH"
     from gateway.systemd_scope import systemd_user_bus_env
 
     env = systemd_user_bus_env()
     if not env.get("DBUS_SESSION_BUS_ADDRESS"):
-        return False
+        return False, "no user bus"
     unit = f"hermes-lane-close-{task_id}-{uuid.uuid4().hex[:8]}"
     passed = [f"--setenv={name}={os.environ[name]}" for name in ("HOME", "HERMES_HOME", "PATH") if name in os.environ]
     command = [binary, "--user", "--quiet", "--collect", "--expand-environment=no", f"--unit={unit}",
@@ -293,57 +309,97 @@ def _start_user_service(argv: list[str], task_id: str) -> bool:
             command.remove("--expand-environment=no")
             result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
                                     env=env, check=False)
-    except (OSError, subprocess.SubprocessError):
-        logger.debug("lane close: systemd-run failed for %s", task_id, exc_info=True)
-        return False
+    except subprocess.TimeoutExpired:
+        return False, "systemd-run timed out"  # its message would carry the command line
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"systemd-run failed ({type(exc).__name__}: {getattr(exc, 'strerror', None) or ''})"
     if result.returncode != 0:
-        logger.debug("lane close: systemd-run refused %s (rc=%s): %s", task_id, result.returncode,
-                     (result.stderr or b"").decode("utf-8", "replace").strip())
-    return result.returncode == 0
+        said = (result.stderr or b"").decode("utf-8", "replace").strip()
+        return False, f"systemd-run refused (rc={result.returncode}: {said[:300]})"
+    return True, f"{unit}.service"
 
 
-def _spawn(task_id: str, scratch: str, installs: str) -> None:
+def _child_path() -> list[str]:
+    """The pass's ``sys.path``: this checkout's root first, then this process's entries made
+    absolute. The pass runs with ``/`` as its cwd, so a relative entry (``''``, ``.``) would name
+    ``/`` there, and directories put on its path get no ``.pth`` processing, so an editable
+    install's import hook is not installed: neither may be what finds ``hermes_cli``."""
+    from hermes_cli._startup_fast import project_root_str
+
+    return list(dict.fromkeys([project_root_str(), *(os.path.abspath(entry) for entry in sys.path)]))
+
+
+def _spawn(task_id: str, scratch: str, installs: str) -> str:
     """Start :func:`run` in a process that outlives this one, with this process's ``sys.path``
     and ``/`` as its cwd: a user service where systemd can start one
     (:func:`_start_user_service`), else a child handed to init on POSIX, like the detached
-    scratch prune."""
-    argv = [sys.executable, "-I", "-B", "-c", _CHILD, task_id, scratch, installs, *sys.path]
-    if _start_user_service(argv, task_id):
-        return
+    scratch prune, whose stderr goes to the pass's record (a child that dies before its first
+    line still says why). Returns how it was started, for the record."""
+    argv = [sys.executable, "-I", "-B", "-c", _CHILD, task_id, scratch, installs, *_child_path()]
+    started, detail = _start_user_service(argv, task_id)
+    if started:
+        return f"as user service {detail}"
     from hermes_cli._subprocess_compat import popen_detached, reap_in_background
     from hermes_constants_scratch_detach import _INTERMEDIATE_WAIT_SECONDS, _TRAMPOLINE
 
-    quiet = {"close_fds": True, "cwd": os.path.abspath(os.sep), "stdin": subprocess.DEVNULL,
-             "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    if sys.platform == "win32" or os.getpid() == 1:
-        reap_in_background(popen_detached(argv, **quiet))  # detached-spawn: ok — must outlive the completing worker
-        return
-    # detached-spawn: ok — the intermediate exits at once and hands the pass to init
-    intermediate = popen_detached([sys.executable, "-I", "-c", _TRAMPOLINE, *argv], **quiet)
+    log_file = _audit_log_file(scratch, installs)
+    with contextlib.ExitStack() as stack:
+        stderr = subprocess.DEVNULL
+        # Not on Windows, where a child holding the file open would block the record's rollover.
+        if log_file is not None and sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+                stderr = stack.enter_context(open(log_file, "ab"))
+        quiet = {"close_fds": True, "cwd": os.path.abspath(os.sep), "stdin": subprocess.DEVNULL,
+                 "stdout": subprocess.DEVNULL, "stderr": stderr}
+        if sys.platform == "win32" or os.getpid() == 1:
+            reap_in_background(popen_detached(argv, **quiet))  # detached-spawn: ok — must outlive the completing worker
+            return f"detached ({detail})"
+        # detached-spawn: ok — the intermediate exits at once and hands the pass to init
+        intermediate = popen_detached([sys.executable, "-I", "-c", _TRAMPOLINE, *argv], **quiet)
     try:
         intermediate.wait(timeout=_INTERMEDIATE_WAIT_SECONDS)
     except subprocess.TimeoutExpired:
         reap_in_background(intermediate)
+    return f"detached ({detail})"
 
 
 def schedule(conn, task_id: str) -> bool:
     """Called once a card's workspace cleanup ran (complete, archive): start the lane-close pass
     when the data root opted in and the card left something it may take (a tagged scratch entry
-    or an orphan install state). True when a pass was started; never raises."""
+    or an orphan install state). True when a pass was started; never raises.
+
+    Where the data root opted in, the outcome is one line in the pass's record, written by this
+    process once the pass was handed off (so it may follow the pass's own first lines): that it
+    was requested and how, that the card left nothing, or why it could not be started (also a
+    warning in this process's log). Where it did not, an info line in this process's log names
+    the data root it checked."""
+    audit = logger
     try:
+        from hermes_constants_scratch import _open_prune_log
+
         from pm.environments import installs_root
         from pm.install_states import orphan_install_states
 
         installs = installs_root()
         if not enabled(installs.parent):
+            logger.info("lane close %s: off (%s has no worktrees.lane_close_cleanup)", task_id, installs.parent)
             return False
         row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
         scratch = _assignee_scratch(row[0] if row else None)
+        log_file = _audit_log_file(scratch, str(installs))
+        audit = _open_prune_log(log_file) if log_file else logger
         if not (scratch and lane_scratch_entries(Path(scratch), task_id)) and not orphan_install_states(installs):
+            audit.info("lane close %s: no pass (no tagged scratch, no orphan install state)", task_id)
             return False
-        _spawn(task_id, scratch, str(installs))
+        how = _spawn(task_id, scratch, str(installs))
+        audit.info("lane close %s: pass requested %s (by pid %d)", task_id, how, os.getpid())
         return True
     # health: allow BLE001 -- best-effort hygiene must never fail a completion or an archive
-    except Exception:
-        logger.debug("lane close: could not start the pass for %s", task_id, exc_info=True)
+    except Exception as exc:
+        audit.warning("lane close %s: could not start the pass (%s: %s)", task_id, type(exc).__name__, exc,
+                      exc_info=True)
         return False
+    finally:
+        with contextlib.suppress(Exception):
+            _close_audit(audit)
