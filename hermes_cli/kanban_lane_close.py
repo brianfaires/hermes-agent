@@ -354,7 +354,7 @@ def _child_path() -> list[str]:
 
     try:
         cwd: str | None = os.getcwd()
-    except FileNotFoundError:
+    except OSError:  # removed (FileNotFoundError), or unreadable: a relative entry names nothing usable
         cwd = None
     kept = (os.path.normpath(os.path.join(cwd or "", entry))
             for entry in sys.path if cwd is not None or os.path.isabs(entry))
