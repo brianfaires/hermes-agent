@@ -308,7 +308,9 @@ def test_lines_are_counted_as_they_are_split(monkeypatch, sep):
             call([("x", old, new)])
 
 
-def test_a_block_past_its_match_budget_stops_comparing(monkeypatch):
+@pytest.mark.parametrize(("old_line", "new_line"), [("o{i} p", "n{i}, q"), ("  o{i}   ", "\tn{i}  ")],
+                         ids=["words", "one-word"])
+def test_a_block_past_its_match_budget_stops_comparing(monkeypatch, old_line, new_line):
     monkeypatch.setattr(diff_html, "MAX_BLOCK_MATCH_WORK", 500)
     calls = 0
     edited = diff_html._LineMatcher.edited
@@ -320,8 +322,8 @@ def test_a_block_past_its_match_budget_stops_comparing(monkeypatch):
 
     monkeypatch.setattr(diff_html._LineMatcher, "edited", counted)
     n = diff_html.MAX_DIFF_LINES // 2 - 1
-    old = "".join(f"o{i} p\n" for i in range(n))
-    new = "".join(f"n{i}, q\n" for i in range(n))
+    old = "".join(old_line.format(i=i) + "\n" for i in range(n))
+    new = "".join(new_line.format(i=i) + "\n" for i in range(n))
     rows = _Rows(diff_html.diff_body([("x", old, new)])).rows
     assert calls < 2 * n  # not one compare per (removed, added) pair: n * n / 2
     assert [r["line-num1"] for r in rows if r["line-num1"]] == [str(i + 1) for i in range(n)]

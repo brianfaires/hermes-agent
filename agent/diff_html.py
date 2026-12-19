@@ -63,6 +63,7 @@ CONTEXT = 1                 # unchanged lines around a change: long prose lines 
 # units, about 0.3 µs each). Past it the lines still show, as full rows.
 MAX_MATCH_WORK = 6_000_000
 MAX_BLOCK_MATCH_WORK = 2_000_000
+_MIN_EDIT_WORK = 200          # the least an edited line costs to confirm
 
 # GitHub's light colours, then the layout. diff2html lays a line out for a desktop: one unwrapped
 # row with a horizontal scrollbar, and no strikethrough. On a phone-width picture every changed
@@ -214,8 +215,9 @@ class _LineMatcher:
         self._block_left = min(self._page_left, MAX_BLOCK_MATCH_WORK)
 
     def spent(self) -> bool:
-        """Nothing more to spend on this block: its other lines show as full rows."""
-        return self._block_left <= 0
+        """Too little left to find another edited line (that costs over _MIN_EDIT_WORK) in this
+        block: its other lines show as full rows."""
+        return self._block_left <= _MIN_EDIT_WORK
 
     def _spend(self, units: int) -> bool:
         if units > self._block_left:
@@ -244,7 +246,7 @@ class _LineMatcher:
             # Words in common in any order: no alignment can match more, and most lines stop here.
             if 2 * (old_counts & new_counts).total() < PAIR_THRESHOLD * total:
                 return False
-        if not self._spend(200 + old_size * new_size):
+        if not self._spend(_MIN_EDIT_WORK + old_size * new_size):
             return False
         return (similarity(old, new) >= PAIR_THRESHOLD
                 and (len(old_words) == len(new_words) == 1
