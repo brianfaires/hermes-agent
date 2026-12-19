@@ -4,11 +4,12 @@ When ``skill_manage`` stages a write that changes a user-locked skill, any agent
 a cron job, a subagent or an attended session) asks for approval in the owning profile's Telegram
 home channel: one message per staged write, a picture of the diff and two buttons, Approve and
 Reject. The caption also carries the exact ``/skills approve <id> <hash>`` command. The picture is
-the diff as a GitHub pull request shows it (``agent.diff_html``: diff2html in pm's headless
-Chromium); a change of more than 10 lines (added + removed) also gets that page as an HTML file,
-sent right after the request (Telegram puts no buttons on a message with two files). Without
-Chromium or diff2html, or when that render fails, ``agent.diff_image`` draws the picture (inline
-word changes, collapsed context) and no page is sent.
+a page in GitHub's look (``agent.diff_html``: diff2html's stylesheet, pictured by pm's headless
+Chromium): a small edit is one row with the old words struck out and the new ones marked, and lines
+added, removed or rewritten are full rows. A change of more than 10 lines (added + removed) also
+gets that page as an HTML file, sent right after the request (Telegram puts no buttons on a message
+with two files). Without Chromium or diff2html, or when that render fails, ``agent.diff_image``
+draws the picture (the same inline edits, long lines and context shortened) and no page is sent.
 
 Nothing here applies or approves anything. Approve and Reject run the native ``/skills approve
 <id> <hash>`` / ``/skills reject <id>`` command through the Telegram adapter (its ``sk:`` button
@@ -124,7 +125,7 @@ def _text_diff(changes: list[tuple[str, str, str]]) -> str:
 
 def _write_page(record: dict, changes: list[tuple[str, str, str]], title: str,
                 folder: Path) -> tuple[Path | None, int, Path | None]:
-    """``(diff2html picture, its height, its page)`` in *folder*, the paths None when not made: the
+    """``(page picture, its height, the page)`` in *folder*, the paths None when not made: the
     page only for a change of more than 10 lines, the picture only when it fits
     (``diff_html.MAX_HEIGHT``). Neither for a change with a character the fallback font lacks
     (Chromium has no way to say it drew an empty box, and a box hides the change) nor with a format
@@ -198,7 +199,7 @@ def _previewable_changes(record: dict) -> list[tuple[str, str, str]]:
 
 
 def _send_page(sender, pconfig, home, page: Path, pid: str) -> None:
-    """The diff2html page, after the request it belongs to. Best effort: the request stands alone."""
+    """The diff page, after the request it belongs to. Best effort: the request stands alone."""
     caption = f"📄 The whole change for <code>{html.escape(pid, quote=False)}</code> as a page to open in a browser."
     try:
         result = run_async(asyncio.wait_for(

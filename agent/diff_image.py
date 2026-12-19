@@ -30,6 +30,7 @@ import io
 import json
 import re
 import sys
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -52,6 +53,8 @@ ROW_DEL = (255, 242, 244)
 ROW_ADD = (238, 251, 240)
 ROW_MOD = (255, 251, 235)
 SEP = (225, 228, 232)
+
+PAIR_THRESHOLD = 0.4    # similarity from which a removed and an added line are one changed line
 
 TOKEN_RE = re.compile(r"\s+|\w+(?:[.'’\-]\w+)*|[^\w\s]")
 
@@ -93,7 +96,9 @@ def tokens(s: str) -> list[str]:
     return TOKEN_RE.findall(s)
 
 
-def inline_segments(a: str, b: str, keep_words: int) -> list[Seg]:
+def inline_segments(a: str, b: str, keep_words: int | None) -> list[Seg]:
+    """*b* as edited from *a*. A long unchanged stretch keeps *keep_words* words beside each change
+    (None: all of them)."""
     ta, tb = tokens(a), tokens(b)
     sm = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
     segs: list[Seg] = []
@@ -103,9 +108,9 @@ def inline_segments(a: str, b: str, keep_words: int) -> list[Seg]:
             run = ta[i1:i2]
             words = [k for k, t in enumerate(run) if not t.isspace()]
             first, last = i == 0, i == len(ops) - 1
-            head = 0 if first else keep_words
-            tail = 0 if last else keep_words
-            if len(words) > head + tail + 2:
+            head = 0 if first else keep_words or 0
+            tail = 0 if last else keep_words or 0
+            if keep_words is not None and len(words) > head + tail + 2:
                 cut_a = words[head - 1] + 1 if head else 0
                 cut_b = words[len(words) - tail] if tail else len(run)
                 if cut_a:
@@ -132,6 +137,32 @@ def similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, tokens(a), tokens(b), autojunk=False).ratio()
 
 
+def pair_lines(a: list[str], b: list[str], alike: Callable[[str, str], bool],
+               in_step: bool = True, give_up: Callable[[], bool] | None = None,
+               ) -> Iterator[tuple[int | None, int | None]]:
+    """The removed lines *a* and added lines *b* of one block, in reading order: ``(i, j)`` for a
+    changed line, ``(i, None)`` for a removed one, ``(None, j)`` for an added one. Greedy: a removed
+    line pairs with the first added line left that is *alike*. *in_step*, one that finds none takes
+    the next added line with it; else that line stays free to pair with a later removed one. Once
+    *give_up* says so, the lines left are removed, then added, with no more comparing."""
+    j = 0
+    for i, line in enumerate(a):
+        if give_up is not None and give_up():
+            yield from ((k, None) for k in range(i, len(a)))
+            break
+        match = next((k for k in range(j, len(b)) if alike(line, b[k])), None)
+        if match is None:
+            yield i, None
+            if in_step and j < len(b):
+                yield None, j
+                j += 1
+        else:
+            yield from ((None, k) for k in range(j, match))
+            yield i, match
+            j = match + 1
+    yield from ((None, k) for k in range(j, len(b)))
+
+
 def build_rows(old: list[str], new: list[str], context: int, threshold: float,
                keep_words: int, ctx_chars: int) -> list[Row]:
     sm = difflib.SequenceMatcher(None, old, new, autojunk=False)
@@ -148,30 +179,14 @@ def build_rows(old: list[str], new: list[str], context: int, threshold: float,
                     rows.append(Row("ctx", str(j1 + k + 1), [Seg(clip(new[j1 + k], ctx_chars), "same")]))
                 continue
             a, b = old[i1:i2], new[j1:j2]
-            # pair similar lines greedily in order
-            ai = bi = 0
-            while ai < len(a) or bi < len(b):
-                if ai < len(a) and bi < len(b) and similarity(a[ai], b[bi]) >= threshold:
+            for ai, bi in pair_lines(a, b, lambda x, y: similarity(x, y) >= threshold):
+                if ai is None:
+                    rows.append(Row("add", str(j1 + bi + 1), [Seg(b[bi].rstrip("\n"), "add")]))
+                elif bi is None:
+                    rows.append(Row("del", "−", [Seg(a[ai].rstrip("\n"), "del")]))
+                else:
                     rows.append(Row("mod", str(j1 + bi + 1),
                                     inline_segments(a[ai].rstrip("\n"), b[bi].rstrip("\n"), keep_words)))
-                    ai += 1
-                    bi += 1
-                    continue
-                # look ahead for a better pairing
-                if ai < len(a) and (bi >= len(b) or any(similarity(a[ai], x) >= threshold for x in b[bi + 1:])):
-                    if bi < len(b) and any(similarity(a[ai], x) >= threshold for x in b[bi + 1:]):
-                        rows.append(Row("add", str(j1 + bi + 1), [Seg(b[bi].rstrip("\n"), "add")]))
-                        bi += 1
-                        continue
-                    rows.append(Row("del", "−", [Seg(a[ai].rstrip("\n"), "del")]))
-                    ai += 1
-                    continue
-                if ai < len(a):
-                    rows.append(Row("del", "−", [Seg(a[ai].rstrip("\n"), "del")]))
-                    ai += 1
-                if bi < len(b):
-                    rows.append(Row("add", str(j1 + bi + 1), [Seg(b[bi].rstrip("\n"), "add")]))
-                    bi += 1
     trailing = len(new) - groups[-1][-1][4] if groups else 0
     if rows and trailing > 0:
         rows.append(Row("skip", "", [Seg(f"⋯ {trailing} unchanged line(s) below", "gap")]))
@@ -323,7 +338,7 @@ def _digest(sections: list[tuple[str, str, str]]) -> str:
 
 
 def render_png(sections: list[tuple[str, str, str]], *, title: str = "", context: int = 1,
-               pair_threshold: float = 0.4, keep_words: int = 6, ctx_chars: int = 140,
+               pair_threshold: float = PAIR_THRESHOLD, keep_words: int = 6, ctx_chars: int = 140,
                max_rows: int | None = None, max_height: int | None = None) -> Rendered | None:
     """PNG of ``(label, old, new)`` file sections, or None when no section changes. One section
     renders exactly as the CLI does; several get a bold header row each. ``max_rows`` caps the
@@ -360,7 +375,7 @@ def main(argv=None) -> int:
     p.add_argument("--title", default="")
     p.add_argument("--stdin-pair", action="store_true")
     p.add_argument("--context", type=int, default=1, help="unchanged lines around each hunk")
-    p.add_argument("--pair-threshold", type=float, default=0.4)
+    p.add_argument("--pair-threshold", type=float, default=PAIR_THRESHOLD)
     p.add_argument("--keep-words", type=int, default=6, help="words kept around an inline change")
     p.add_argument("--ctx-chars", type=int, default=140, help="clip context lines to N chars")
     a = p.parse_args(argv)
