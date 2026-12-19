@@ -1679,6 +1679,43 @@ class Chromium(Package):
         return {"PLAYWRIGHT_BROWSERS_PATH": str(entry.parent)}
 
 
+@register
+class Diff2html(Package):
+    """diff2html's browser bundle (rtfpessoa/diff2html, MIT): ``agent.diff_html`` loads it into
+    pm's Chromium to draw a diff as a GitHub pull request shows one (the locked-skill approval
+    picture). Pure JavaScript, one npm tarball for every target, nothing executes it outside that
+    page, so it rides with Chromium as a default."""
+
+    name = "diff2html"
+    optional = True
+    default = True
+    on_path = False
+    # Only pm's Chromium draws with it: where pm builds none, nothing would.
+    gaps = {target: f"no pm Chromium to draw with ({why})" for target, why in Chromium.gaps.items()}
+    url = "https://registry.npmjs.org/diff2html/-/diff2html-{version}.tgz"
+    BUNDLE = "bundles/js/diff2html.min.js"
+    STYLESHEET = "bundles/css/diff2html.min.css"
+
+    def store_entry(self, version: str, target: str) -> str:
+        return f"{self.name}-{version}"
+
+    def stage(self, store: Store, staged: Path, version: str, target: str) -> None:
+        flatten_single_dir(staged)  # the tarball's lone package/ dir
+
+    def binary(self, entry: Path, target: str) -> Optional[Path]:
+        return entry / self.BUNDLE
+
+    def verify(self, entry: Path, target: str) -> str:
+        for rel in (self.BUNDLE, self.STYLESHEET):
+            if not (entry / rel).is_file():
+                return _missing_reason(entry / rel, entry)
+        return ""
+
+    def latest_versions(self, target: str, locked=None) -> list[str]:
+        latest = npm_dist_tags(self.name).get("latest")
+        return [latest] if latest else []
+
+
 # A fresh Windows has no MSVCP140.dll; it must be at least the newest MSVC toolset of the binaries it serves.
 _VC_RUNTIME = {
     "win32-x64": "https://download.visualstudio.microsoft.com/download/pr/3984a6ef-2ffc-4c07-962e-bf9e9b862819/"
