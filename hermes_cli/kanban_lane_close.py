@@ -22,7 +22,9 @@ What this pass keeps or never sees (untagged scratch, a lane closed outside Kanb
 existing backstops: the hourly idle-scratch prune and the cron tick's worktree sweep, which runs
 the same install-state collectors. Every removal, as it happens, and every kept entry is one
 line in the assignee's ``logs/scratch-prune.log``, between the pass's start and finish lines; the
-completing process first writes whether it requested a pass, and how, or why not. A
+completing process first writes whether it requested a pass, and how, or why not. A managed
+worker of a named profile cannot read the data root's config, so it requests the pass whenever
+its card left tagged scratch or any install state exists, and the pass reads the opt-in. A
 card that left nothing starts no pass, and passes run
 one at a time (``<data root>/.lane-close.lock``), so a bulk archive does not fan out.
 """
@@ -44,14 +46,30 @@ _TASK_ID = re.compile(r"t_[0-9a-f]{6,32}")
 _ANY_TASK_ID = re.compile(r"(?<![0-9A-Za-z])t_[0-9a-f]{6,32}(?![0-9A-Za-z])")
 _LOCK_NAME = ".lane-close.lock"
 _SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv"})
-_CHILD = ("import sys; sys.path[:] = sys.argv[4:]; "
-          "import hermes_cli.kanban_lane_close as m; m.run(*sys.argv[1:4])")
+_CHILD = ("import sys; sys.path[:] = sys.argv[5:]; "
+          "import hermes_cli.kanban_lane_close as m; m.run(*sys.argv[1:5])")
 
 
 def enabled(data_root: Path) -> bool:
     from pm.install_states import _store_setting
 
     return _store_setting(data_root, "lane_close_cleanup", False) is True
+
+
+def _reads_config_of(data_root: Path) -> bool:
+    """False in a managed worker of a profile other than *data_root*'s: its config readers serve
+    its own frozen config and refuse any other home's (``config_store._refuse_worker_cross_profile``),
+    so the data root's opt-in and orphan rules are read by the pass, a process of its own."""
+    from hermes_cli.config import _worker_config_snapshot
+    from hermes_constants import hermes_home_key
+
+    return _worker_config_snapshot() is None or hermes_home_key(data_root) == hermes_home_key()
+
+
+def _has_install_states(installs: Path) -> bool:
+    with contextlib.suppress(OSError):
+        return installs.is_dir() and any(installs.iterdir())
+    return True  # unlistable: the pass decides
 
 
 def lane_scratch_entries(scratch: Path, task_id: str) -> list[Path]:
@@ -225,11 +243,13 @@ def _close_audit(audit: logging.Logger) -> None:
                 handler.close()
 
 
-def run(task_id: str, scratch: str, installs: str) -> None:
+def run(task_id: str, scratch: str, installs: str, opt_in: str = "checked") -> None:
     """The pass's entry (its own process): the lane's scratch, then orphan install states. Never
     raises an Exception; the record is the assignee's ``scratch-prune.log``, one line per removal
     written as it happens, between a ``pass started`` and a ``pass finished`` line, so a pass
-    that is killed partway still shows what it did and that it did not finish."""
+    that is killed partway still shows what it did and that it did not finish. *opt_in* is
+    ``decide`` when the requester could not read the data root's ``lane_close_cleanup``
+    (:func:`_reads_config_of`): the pass reads it first and, where it is off, takes nothing."""
     from hermes_constants_scratch import _open_prune_log
 
     from pm.filesystem import lock_fd
@@ -239,6 +259,10 @@ def run(task_id: str, scratch: str, installs: str) -> None:
     audit = _open_prune_log(log_file) if log_file else logger
     fd = -1
     try:
+        if opt_in == "decide" and not (installs and enabled(Path(installs).parent)):
+            audit.info("lane close %s: off (%s has no worktrees.lane_close_cleanup)",
+                       task_id, Path(installs).parent if installs else "no data root")
+            return
         if installs:  # one pass at a time per data root: a bulk archive queues, it does not fan out
             fd = os.open(Path(installs).parent / _LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
             lock_fd(fd, wait=True)
@@ -329,13 +353,15 @@ def _child_path() -> list[str]:
     return list(dict.fromkeys([project_root_str(), *(os.path.abspath(entry) for entry in sys.path)]))
 
 
-def _spawn(task_id: str, scratch: str, installs: str) -> str:
+def _spawn(task_id: str, scratch: str, installs: str, decide: bool = False) -> str:
     """Start :func:`run` in a process that outlives this one, with this process's ``sys.path``
     and ``/`` as its cwd: a user service where systemd can start one
     (:func:`_start_user_service`), else a child handed to init on POSIX, like the detached
     scratch prune, whose stderr goes to the pass's record (a child that dies before its first
-    line still says why). Returns how it was started, for the record."""
-    argv = [sys.executable, "-I", "-B", "-c", _CHILD, task_id, scratch, installs, *_child_path()]
+    line still says why). *decide*: the pass reads the data root's opt-in itself. Returns how it
+    was started, for the record."""
+    argv = [sys.executable, "-I", "-B", "-c", _CHILD, task_id, scratch, installs,
+            "decide" if decide else "checked", *_child_path()]
     started, detail = _start_user_service(argv, task_id)
     if started:
         return f"as user service {detail}"
@@ -373,7 +399,9 @@ def schedule(conn, task_id: str) -> bool:
     process once the pass was handed off (so it may follow the pass's own first lines): that it
     was requested and how, that the card left nothing, or why it could not be started (also a
     warning in this process's log). Where it did not, an info line in this process's log names
-    the data root it checked."""
+    the data root it checked. A managed worker of a named profile cannot read the data root's
+    config (:func:`_reads_config_of`): it records the request, and the pass records ``off``
+    where the root did not opt in."""
     audit = logger
     try:
         from hermes_constants_scratch import _open_prune_log
@@ -382,17 +410,28 @@ def schedule(conn, task_id: str) -> bool:
         from pm.install_states import orphan_install_states
 
         installs = installs_root()
-        if not enabled(installs.parent):
+        decide = not _reads_config_of(installs.parent)
+        if not decide and not enabled(installs.parent):
             logger.info("lane close %s: off (%s has no worktrees.lane_close_cleanup)", task_id, installs.parent)
             return False
         row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
         scratch = _assignee_scratch(row[0] if row else None)
+        tagged = bool(scratch and lane_scratch_entries(Path(scratch), task_id))
+        if decide and not tagged and not _has_install_states(installs):
+            # Nothing a pass could take, whatever the data root says; not on its record, which this
+            # process cannot tell is kept (the root may not have opted in).
+            logger.info("lane close %s: no pass (no tagged scratch, no install state)", task_id)
+            return False
         log_file = _audit_log_file(scratch, str(installs))
         audit = _open_prune_log(log_file) if log_file else logger
-        if not (scratch and lane_scratch_entries(Path(scratch), task_id)) and not orphan_install_states(installs):
+        if not decide and not tagged and not orphan_install_states(installs):
             audit.info("lane close %s: no pass (no tagged scratch, no orphan install state)", task_id)
             return False
-        how = _spawn(task_id, scratch, str(installs))
+        if decide:
+            how = (f"{_spawn(task_id, scratch, str(installs), True)}, "
+                   "which reads the data root's opt-in and orphan rules")
+        else:
+            how = _spawn(task_id, scratch, str(installs))
         audit.info("lane close %s: pass requested %s (by pid %d)", task_id, how, os.getpid())
         return True
     # health: allow BLE001 -- best-effort hygiene must never fail a completion or an archive
