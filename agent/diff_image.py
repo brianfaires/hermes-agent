@@ -138,13 +138,18 @@ def similarity(a: str, b: str) -> float:
 
 
 def pair_lines(a: list[str], b: list[str], alike: Callable[[str, str], bool],
-               in_step: bool = True) -> Iterator[tuple[int | None, int | None]]:
+               in_step: bool = True, give_up: Callable[[], bool] | None = None,
+               ) -> Iterator[tuple[int | None, int | None]]:
     """The removed lines *a* and added lines *b* of one block, in reading order: ``(i, j)`` for a
     changed line, ``(i, None)`` for a removed one, ``(None, j)`` for an added one. Greedy: a removed
     line pairs with the first added line left that is *alike*. *in_step*, one that finds none takes
-    the next added line with it; else that line stays free to pair with a later removed one."""
+    the next added line with it; else that line stays free to pair with a later removed one. Once
+    *give_up* says so, the lines left are removed, then added, with no more comparing."""
     j = 0
     for i, line in enumerate(a):
+        if give_up is not None and give_up():
+            yield from ((k, None) for k in range(i, len(a)))
+            break
         match = next((k for k in range(j, len(b)) if alike(line, b[k])), None)
         if match is None:
             yield i, None

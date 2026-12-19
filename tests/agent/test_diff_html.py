@@ -297,6 +297,37 @@ def test_too_many_lines_to_compare_is_unavailable_before_any_diffing(monkeypatch
             call([("x", old, new)])
 
 
+@pytest.mark.parametrize("sep", ["\r", "\x0c", "\x85", "\u2028"])
+def test_lines_are_counted_as_they_are_split(monkeypatch, sep):
+    # splitlines breaks on more than "\n": those lines count toward the limit too.
+    monkeypatch.setattr(diff_html.difflib, "SequenceMatcher", lambda *a, **k: pytest.fail("diffed"))
+    old = sep.join(f"o{i} p" for i in range(diff_html.MAX_DIFF_LINES))
+    new = sep.join(f"n{i}, q" for i in range(diff_html.MAX_DIFF_LINES))
+    for call in (diff_html.changed_lines, diff_html.diff_body, diff_html.render):
+        with pytest.raises(diff_html.Unavailable, match="lines to compare"):
+            call([("x", old, new)])
+
+
+def test_a_block_past_its_match_budget_stops_comparing(monkeypatch):
+    monkeypatch.setattr(diff_html, "MAX_BLOCK_MATCH_WORK", 500)
+    calls = 0
+    edited = diff_html._LineMatcher.edited
+
+    def counted(self, old, new):
+        nonlocal calls
+        calls += 1
+        return edited(self, old, new)
+
+    monkeypatch.setattr(diff_html._LineMatcher, "edited", counted)
+    n = diff_html.MAX_DIFF_LINES // 2 - 1
+    old = "".join(f"o{i} p\n" for i in range(n))
+    new = "".join(f"n{i}, q\n" for i in range(n))
+    rows = _Rows(diff_html.diff_body([("x", old, new)])).rows
+    assert calls < 2 * n  # not one compare per (removed, added) pair: n * n / 2
+    assert [r["line-num1"] for r in rows if r["line-num1"]] == [str(i + 1) for i in range(n)]
+    assert [r["line-num2"] for r in rows if r["line-num2"]] == [str(i + 1) for i in range(n)]
+
+
 def test_nothing_changed_draws_nothing_and_starts_nothing(monkeypatch):
     def tools():
         raise AssertionError("no browser for an unchanged file")

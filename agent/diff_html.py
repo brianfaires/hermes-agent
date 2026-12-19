@@ -136,7 +136,8 @@ def changed_lines(sections: list[tuple[str, str, str]]) -> tuple[list[str], list
 
 
 def _check_lines(sections: list[tuple[str, str, str]]) -> None:
-    lines = sum(old.count("\n") + new.count("\n") + 2 for _label, old, new in sections if old != new)
+    # Counted as the diff splits them: str.splitlines also breaks on \r, \f, \x1c-\x1e, \x85, \u2028...
+    lines = sum(len(old.splitlines()) + len(new.splitlines()) + 2 for _label, old, new in sections if old != new)
     if lines > MAX_DIFF_LINES:
         raise Unavailable(f"{lines} lines to compare (limit {MAX_DIFF_LINES})")
 
@@ -185,7 +186,8 @@ def _block_rows(old: list[str], new: list[str], block: tuple[int, int, int, int]
     removed: list[str] = []
     added: list[str] = []
     matcher.start_block()
-    for a, b in pair_lines(old[i1:i2], new[j1:j2], matcher.edited, in_step=False):
+    for a, b in pair_lines(old[i1:i2], new[j1:j2], matcher.edited, in_step=False,
+                           give_up=matcher.spent):
         i, j = None if a is None else i1 + a, None if b is None else j1 + b
         if j is None:
             removed += [_row("d2h-del", i + 1, "", "-", _whole_line(old[i])), _no_final_newline(old, new, i, None)]
@@ -210,6 +212,10 @@ class _LineMatcher:
 
     def start_block(self) -> None:
         self._block_left = min(self._page_left, MAX_BLOCK_MATCH_WORK)
+
+    def spent(self) -> bool:
+        """Nothing more to spend on this block: its other lines show as full rows."""
+        return self._block_left <= 0
 
     def _spend(self, units: int) -> bool:
         if units > self._block_left:
