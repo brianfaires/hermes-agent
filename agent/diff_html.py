@@ -304,7 +304,10 @@ class _Chromium:
         data = json.dumps(message).encode() + b"\0"
         while data:
             self._wait(self._write, selectors.EVENT_WRITE)
-            data = data[os.write(self._write, data):]
+            try:
+                data = data[os.write(self._write, data):]
+            except BrokenPipeError:  # it died before reading: its log says why
+                raise Unavailable(f"Chromium exited{self._log_tail()}") from None
         return self._next_id
 
     def _wait(self, fd: int, event: int) -> None:
