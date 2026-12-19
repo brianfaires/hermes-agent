@@ -41,6 +41,40 @@ NOT_REMOTE_WRITES = [
     "git push --push-option main origin feature-x", "git push origin -o main feature-x",
 ]
 
+# An approval ask written to a file with `cat <<'EOF'` quotes the command a person has to run; the body is
+# data, as in the dangerous-command layer, so a cron relay can save it and hand it to its helper.
+_MERGE = "gh pr merge 50 -R o/r --merge --match-head-commit 3c76a44"
+_PATCH = "for r in a b; do gh api -X PATCH \"repos/o/hermes-$r\" -F allow_squash_merge=false; done"
+_ASK = ('{"text":"**Needs you:** run this once.\\n\\n```\\n' + _PATCH.replace('"', '\\"')
+        + '\\n```\\n\\nOr merge: `' + _MERGE + '`"}')
+QUOTED_IN_DATA = [
+    f"cd ~/.hermes && cat > cache/scratch/dec.json <<'EOF'\n{_ASK}\nEOF\n"
+    "python3 -I -B scripts/needs-input-relay.py decision cron --input cache/scratch/dec.json 2>&1 | head -c 2500",
+    f"mkdir -p d; cat > d/ask.md <<\"EOF\"\n{_MERGE}\n{_PATCH}\nEOF",
+    f"cat <<'EOF' | grep -c gh\n{_MERGE}\nEOF",
+]
+# The same commands where something runs them: a shell or interpreter owns the body, a pipe or a process
+# substitution feeds one, the body expands, the written file runs later, or the command follows the body.
+EXECUTED_FROM_A_STRING = [
+    f"bash <<'EOF'\n{_MERGE}\nEOF", f"sh <<EOF\n{_PATCH}\nEOF", f"cat <<'EOF' | sh\n{_MERGE}\nEOF",
+    f"cat <<'EOF' | tee run.sh\n{_PATCH}\nEOF", f"cat <<'EOF' > >(sh)\n{_MERGE}\nEOF", f"cat <<EOF > f\n{_MERGE}\nEOF",
+    f"cat > job.sh <<'EOF'\n{_MERGE}\nEOF\nbash job.sh", f"cat > job.sh <<'EOF'\n{_PATCH}\nEOF\n. job.sh",
+    f"python3 <<'EOF'\nimport os; os.system('{_MERGE}')\nEOF", f"ssh host <<'EOF'\n{_MERGE}\nEOF",
+    f"cat > dec.json <<'EOF'\n{{}}\nEOF\n{_MERGE}", f"cat > dec.json <<'EOF'\n{_ASK}\nEOF\n{_PATCH}",
+]
+
+
+@pytest.mark.parametrize("command", QUOTED_IN_DATA)
+def test_a_command_quoted_in_a_written_heredoc_is_not_a_remote_write(command):
+    from approval.detection.remote_vcs import detect_remote_writes
+    assert detect_remote_writes(command) == []
+
+
+@pytest.mark.parametrize("command", EXECUTED_FROM_A_STRING)
+def test_a_heredoc_that_runs_its_command_is_still_a_remote_write(command):
+    from approval.detection.remote_vcs import detect_remote_writes
+    assert detect_remote_writes(command)
+
 
 @pytest.mark.parametrize("command", REMOTE_WRITES)
 def test_remote_writes_are_detected(command):
@@ -157,6 +191,22 @@ def test_cron_refuses_a_merge_but_pushes_a_feature_branch(monkeypatch):
         merge = check_all_command_guards("gh pr merge 7 --squash", "local")
         assert merge["approved"] is False and "approvals.cron_mode" in merge["message"]
         assert check_all_command_guards("git push origin nightly-notes", "local")["approved"] is True
+    finally:
+        clear_session_vars(tokens)
+
+
+def test_cron_saves_an_ask_that_quotes_a_merge_but_cannot_run_the_merge(monkeypatch):
+    """The needs-input relay writes Brian's ask (which quotes the command he runs) with `cat <<'EOF'`."""
+    for name in ("HERMES_CRON_SESSION", "HERMES_SINGLE_QUERY_SESSION", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK",
+                 "HERMES_INTERACTIVE", "HERMES_SESSION_PLATFORM", "HERMES_YOLO_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
+    monkeypatch.setattr(approval_context, "_get_cron_approval_mode", lambda: "deny")
+    tokens = set_session_vars(cron_session="1")
+    try:
+        assert check_all_command_guards(QUOTED_IN_DATA[0], "local")["approved"] is True
+        for command in (_MERGE, _PATCH, EXECUTED_FROM_A_STRING[0], EXECUTED_FROM_A_STRING[6]):
+            assert check_all_command_guards(command, "local")["approved"] is False, command
     finally:
         clear_session_vars(tokens)
 

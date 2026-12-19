@@ -13,8 +13,11 @@ import importlib
 import re
 
 from approval.detection import parser_budget as _parser_budget
+from approval.detection.fetch_exec import heredoc_scan_sources
 from approval.detection.git_options import _GIT_PUSH_ARGS
-from approval.detection.patterns import _CMDPOS, _RE_FLAGS, _SCAN_INCOMPLETE_DESCRIPTION, _lower_preserving_flags
+from approval.detection.patterns import (
+    _CMDPOS, _RE_FLAGS, _SCAN_INCOMPLETE_DESCRIPTION, _SHELL_NAMES_RE, _lower_preserving_flags,
+)
 from approval.detection.wrappers import hardline_detection_variants
 
 def _legacy_git_anchored_push() -> str:
@@ -111,11 +114,20 @@ def detect_remote_writes(command: str) -> list[str]:
     """Description of every remote repository write in *command*, in rule order; each needs its own
     approval key, so allowlisting the merge does not let `gh pr merge 1 && git push origin main` push.
     Reads the same wrapper-peeled and carried variants as the hardline floor (`timeout 5 gh pr merge`,
-    `sh -c "git push origin main"`); a command too complex to scan to the end counts as a write."""
+    `sh -c "git push origin main"`); a command too complex to scan to the end counts as a write.
+
+    A quoted-delimiter heredoc that only `cat` writes out is data, as in the dangerous-command layer:
+    an approval ask saved to a file may quote the merge a person has to run. The body is read as a
+    command when anything could run it: a shell or interpreter owns it, it is piped past a text
+    filter, its opener line has a substitution, or the string runs the written file later."""
     found: dict[str, None] = {}
     try:
         with _parser_budget.parser_budget(command):
-            for variant in hardline_detection_variants(command):
+            # The data-dropped copy, or the raw command when a dropped body's file runs later. One copy
+            # keeps the scan cost of the raw command: the hardline variants of the data-dropped copy
+            # already include its python/osascript-dropped copy.
+            sources = heredoc_scan_sources(command, _SHELL_NAMES_RE)
+            for variant in hardline_detection_variants(command if command in sources else sources[0]):
                 lowered = _lower_preserving_flags(variant)
                 found.update((description, None) for pattern_re, description in _COMPILED
                              if description not in found and pattern_re.search(lowered))
