@@ -109,8 +109,8 @@ def _inside(path: str, root: str) -> bool:
 def skill_refusal(name: str) -> str:
     return (f"Skill '{name}' is locked by the user, so the agent cannot change it: skill_manage, "
             f"write_file, patch and terminal all refuse. Don't retry or work around it (no copying it "
-            f"under another name); tell the user what you would change. They can unlock it with "
-            f"`hermes curator unlock {name}` or the lock switch in Desktop.")
+            f"under another name); tell the user what you would change; a foreground `skill_manage` "
+            f"edit sends them an approval request.")
 
 
 _PROPOSE = ("To change it, propose the exact edit with skill_manage: in a live session the user is asked "

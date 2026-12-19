@@ -1455,7 +1455,8 @@ class TestLockedGuard:
         for op, res in zip(self._MUTATIONS, results):
             assert res["success"] is False, (op, res)
             assert "locked" in res["error"], (op, res)
-            assert "hermes curator unlock locked-skill" in res["error"], (op, res)
+            assert "approval request" in res["error"], (op, res)
+            assert "curator unlock" not in res["error"], (op, res)
         assert after == before
 
     def test_unlocked_sibling_keeps_learning_and_unlock_lifts_refusal(self, tmp_path, monkeypatch):
