@@ -1,17 +1,24 @@
-"""Draw a file diff the way a GitHub pull request shows it: diff2html's page, screenshotted by
-headless Chromium.
+"""Draw a file diff the way a GitHub pull request shows it, for a phone: a static page, screenshotted
+by headless Chromium.
 
 The locked-skill approval request (``tools.skill_lock_telegram``) sends the PNG, plus the page
-itself when the change is bigger than a glance. Both tools come from pm: ``chromium`` (the browser
-tools' build, through ``hermes_cli.browser_runtime``) and ``diff2html`` (its browser bundle). When
-either is missing, or Chromium fails, :func:`render` raises :class:`Unavailable` and the caller
-draws its own picture (``agent.diff_image``).
+itself when the change is bigger than a glance. :func:`diff_body` builds the rows here, in markup
+that uses diff2html's CSS classes, so diff2html's stylesheet gives them GitHub's look (none of its
+JavaScript runs). A small edit is one row, the old words struck out and the new ones marked beside
+them; lines added, removed or rewritten are full rows. The pairing and word matching are the drawn
+picture's (``agent.diff_image``), stricter about prose that only shares its spaces, and nothing is
+cut short. A change that would draw nothing (trailing spaces,
+``\\r``, a control character, the final newline) gets a visible mark.
+
+Both tools come from pm: ``chromium`` (the browser tools' build, through
+``hermes_cli.browser_runtime``) and ``diff2html``. When either is missing, or Chromium fails,
+:func:`render` raises :class:`Unavailable` and the caller draws its own picture
+(``agent.diff_image``).
 
 One throwaway Chromium per call, driven over ``--remote-debugging-pipe`` (no port, nothing another
-local process can attach to), in a fresh profile and a minimal environment (no Hermes secrets).
-diff2html runs once, in a blank page, to turn the unified diff into HTML; that HTML becomes a
-static page (stylesheet inline, no script), which Chromium loads with JavaScript off and
-screenshots. The page sent with the picture is the page the picture shows.
+local process can attach to), in a fresh profile and a minimal environment (no Hermes secrets). It
+loads the page (stylesheet inline, no script) with JavaScript off and screenshots it. The page sent
+with the picture is the page the picture shows.
 """
 
 from __future__ import annotations
@@ -23,14 +30,19 @@ import itertools
 import json
 import math
 import os
+import re
 import selectors
 import signal
 import sys
 import tempfile
 import time
+import unicodedata
+from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent.diff_image import PAIR_THRESHOLD, Seg, inline_segments, pair_lines, similarity, tokens
 from hermes_constants import socket_safe_tmpdir
 
 # CSS px: about a phone's width, so a picture shown full width in a chat reads at the page's own
@@ -39,7 +51,7 @@ VIEWPORT_WIDTH = 480
 SCALE = 2.25
 MAX_HEIGHT = 16_000         # px at SCALE; past this a phone picture is unreadable
 MAX_PNG_BYTES = 10_000_000  # Telegram's photo upload limit
-MAX_DIFF_CHARS = 400_000    # unified diff text handed to the page
+MAX_DIFF_CHARS = 400_000    # the change as unified diff text
 # Lines compared, old + new, every section. difflib's matcher grows faster than quadratically on
 # lines that repeat just under its junk threshold: 4,000 is under half a second at worst, 10,000
 # over half a minute.
@@ -47,16 +59,18 @@ MAX_DIFF_LINES = 4_000
 TIMEOUT_S = 30.0
 CONTEXT = 1                 # unchanged lines around a change: long prose lines are tall on a phone
 
-_DIFF2HTML_CONFIG = {"drawFileList": False, "matching": "lines", "diffStyle": "word",
-                     "outputFormat": "line-by-line", "colorScheme": "light"}
+# Work spent telling edited lines from rewritten ones, whole page and one block (_LineMatcher's
+# units, about 0.3 µs each). Past it the lines still show, as full rows.
+MAX_MATCH_WORK = 6_000_000
+MAX_BLOCK_MATCH_WORK = 2_000_000
 
-# GitHub's light colours (diff2html marks a paired deletion yellow), then the layout. diff2html
-# lays a line out for a desktop: one unwrapped row with a horizontal scrollbar. On a
-# phone-width picture every changed character must be visible, so the code wraps (its own spaces
-# kept, the template's whitespace between spans collapsed), word highlights wrap with it, and the
-# two line-number columns shrink to fit beside it.
+# GitHub's light colours, then the layout. diff2html lays a line out for a desktop: one unwrapped
+# row with a horizontal scrollbar, and no strikethrough. On a phone-width picture every changed
+# character must be visible, so the code wraps (its own spaces kept), word highlights wrap with it,
+# and the two line-number columns shrink to fit beside it. `.mark` is a stand-in for a character
+# that draws nothing (inline-block: a strike line would cover it).
 _PAGE_CSS = """
-:root{--d2h-del-bg-color:#ffebe9;--d2h-ins-bg-color:#e6ffec;--d2h-change-del-color:#ffebe9;--d2h-change-ins-color:#e6ffec;--d2h-del-highlight-bg-color:#ffc1c0;--d2h-ins-highlight-bg-color:#abf2bc;--d2h-del-border-color:#ffc1c0;--d2h-ins-border-color:#abf2bc}
+:root{--d2h-del-bg-color:#ffebe9;--d2h-ins-bg-color:#e6ffec;--d2h-del-highlight-bg-color:#ffc1c0;--d2h-ins-highlight-bg-color:#abf2bc;--d2h-del-border-color:#ffc1c0;--d2h-ins-border-color:#abf2bc}
 html,body{margin:0;background:#fff}
 body{padding:10px 8px;font-family:-apple-system,"Segoe UI","DejaVu Sans",Helvetica,Arial,sans-serif;color:#1f2328}
 .title{font-weight:600;font-size:15px;margin:2px 2px 10px;overflow-wrap:anywhere}
@@ -69,9 +83,12 @@ body{padding:10px 8px;font-family:-apple-system,"Segoe UI","DejaVu Sans",Helveti
 .d2h-code-linenumber{width:6em;font-size:11px}
 .d2h-code-linenumber .line-num1,.d2h-code-linenumber .line-num2{width:2.8em;padding:0 .2em}
 .d2h-code-line{display:block;width:auto;padding:1px 6px 1px 6.8em;white-space:normal}
-.d2h-code-line-prefix{white-space:pre}
+.d2h-code-line-prefix{white-space:pre;padding-right:.35em}
 .d2h-code-line-ctn{display:inline;width:auto;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
-.d2h-code-line del,.d2h-code-line ins{display:inline;margin-top:0}
+.d2h-code-line del,.d2h-code-line ins{display:inline;margin-top:0;padding:0 1px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.d2h-code-line del{text-decoration:line-through;text-decoration-color:#cf222e}
+.d2h-code-line ins{text-decoration:none}
+.mark{display:inline-block;color:#0550ae}
 .footer{margin:6px 2px 0;font:12px "DejaVu Sans Mono",monospace;color:#59636e}
 """
 
@@ -104,7 +121,7 @@ def unified_diff(sections: list[tuple[str, str, str]], context: int = CONTEXT) -
 
 def changed_lines(sections: list[tuple[str, str, str]]) -> tuple[list[str], list[str]]:
     """``(removed lines, added lines)``, every section: the ``-`` and ``+`` rows of the diff the
-    page draws (difflib's own matcher, whose junk heuristic keeps repetitive text cheap)."""
+    page draws, so a line edited in place counts as one of each (difflib's own matcher, whose junk heuristic keeps repetitive text cheap)."""
     _check_lines(sections)
     removed: list[str] = []
     added: list[str] = []
@@ -130,8 +147,179 @@ def line_counts(sections: list[tuple[str, str, str]]) -> tuple[int, int]:
     return len(added), len(removed)
 
 
-def _tools() -> tuple[str, str, str]:
-    """``(chromium executable, diff2html bundle source, stylesheet)``; raises Unavailable."""
+def diff_body(sections: list[tuple[str, str, str]], context: int = CONTEXT) -> str:
+    """The page's body for ``(label, old, new)`` sections: one file block per changed section, every
+    changed line in full with *context* unchanged lines around it."""
+    _check_lines(sections)
+    matcher = _LineMatcher()
+    files = "".join(
+        f'<div class="d2h-file-wrapper"><div class="d2h-file-header"><span class="d2h-file-name-wrapper">'
+        f'<span class="d2h-file-name">{_visible(label)}</span></span></div>'
+        f'<div class="d2h-file-diff"><table class="d2h-diff-table"><tbody class="d2h-diff-tbody">'
+        f'{"".join(_file_rows(old.splitlines(True), new.splitlines(True), context, matcher))}'
+        f"</tbody></table></div></div>"
+        for label, old, new in sections if old != new)
+    return f'<div class="d2h-wrapper">{files}</div>'
+
+
+def _file_rows(old: list[str], new: list[str], context: int, matcher: _LineMatcher) -> Iterator[str]:
+    end = None  # the old line the previous hunk stopped at
+    for group in difflib.SequenceMatcher(None, old, new).get_grouped_opcodes(context):  # as changed_lines compares
+        if end is not None:
+            hidden = group[0][1] - end
+            yield _row("d2h-info", "", "", "", f"⋯ {hidden} unchanged line{'' if hidden == 1 else 's'}")
+        end = group[-1][2]
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                for i, j in zip(range(i1, i2), range(j1, j2)):
+                    yield _row("d2h-cntx", i + 1, j + 1, " ", _visible(new[j].removesuffix("\n")))
+                    yield _no_final_newline(old, new, i, j)
+            else:
+                yield from _block_rows(old, new, (i1, i2, j1, j2), matcher)
+
+
+def _block_rows(old: list[str], new: list[str], block: tuple[int, int, int, int],
+                matcher: _LineMatcher) -> Iterator[str]:
+    """A changed block: an edited line as one row; between those, removed rows, then added ones."""
+    i1, i2, j1, j2 = block
+    removed: list[str] = []
+    added: list[str] = []
+    matcher.start_block()
+    for a, b in pair_lines(old[i1:i2], new[j1:j2], matcher.edited, in_step=False):
+        i, j = None if a is None else i1 + a, None if b is None else j1 + b
+        if j is None:
+            removed += [_row("d2h-del", i + 1, "", "-", _whole_line(old[i])), _no_final_newline(old, new, i, None)]
+        elif i is None:
+            added += [_row("d2h-ins", "", j + 1, "+", _whole_line(new[j])), _no_final_newline(old, new, None, j)]
+        else:
+            yield from removed + added
+            removed, added = [], []
+            yield _row("d2h-change", i + 1, j + 1, "±", _edited_line(old[i], new[j]))
+            yield _no_final_newline(old, new, i, j)
+    yield from removed + added
+
+
+class _LineMatcher:
+    """Tells an edited line from a rewritten one: alike enough for the drawn picture's pairing, and
+    in its words alone. The picture counts spaces and the newline as matches, so there two lines of
+    prose with no word in common can pass as one edited line. A replaced one-word line is an edit."""
+
+    def __init__(self):
+        self._page_left, self._block_left = MAX_MATCH_WORK, 0
+        self._parsed: dict[str, tuple[int, list[str], Counter[str]]] = {}
+
+    def start_block(self) -> None:
+        self._block_left = min(self._page_left, MAX_BLOCK_MATCH_WORK)
+
+    def _spend(self, units: int) -> bool:
+        if units > self._block_left:
+            return False
+        self._block_left -= units
+        self._page_left -= units
+        return True
+
+    def _parse(self, line: str) -> tuple[int, list[str], Counter[str]]:
+        if line not in self._parsed:
+            found = tokens(line)
+            words = [token for token in found if not token.isspace()]
+            self._parsed[line] = len(found), words, Counter(words)
+        return self._parsed[line]
+
+    def edited(self, old: str, new: str) -> bool:
+        if self._block_left <= 0:
+            return False
+        old_size, old_words, old_counts = self._parse(old)
+        new_size, new_words, new_counts = self._parse(new)
+        if not len(old_words) == len(new_words) == 1:
+            total = len(old_words) + len(new_words)
+            if not self._spend(20 + total):
+                self._block_left = 0  # nothing more fits: the rest of a big block costs one test a pair
+                return False
+            # Words in common in any order: no alignment can match more, and most lines stop here.
+            if 2 * (old_counts & new_counts).total() < PAIR_THRESHOLD * total:
+                return False
+        if not self._spend(200 + old_size * new_size):
+            return False
+        return (similarity(old, new) >= PAIR_THRESHOLD
+                and (len(old_words) == len(new_words) == 1
+                     or difflib.SequenceMatcher(None, old_words, new_words, autojunk=False).ratio() >= PAIR_THRESHOLD))
+
+
+def _edited_line(old: str, new: str) -> str:
+    """One line, its edit marked in place."""
+    segs = inline_segments(old.removesuffix("\n"), new.removesuffix("\n"), None)
+    if old.endswith("\n") != new.endswith("\n"):
+        segs.append(Seg("\n", "del" if old.endswith("\n") else "add"))
+    out = []
+    for n, seg in enumerate(segs):
+        if seg.kind == "same":
+            out.append(_visible(seg.text))
+            continue
+        tag = "del" if seg.kind == "del" else "ins"
+        line_ends = all(later.kind not in ("same", seg.kind) for later in segs[n + 1:])
+        out.append(f"<{tag}>{_changed_text(seg.text, line_ends)}</{tag}>")
+    return "".join(out)
+
+
+def _whole_line(line: str) -> str:
+    return _changed_text(line.removesuffix("\n"), True)
+
+
+def _changed_text(text: str, line_ends: bool) -> str:
+    """Changed text as HTML, with what would draw nothing made visible: tabs, spaces with no word
+    beside them or at the end of the line, and a run of nothing but combining characters."""
+    if text and all(unicodedata.category(ch)[0] == "M" for ch in text):
+        return "".join(_mark(f"U+{ord(ch):04X}") for ch in text)
+    shown = len(text.rstrip()) if line_ends or text.isspace() else len(text)
+    return (_visible(text[:shown]).replace("\t", f"{_mark('→')}\t")
+            + "".join(_SPACE_MARKS.get(ch) or _visible(ch) for ch in text[shown:]))
+
+
+def _visible(text: str) -> str:
+    """*text* as HTML, a character that draws nothing or redirects text as a mark: ␍ for a control
+    character, else its code point."""
+    return _NOT_ASCII_TEXT.sub(_visible_character, html.escape(text))
+
+
+def _visible_character(match: re.Match[str]) -> str:
+    ch = match.group()
+    if ch < " ":
+        return _mark(chr(0x2400 + ord(ch)))
+    if ch == "\x7f":
+        return _mark("␡")
+    if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zs", "Zl", "Zp"):
+        return _mark(f"U+{ord(ch):04X}")
+    return ch
+
+
+def _mark(text: str) -> str:
+    return f'<span class="mark">{text}</span>'
+
+
+_NOT_ASCII_TEXT = re.compile(r"[^\t\x20-\x7e]")
+_SPACE_MARKS = {" ": _mark("·"), "\t": f"{_mark('→')}\t", "\n": _mark("↵")}
+
+
+def _no_final_newline(old: list[str], new: list[str], i: int | None, j: int | None) -> str:
+    """git's marker row after old line *i* / new line *j* when it ends its file without a newline,
+    coloured for the side that lacks it; "" otherwise."""
+    before = i is not None and i == len(old) - 1 and not old[i].endswith("\n")
+    after = j is not None and j == len(new) - 1 and not new[j].endswith("\n")
+    if not before and not after:
+        return ""
+    cls = "d2h-cntx" if before and after else "d2h-del" if before else "d2h-ins"
+    return _row(cls, "", "", "\\", "No newline at end of file")
+
+
+def _row(cls: str, old_number: int | str, new_number: int | str, prefix: str, content: str) -> str:
+    return (f'<tr><td class="d2h-code-linenumber {cls}"><div class="line-num1">{old_number}</div>'
+            f'<div class="line-num2">{new_number}</div></td><td class="{cls}"><div class="d2h-code-line">'
+            f'<span class="d2h-code-line-prefix">{prefix}</span>'
+            f'<span class="d2h-code-line-ctn">{content or "<br>"}</span></div></td></tr>')
+
+
+def _tools() -> tuple[str, str]:
+    """``(chromium executable, diff2html's stylesheet)``; raises Unavailable."""
     if sys.platform == "win32":
         raise Unavailable("--remote-debugging-pipe needs inherited fds 3 and 4: not on Windows")
     import pm
@@ -146,21 +334,20 @@ def _tools() -> tuple[str, str, str]:
     from pm.browser_packages import Diff2html
 
     try:
-        bundle = (installed.path / Diff2html.BUNDLE).read_text(encoding="utf-8-sig")
         css = (installed.path / Diff2html.STYLESHEET).read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise Unavailable(f"diff2html is damaged: {exc}") from exc
-    return exe, bundle, css
+    return exe, css
 
 
-def _page(title: str, fragment: str, footer: str, css: str) -> str:
+def _page(title: str, body: str, footer: str, css: str) -> str:
     head = f'<div class="title">{html.escape(title)}</div>' if title else ""
     # The page loads nothing and runs nothing, in Chromium or wherever it is opened later.
     return ('<!doctype html><html><head><meta charset="utf-8">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f"<title>{html.escape(title or 'diff')}</title><style>{css}</style><style>{_PAGE_CSS}</style>"
-            f'</head><body>{head}{fragment}<div class="footer">{html.escape(footer)}</div></body></html>')
+            f'</head><body>{head}{body}<div class="footer">{html.escape(footer)}</div></body></html>')
 
 
 def render(sections: list[tuple[str, str, str]], *, title: str = "", footer: str = "",
@@ -172,14 +359,10 @@ def render(sections: list[tuple[str, str, str]], *, title: str = "", footer: str
         return None
     if len(diff) > MAX_DIFF_CHARS:
         raise Unavailable(f"the diff is {len(diff)} characters (limit {MAX_DIFF_CHARS})")
-    exe, bundle, css = _tools()
+    exe, css = _tools()
+    page = _page(title, diff_body(sections, context), footer, css)
     with tempfile.TemporaryDirectory(prefix="hermes-diff-html-") as tmp:
         with _Chromium(exe, Path(tmp)) as browser:
-            fragment = browser.evaluate(
-                f"{bundle};\nDiff2Html.html({json.dumps(diff)}, {json.dumps(_DIFF2HTML_CONFIG)})")
-            if not isinstance(fragment, str) or "d2h-file-wrapper" not in fragment:
-                raise Unavailable("diff2html returned no diff")
-            page = _page(title, fragment, footer, css)
             path = Path(tmp) / "diff.html"
             path.write_text(page, encoding="utf-8")
             png, height = browser.screenshot(path.as_uri())
@@ -368,12 +551,6 @@ class _Chromium:
             if message.get("method") == method and message.get("sessionId") == self._session:
                 return message
         raise AssertionError("unreachable")
-
-    def evaluate(self, expression: str):
-        result = self._call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, session=True)
-        if "exceptionDetails" in result:
-            raise Unavailable(f"diff2html failed: {result['exceptionDetails'].get('text', '')}")
-        return result.get("result", {}).get("value")
 
     def screenshot(self, url: str) -> tuple[bytes | None, int]:
         """The page at *url*, script off, as a PNG as tall as its content: ``(png, height)``, or
