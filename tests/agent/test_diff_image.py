@@ -1,6 +1,7 @@
 """Diff pictures for approval requests (``agent.diff_image``, fork card t_94c60fed)."""
 
 import os
+from itertools import pairwise
 
 import pytest
 
@@ -43,3 +44,25 @@ def test_no_change_renders_nothing_and_rows_are_capped():
 def test_several_files_render_in_one_picture():
     both = render_png([("a/SKILL.md", OLD, NEW), ("b/notes.md", "x\n", "y\n")], title="ang · a, b")
     assert both is not None and both.png.startswith(b"\x89PNG") and (both.changed, both.added) == (2, 1)
+
+
+def test_bold_title_and_header_text_never_overlaps(monkeypatch):
+    """Bold runs are laid out in the bold font they are drawn in (a regular-font layout drew
+    ``probe/SKILL.md`` with the ``/`` over the ``e``)."""
+    from PIL import ImageDraw
+
+    drawn = []
+    real_text = ImageDraw.ImageDraw.text
+
+    def spy(self, xy, text, *args, font=None, **kwargs):
+        drawn.append((xy, text, font))
+        return real_text(self, xy, text, *args, font=font, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy)
+    title = "ang · t94-lock-probe/SKILL.md, other-skill/references/notes.md"
+    assert render_png([("t94-lock-probe/SKILL.md", OLD, NEW), ("b/notes.md", "x\n", "y\n")], title=title)
+    bold = [(xy, text, font) for xy, text, font in drawn if font is not None and "Bold" in font.path]
+    assert len({xy[1] for xy, _t, _f in bold}) >= 3  # the title and both file headers
+    for (xy, text, font), (nxy, _ntext, _nfont) in pairwise(bold):
+        if nxy[1] == xy[1]:
+            assert nxy[0] >= xy[0] + font.getlength(text) - 0.5, (text, xy, nxy)
