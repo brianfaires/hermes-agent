@@ -61,7 +61,8 @@ async def handle(adapter: Any, query: Any, data: str, cb: dict[str, Any], unauth
     user_name = getattr(user, "full_name", None) or getattr(user, "first_name", None)
     source = adapter.build_source(chat_id=str(chat.id), chat_type="dm", user_id=str(user.id), user_name=user_name,
                                   thread_id=thread_id, message_id=str(message.message_id), is_bot=False)
-    logger.info("[%s] locked-skill request button: %s by user %s", adapter.name, command.split()[1], user.id)
+    logger.info("[%s] locked-skill request button: %s on message %s by user %s", adapter.name, command.split()[1],
+                message.message_id, user.id)
     await adapter.handle_message(MessageEvent(
         text=command, message_type=MessageType.COMMAND, source=source, message_id=str(message.message_id),
         user_id=source.user_id, user_name=user_name))

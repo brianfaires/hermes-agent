@@ -210,6 +210,8 @@ def _send_page(sender, pconfig, home, page: Path, pid: str) -> None:
     if not (isinstance(result, dict) and result.get("success")):
         logger.warning("locked skill approval: the diff page for %s not delivered: %s", pid,
                        (result or {}).get("error") if isinstance(result, dict) else result)
+        return
+    logger.info("locked skill approval: diff page for %s sent as message %s", pid, result.get("message_id"))
 
 
 def _private_chat(chat_id: object) -> bool:
@@ -252,5 +254,6 @@ def request_on_telegram(record: dict, locked: list[str], gist: str) -> Optional[
         logger.warning("locked skill approval: Telegram request for %s not delivered: %s", record.get("id"),
                        (result or {}).get("error") if isinstance(result, dict) else result)
         return None
-    logger.info("locked skill approval: request for %s (%s) sent to Telegram", pid, ", ".join(locked))
+    logger.info("locked skill approval: request for %s (%s) sent to Telegram as message %s", pid, ", ".join(locked),
+                result.get("message_id"))
     return str(home.chat_id)
