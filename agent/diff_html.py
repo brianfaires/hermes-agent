@@ -31,6 +31,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from hermes_constants import socket_safe_tmpdir
+
 # CSS px: about a phone's width, so a picture shown full width in a chat reads at the page's own
 # 13 px. Rendered at 2.25x: 1080 px wide, the size Telegram keeps for a photo.
 VIEWPORT_WIDTH = 480
@@ -222,7 +224,9 @@ class _Chromium:
                 "--disable-component-update", "--disable-default-apps", "--disable-features=Translate",
                 "--password-store=basic", "--use-mock-keychain",
                 *(CHROMIUM_SANDBOX_BYPASS_ARGS if needs_chromium_sandbox_bypass() else ()), "about:blank"]
-        env = {"HOME": str(self._tmp), "TMPDIR": str(self._tmp), "XDG_CONFIG_HOME": str(self._tmp / "config"),
+        # Chromium binds TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket at start and dies when
+        # that passes the AF_UNIX path cap, as it does under a profile's deep scratch dir.
+        env = {"HOME": str(self._tmp), "TMPDIR": socket_safe_tmpdir(), "XDG_CONFIG_HOME": str(self._tmp / "config"),
                "XDG_CACHE_HOME": str(self._tmp / "cache"), "PATH": os.defpath, "LANG": "C.UTF-8"}
         fds: dict[str, int] = {}  # every fd opened here; the child's ends close once it holds them
         try:
@@ -330,9 +334,12 @@ class _Chromium:
 
     def _log_tail(self) -> str:
         try:
-            tail = (self._tmp / "chromium.log").read_text(encoding="utf-8-sig", errors="replace").strip()[-300:]
+            log = (self._tmp / "chromium.log").read_text(encoding="utf-8-sig", errors="replace").strip()
         except OSError:
             return ""
+        # A fatal error names its cause on one line; the stack trace after it says nothing.
+        fatal = [line for line in log.splitlines() if ":FATAL:" in line]
+        tail = (fatal[-1] if fatal else log)[-300:]
         return f": {tail}" if tail else ""
 
     def _call(self, method: str, params: dict | None = None, *, session: bool = False) -> dict:

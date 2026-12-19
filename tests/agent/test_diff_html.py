@@ -10,6 +10,7 @@ import base64
 import io
 import os
 import sys
+import tempfile
 import time
 
 import pytest
@@ -78,9 +79,25 @@ def test_an_oversized_diff_is_unavailable_before_any_browser(monkeypatch):
 # A stand-in Chromium: answers the CDP calls diff_html makes, in the mode its file names.
 
 _FAKE = """#!{python}
-import base64, json, os, sys
+import base64, json, os, socket, sys, tempfile
 MODE, PNG = {mode!r}, base64.b64decode({png!r})
 buf = b""
+
+if MODE == "fatal":  # how Chromium dies: the cause on one line, then a long stack trace
+    sys.stderr.write("[9:9:1219/054933.413467:FATAL:chrome/browser/x.cc:315] the cause\\n")
+    sys.stderr.write("".join(f"#{{i}} 0x{{i:012x}} (chrome+0x{{i:x}})\\n" for i in range(40)))
+    sys.exit(1)
+# Chromium's process singleton: a socket in a fresh dir under TMPDIR, or a fatal exit.
+singleton = tempfile.mkdtemp(prefix="org.chromium.Chromium.", dir=os.environ["TMPDIR"])
+try:
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(os.path.join(singleton, "SingletonSocket"))
+    os.unlink(os.path.join(singleton, "SingletonSocket"))
+except OSError:
+    sys.stderr.write(f"[9:9:FATAL:process_singleton_posix.cc:315] Socket path too long: {{singleton}}\\n")
+    sys.exit(1)
+finally:
+    os.rmdir(singleton)
 
 def send(msg):
     os.write(4, json.dumps(msg).encode() + b"\\0")
@@ -188,6 +205,26 @@ def test_a_page_that_failed_is_never_pictured(browser, mode, why):
         diff_html.render([("x/SKILL.md", OLD, NEW)])
     assert time.monotonic() - started < diff_html.TIMEOUT_S / 2  # at once, not at the deadline
     assert all(_gone(pid) for pid in spawned)
+
+
+@pytest.mark.platforms("posix")
+def test_a_deep_temp_dir_still_starts_the_browser(browser, tmp_path, monkeypatch):
+    """A profile's scratch dir can be too deep for Chromium's singleton socket (AF_UNIX path cap)."""
+    deep = tmp_path / ("scratch-" + "d" * 80)
+    deep.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(deep))
+    make, _spawned = browser
+    make("ok")
+    page = diff_html.render([("x/SKILL.md", OLD, NEW)])
+    assert page.png == _png(1000)
+
+
+@pytest.mark.platforms("posix")
+def test_a_browser_that_dies_says_why(browser):
+    make, _spawned = browser
+    make("fatal")
+    with pytest.raises(diff_html.Unavailable, match=r"Chromium exited: .*FATAL.* the cause$"):
+        diff_html.render([("x/SKILL.md", OLD, NEW)])
 
 
 @pytest.mark.platforms("linux")  # /proc tells a reaped helper from a zombie one
