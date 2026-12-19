@@ -317,7 +317,7 @@ def board(tmp_path, monkeypatch):
 
 def _spawns(monkeypatch) -> list[tuple]:
     calls: list[tuple] = []
-    monkeypatch.setattr(lane, "_spawn", lambda *args: calls.append(args))
+    monkeypatch.setattr(lane, "_spawn", lambda *args: calls.append(args) or "as user service x.service")
     return calls
 
 
@@ -508,6 +508,65 @@ def test_an_unwritable_record_never_closes_the_processs_shared_log_handlers(boar
     finally:
         hermes_constants_scratch.logger.removeHandler(watch)
     assert calls and not _Watch.closed
+
+
+def _named_profile_worker(board, monkeypatch) -> Path:
+    """This process as a managed worker of profile ``ang``: its config readers serve a frozen
+    snapshot of ``ang``'s config and refuse every other home's, the data root's included."""
+    from agent import safe_worker_policy
+
+    profile_home = _opted_in_assignee(board, monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: board / "hermes")
+    monkeypatch.setattr(safe_worker_policy, "worker_config_snapshot", dict)
+    return profile_home
+
+
+def test_a_named_profile_worker_hands_the_opt_in_to_the_pass(board, monkeypatch):
+    """Every named-profile completion started no pass: the worker could not read the data root's
+    opt-in (``a managed worker cannot access config for another profile``). The pass reads it."""
+    profile_home = _named_profile_worker(board, monkeypatch)
+    calls = _spawns(monkeypatch)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished", assignee="ang")
+        (profile_home / "cache" / "scratch" / f"{tid}-base").mkdir()
+        assert kb.complete_task(conn, tid, summary="done")
+    assert calls == [(tid, str(profile_home / "cache" / "scratch"), str(board / "hermes" / "installs"), True)]
+    record = (profile_home / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert (f"lane close {tid}: pass requested as user service x.service, which reads the data root's "
+            f"opt-in and orphan rules (by pid {os.getpid()})") in record
+    assert "could not start" not in record
+
+
+def test_a_named_profile_worker_starts_no_pass_only_when_nothing_can_be_left(board, monkeypatch):
+    _named_profile_worker(board, monkeypatch)
+    calls = _spawns(monkeypatch)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished", assignee="ang")
+        assert kb.complete_task(conn, tid, summary="done")
+    assert calls == []
+    # Any install state may be an orphan by the data root's rules, which only the pass can read.
+    _state(board / "hermes" / "installs", "aaaa", board / "hermes" / "cache" / "scratch" / "gone")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished", assignee="ang")
+        assert kb.complete_task(conn, tid, summary="done")
+    assert calls == [(tid, str(board / "hermes" / "profiles" / "ang" / "cache" / "scratch"),
+                      str(board / "hermes" / "installs"), True)]
+
+
+@pytest.mark.parametrize("opted_in", [True, False])
+def test_a_pass_handed_the_opt_in_reads_it_before_taking_anything(tmp_path, opted_in):
+    root = tmp_path / "hermes"
+    scratch = root / "profiles" / "ang" / "cache" / "scratch"
+    entry = scratch / f"{TASK}-base"
+    entry.mkdir(parents=True)
+    if opted_in:
+        (root / "config.yaml").write_text("worktrees:\n  lane_close_cleanup: true\n", encoding="utf-8")
+    lane.run(TASK, str(scratch), str(root / "installs"), "decide")
+    record = (root / "profiles" / "ang" / "logs" / "scratch-prune.log").read_text(encoding="utf-8")
+    assert entry.exists() is not opted_in
+    assert (f"lane close {TASK}: removed" in record) is opted_in
+    assert (f"lane close {TASK}: off ({root} has no worktrees.lane_close_cleanup)" in record) is not opted_in
 
 
 def test_the_pass_finds_this_checkout_from_slash_whatever_this_processs_path_says(monkeypatch, tmp_path):
