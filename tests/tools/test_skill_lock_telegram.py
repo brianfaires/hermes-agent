@@ -5,6 +5,10 @@ channel configured in its env; only the plugin's standalone sender is replaced, 
 what would be sent. Every staged write to a locked skill sends one request (diff picture + Approve /
 Reject buttons carrying the exact ``/skills approve <id> <hash>``), from a Kanban worker or an
 attended session alike, and nothing applies until that command runs.
+
+The diff2html picture needs pm's Chromium and diff2html: these tests replace ``diff_html.render``
+(unavailable by default, so the Pillow picture stands in; a stub page where the diff2html route is
+under test). ``tests/agent/test_diff_html.py`` covers the renderer itself.
 """
 
 import hashlib
@@ -15,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent import diff_html
 from approval import write_approval as wa
 from hermes_cli.write_approval_commands import handle_pending_subcommand, record_hash
 from tools import skill_usage
@@ -32,6 +37,15 @@ Step 1: Do the thing quickly and carefully.
 """
 PATCH = dict(action="patch", old_string="Do the thing", new_string="Do the new thing")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _no_chromium(*_args, **_kwargs):
+    raise diff_html.Unavailable("no Chromium in this test")
+
+
+@pytest.fixture(autouse=True)
+def _pillow_picture(monkeypatch):
+    monkeypatch.setattr(diff_html, "render", _no_chromium)
 
 
 @pytest.fixture
@@ -63,7 +77,8 @@ class _Telegram:
         media = Path(path).read_bytes()  # the picture only lives for the duration of the send
         self.sent.append({"chat_id": chat_id, "caption": message, "media": media, "path": path,
                           "buttons": buttons, "as_document": kw.get("force_document")})
-        return self.result
+        # the request gets the configured result; a page sent after it always lands
+        return self.result if len(self.sent) == 1 else {"success": True, "message_id": str(77 + len(self.sent))}
 
 
 @contextmanager
@@ -303,11 +318,11 @@ def test_a_change_the_font_cannot_draw_or_that_draws_too_tall_goes_as_text(tmp_p
     from tools import skill_lock_telegram as slt
     rec = {"id": "deadbeef"}
     cjk = [("x/SKILL.md", "Step one.\n", "Step 中文 one.\n")]
-    path, as_document = slt._write_media(rec, cjk, "ang", ["x"], tmp_path)
-    assert path.suffix == ".txt" and as_document and "+Step 中文 one." in path.read_text()
+    path, as_document, page = slt._write_media(rec, cjk, "ang", ["x"], tmp_path)
+    assert path.suffix == ".txt" and as_document and page is None and "+Step 中文 one." in path.read_text()
     tall = [("x/SKILL.md", "", "".join(f"line {i}\n" for i in range(100)))]
     with patch.object(slt, "_PICTURE_MAX_HEIGHT", 1000):
-        path, as_document = slt._write_media(rec, tall, "ang", ["x"], tmp_path)
+        path, as_document, page = slt._write_media(rec, tall, "ang", ["x"], tmp_path)
     assert path.suffix == ".txt" and as_document and "+line 99\n" in path.read_text()
 
 
@@ -396,3 +411,121 @@ def test_an_op_that_raises_mid_batch_rolls_the_earlier_ops_back(home):
     assert res["success"] is False and "ValueError" in res["error"] and calls == ["patch", "write_file"]
     assert (home / "locked-skill" / "SKILL.md").read_bytes() == before
     assert not (home / "locked-skill" / "references" / "ok.md").exists()
+
+
+# The diff2html route (agent.diff_html): the picture GitHub would show, and its page for a big change.
+
+def _png(height: int) -> bytes:
+    import io
+
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (1080, height), "white").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _Pages:
+    """Stands in for ``diff_html.render``: what it was asked to draw, and the page it returns."""
+
+    def __init__(self, png_height=900, html="<!doctype html><html>the page</html>"):
+        self.calls, self.png_height, self.html = [], png_height, html
+
+    def __call__(self, changes, *, title="", footer=""):
+        self.calls.append({"changes": changes, "title": title, "footer": footer})
+        png = _png(self.png_height) if self.png_height else None
+        return diff_html.DiffPage(self.html, png, self.png_height)
+
+
+def _lines(n: int) -> str:
+    return "".join(f"Line {i} of the new reference.\n" for i in range(n))
+
+
+def test_a_small_change_sends_the_diff2html_picture_alone_with_the_hash_bound_buttons(home, monkeypatch):
+    pages = _Pages()
+    monkeypatch.setattr(diff_html, "render", pages)
+    res, sent = _requested(monkeypatch, **PATCH)                       # 1 added + 1 removed
+    (request,) = sent
+    rec = wa.get_pending(wa.SKILLS, res["pending_id"])
+    pid, digest = rec["id"], record_hash(rec)
+    assert request["media"] == _png(900) and request["as_document"] is False
+    assert [data for _label, data in request["buttons"][0]] == [f"sk:a:{pid}:{digest}", f"sk:r:{pid}"]
+    (call,) = pages.calls
+    assert call["changes"] == wa.skill_pending_file_changes(rec) and call["footer"] == "1 added · 1 removed"
+    assert "Approved 1" in handle_pending_subcommand(wa.SKILLS, ["approve", pid, digest])
+    assert "Do the new thing quickly" in _text(home)
+
+
+def test_a_change_over_ten_lines_also_sends_the_page_after_the_request(home, monkeypatch):
+    monkeypatch.setattr(diff_html, "render", _Pages())
+    res, (request, page) = _requested(monkeypatch, action="write_file", file_path="references/new.md",
+                                      file_content=_lines(11))
+    assert res["approval_requested"] == "telegram" and request["media"] == _png(900) and request["buttons"]
+    assert page["path"].endswith(".html") and page["media"] == b"<!doctype html><html>the page</html>"
+    assert page["as_document"] is True and page["buttons"] is None and res["pending_id"] in page["caption"]
+
+
+def test_ten_changed_lines_send_no_page(home, monkeypatch):
+    monkeypatch.setattr(diff_html, "render", _Pages())
+    _res, sent = _requested(monkeypatch, action="write_file", file_path="references/new.md", file_content=_lines(10))
+    assert [s["path"].rsplit(".", 1)[-1] for s in sent] == ["png"]
+
+
+def test_a_tall_diff2html_picture_goes_as_a_document(home, monkeypatch):
+    monkeypatch.setattr(diff_html, "render", _Pages(png_height=3000))
+    _res, (request, _page) = _requested(monkeypatch, action="write_file", file_path="references/new.md",
+                                        file_content=_lines(40))
+    assert request["media"] == _png(3000) and request["as_document"] is True
+
+
+def test_a_page_too_tall_to_picture_falls_back_to_the_drawn_one_and_still_sends_the_page(home, monkeypatch):
+    monkeypatch.setattr(diff_html, "render", _Pages(png_height=0))
+    _res, (request, page) = _requested(monkeypatch, action="write_file", file_path="references/new.md",
+                                       file_content=_lines(12))
+    assert request["media"].startswith(PNG_MAGIC) and request["media"] != _png(900) and request["buttons"]
+    assert page["path"].endswith(".html")
+
+
+@pytest.mark.parametrize("failure", [diff_html.Unavailable("no Chromium"), RuntimeError("Chromium crashed")],
+                         ids=["unavailable", "crashed"])
+def test_a_failed_diff2html_render_still_sends_the_request_with_the_drawn_picture(home, monkeypatch, failure):
+    def render(*_args, **_kwargs):
+        raise failure
+    monkeypatch.setattr(diff_html, "render", render)
+    res, sent = _requested(monkeypatch, action="write_file", file_path="references/new.md", file_content=_lines(12))
+    (request,) = sent                                                    # no page without diff2html
+    assert res["approval_requested"] == "telegram" and request["media"].startswith(PNG_MAGIC) and request["buttons"]
+
+
+def test_an_undelivered_request_sends_no_page(home, monkeypatch):
+    monkeypatch.setattr(diff_html, "render", _Pages())
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+    with _telegram({"error": "Telegram send failed: Forbidden"}) as telegram:
+        res = json.loads(skill_manage(name="locked-skill", action="write_file", file_path="references/new.md",
+                                      file_content=_lines(12)))
+    assert len(telegram.sent) == 1 and "approval_requested" not in res
+
+
+def test_a_character_the_font_lacks_is_never_drawn_by_chromium(home, monkeypatch):
+    pages = _Pages()
+    monkeypatch.setattr(diff_html, "render", pages)
+    _res, (request,) = _requested(monkeypatch, action="patch", old_string="Do the thing", new_string="Do 中文")
+    assert pages.calls == [] and request["path"].endswith(".diff.txt")
+
+
+@pytest.mark.parametrize("hidden", ["\u202e", "\u2066", "\u200b"], ids=["rlo", "lri", "zwsp"])
+def test_a_direction_or_invisible_character_is_never_drawn_by_chromium(home, monkeypatch, hidden):
+    # Chromium reorders bidi text: the picture would not show the bytes the approval binds.
+    pages = _Pages()
+    monkeypatch.setattr(diff_html, "render", pages)
+    _res, (request,) = _requested(monkeypatch, action="patch", old_string="Do the thing",
+                                  new_string=f"Do {hidden}the thing")
+    assert pages.calls == [] and request["buttons"]
+
+
+def test_the_footer_counts_the_rows_the_page_draws(home, monkeypatch):
+    pages = _Pages()
+    monkeypatch.setattr(diff_html, "render", pages)
+    _requested(monkeypatch, **PATCH)
+    (call,) = pages.calls
+    removed, added = diff_html.changed_lines(call["changes"])
+    assert call["footer"] == f"{len(added)} added · {len(removed)} removed" == "1 added · 1 removed"

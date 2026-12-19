@@ -2,9 +2,13 @@
 
 When ``skill_manage`` stages a write that changes a user-locked skill, any agent (a Kanban worker,
 a cron job, a subagent or an attended session) asks for approval in the owning profile's Telegram
-home channel: one message per staged write, a picture of the diff (``agent.diff_image``: inline
-word changes, collapsed context) and two buttons, Approve and Reject. The caption also carries the
-exact ``/skills approve <id> <hash>`` command.
+home channel: one message per staged write, a picture of the diff and two buttons, Approve and
+Reject. The caption also carries the exact ``/skills approve <id> <hash>`` command. The picture is
+the diff as a GitHub pull request shows it (``agent.diff_html``: diff2html in pm's headless
+Chromium); a change of more than 10 lines (added + removed) also gets that page as an HTML file,
+sent right after the request (Telegram puts no buttons on a message with two files). Without
+Chromium or diff2html, or when that render fails, ``agent.diff_image`` draws the picture (inline
+word changes, collapsed context) and no page is sent.
 
 Nothing here applies or approves anything. Approve and Reject run the native ``/skills approve
 <id> <hash>`` / ``/skills reject <id>`` command through the Telegram adapter (its ``sk:`` button
@@ -28,9 +32,11 @@ import difflib
 import html
 import logging
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
+from agent import diff_html
 from agent.diff_image import missing_glyphs, render_png
 from approval import write_approval as wa
 from approval.context import _get_session_platform, _session_env
@@ -59,6 +65,7 @@ _PICTURE_MAX_PAIR_CHARS = 2_000_000
 _PICTURE_MAX_CHANGED_CHARS = 10_000  # ~170 wrapped lines on the picture: about the height cap
 _PICTURE_MAX_TOKEN = 200           # one unbroken run of characters in a changed line
 _CAPTION_TEXT_MAX = 300            # gist / skill list, so the caption stays on the picture (1024)
+_PAGE_MIN_CHANGED_LINES = 11       # "over 10 lines" (added + removed) also sends the HTML page
 APPROVE_PREFIX = "sk:a:"
 REJECT_PREFIX = "sk:r:"
 
@@ -115,11 +122,51 @@ def _text_diff(changes: list[tuple[str, str, str]]) -> str:
                                                 f"b/{label}")) for label, old, new in changes)
 
 
+def _write_page(record: dict, changes: list[tuple[str, str, str]], title: str,
+                folder: Path) -> tuple[Path | None, int, Path | None]:
+    """``(diff2html picture, its height, its page)`` in *folder*, the paths None when not made: the
+    page only for a change of more than 10 lines, the picture only when it fits
+    (``diff_html.MAX_HEIGHT``). Neither for a change with a character the fallback font lacks
+    (Chromium has no way to say it drew an empty box, and a box hides the change) nor with a format
+    character (U+202E and kin): Chromium would reorder or hide what the approval binds."""
+    try:
+        if sum(len(old) + len(new) for _label, old, new in changes) > diff_html.MAX_DIFF_CHARS:
+            raise diff_html.Unavailable("the change is too big to compare cheaply")
+        removed, added = diff_html.changed_lines(changes)
+        changed = "".join(removed + added)
+        if any(unicodedata.category(ch) == "Cf" for ch in changed):
+            raise diff_html.Unavailable("a changed line holds a direction or invisible format character")
+        if missing_glyphs(changed):
+            raise diff_html.Unavailable("a changed character may not be drawable")
+        page = diff_html.render(changes, title=title, footer=f"{len(added)} added · {len(removed)} removed")
+    except diff_html.Unavailable as exc:
+        logger.info("locked skill approval: no diff2html picture for %s (%s); drawing it instead", record["id"], exc)
+        return None, 0, None
+    except Exception:  # never lose the request over the picture: the drawn one stands in
+        logger.warning("locked skill approval: diff2html picture for %s failed; drawing it instead", record["id"],
+                       exc_info=True)
+        return None, 0, None
+    if page is None:
+        return None, 0, None
+    html_path = None
+    if len(added) + len(removed) >= _PAGE_MIN_CHANGED_LINES:
+        html_path = folder / f"skill-edit-{record['id']}.html"
+        html_path.write_text(page.html, encoding="utf-8")
+    png_path = None
+    if page.png is not None:
+        png_path = folder / f"skill-edit-{record['id']}.png"
+        png_path.write_bytes(page.png)
+    return png_path, page.height, html_path
+
+
 def _write_media(record: dict, changes: list[tuple[str, str, str]], profile: str, locked: list[str],
-                 folder: Path) -> tuple[Path, bool]:
-    """``(file, send it as a document)``: the whole diff as a picture, or as a unified diff text
-    file when it is too big to draw or cannot be drawn."""
+                 folder: Path) -> tuple[Path, bool, Path | None]:
+    """``(file, send it as a document, HTML page to send after it)``: the whole diff as a picture,
+    or as a unified diff text file when it is too big to draw or cannot be drawn."""
     title = f"{profile} · {changes[0][0] if len(changes) == 1 else ', '.join(locked)}"
+    png_path, height, html_path = _write_page(record, changes, f"{profile} · {', '.join(locked)}", folder)
+    if png_path is not None:
+        return png_path, height > _PHOTO_MAX_HEIGHT, html_path
     rendered = None
     try:
         if _drawable(changes):
@@ -130,10 +177,10 @@ def _write_media(record: dict, changes: list[tuple[str, str, str]], profile: str
     if rendered is not None:
         path = folder / f"skill-edit-{record['id']}.png"
         path.write_bytes(rendered.png)
-        return path, _png_height(rendered.png) > _PHOTO_MAX_HEIGHT
+        return path, _png_height(rendered.png) > _PHOTO_MAX_HEIGHT, html_path
     path = folder / f"skill-edit-{record['id']}.diff.txt"
     path.write_text(_text_diff(changes), encoding="utf-8")
-    return path, True
+    return path, True, html_path
 
 
 def _previewable_changes(record: dict) -> list[tuple[str, str, str]]:
@@ -148,6 +195,21 @@ def _previewable_changes(record: dict) -> list[tuple[str, str, str]]:
     if not (changes := wa.skill_pending_file_changes(record)):
         raise ValueError("it changes nothing")
     return changes
+
+
+def _send_page(sender, pconfig, home, page: Path, pid: str) -> None:
+    """The diff2html page, after the request it belongs to. Best effort: the request stands alone."""
+    caption = f"📄 The whole change for <code>{html.escape(pid, quote=False)}</code> as a page to open in a browser."
+    try:
+        result = run_async(asyncio.wait_for(
+            sender(pconfig, home.chat_id, caption, thread_id=home.thread_id, media_files=[(str(page), False)],
+                   force_document=True), _SEND_TIMEOUT_S))
+    except Exception:
+        logger.warning("locked skill approval: the diff page for %s was not sent", pid, exc_info=True)
+        return
+    if not (isinstance(result, dict) and result.get("success")):
+        logger.warning("locked skill approval: the diff page for %s not delivered: %s", pid,
+                       (result or {}).get("error") if isinstance(result, dict) else result)
 
 
 def _private_chat(chat_id: object) -> bool:
@@ -176,11 +238,13 @@ def request_on_telegram(record: dict, locked: list[str], gist: str) -> Optional[
         pid, digest = record["id"], record_hash(record)
         buttons = [[("✅ Approve", f"{APPROVE_PREFIX}{pid}:{digest}"), ("✖️ Reject", f"{REJECT_PREFIX}{pid}")]]
         with tempfile.TemporaryDirectory(prefix="skill-approval-") as tmp:
-            media, as_document = _write_media(record, changes, profile, locked, Path(tmp))
+            media, as_document, page = _write_media(record, changes, profile, locked, Path(tmp))
             send = sender(pconfig, home.chat_id, _caption(profile, locked, gist, pid, digest),
                           thread_id=home.thread_id, media_files=[(str(media), False)],
                           force_document=as_document, **senders._optional_sender_kwargs(sender, buttons=buttons))
             result = run_async(asyncio.wait_for(send, _SEND_TIMEOUT_S))
+            if page is not None and isinstance(result, dict) and result.get("success"):
+                _send_page(sender, pconfig, home, page, pid)
     except Exception:
         logger.warning("locked skill approval: Telegram request for %s failed", record.get("id"), exc_info=True)
         return None
