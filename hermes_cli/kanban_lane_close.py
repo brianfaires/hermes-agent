@@ -347,10 +347,18 @@ def _child_path() -> list[str]:
     """The pass's ``sys.path``: this checkout's root first, then this process's entries made
     absolute. The pass runs with ``/`` as its cwd, so a relative entry (``''``, ``.``) would name
     ``/`` there, and directories put on its path get no ``.pth`` processing, so an editable
-    install's import hook is not installed: neither may be what finds ``hermes_cli``."""
+    install's import hook is not installed: neither may be what finds ``hermes_cli``. A
+    completing worker's cwd is its workspace, which the completion's cleanup has removed by now:
+    a relative entry then names nothing, so it is dropped."""
     from hermes_cli._startup_fast import project_root_str
 
-    return list(dict.fromkeys([project_root_str(), *(os.path.abspath(entry) for entry in sys.path)]))
+    try:
+        cwd: str | None = os.getcwd()
+    except OSError:  # removed (FileNotFoundError), or unreadable: a relative entry names nothing usable
+        cwd = None
+    kept = (os.path.normpath(os.path.join(cwd or "", entry))
+            for entry in sys.path if cwd is not None or os.path.isabs(entry))
+    return list(dict.fromkeys([project_root_str(), *kept]))
 
 
 def _spawn(task_id: str, scratch: str, installs: str, decide: bool = False) -> str:
