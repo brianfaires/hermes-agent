@@ -346,47 +346,8 @@ class GatewaySessionCommandsMixin:
         event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         source = event.source
         session_key = self._session_key_for_source(source)
-        await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
-        self._invalidate_session_run_generation(session_key, reason="session_reset")
-        # Evict the running-agent slot now that the generation is bumped: the in-flight run's own
-        # guarded release (old generation) returns False and would leave a zombie slot that silently
-        # drops all later messages. Idempotent, so the run's finally calling it again is harmless.
-        self._release_running_agent_state(session_key)
-        # Snapshot the old entry so on_session_finalize can report the expiring session id.
-        # Evict the running-agent slot now that the generation is bumped. The in-flight run's own guarded
-        # release (run_generation=old) will return False and leave its dead agent behind; clearing here
-        # keeps the slot from becoming a zombie that silently drops all later messages (#28686). Idempotent,
-        # so the run's finally calling it again is harmless.
-        old_entry = self.session_store._entries.get(session_key)
-        # The user ended this chat: its prepared summary must not be saved for it as the agent closes.
-        from agent.prepared_compaction import forget_for_agent, forget_saved
-        from gateway.run import _cached_agent_for_hygiene
-        forget_for_agent(_cached_agent_for_hygiene(self, session_key))
-        stores = getattr(self, "session_store", None)
-        if old_entry is not None and stores is not None:  # an idle eviction may already have saved it: delete it
-            _sid = old_entry.session_id                    # in the owning profile's store
-            await asyncio.to_thread(lambda: forget_saved(stores._persistence_for_session_id(_sid), _sid))
-        await self._cleanup_old_agent_for_reset(session_key)
-        self._evict_cached_agent(session_key)
-        # Conversation boundary: ALL conversation-scoped per-session state + security state in one
-        # funnel call (see _CONVERSATION_SCOPED_STATE in gateway/run.py).
-        self._clear_conversation_scope(session_key, reason="session_reset")
-        # In-flight async delegations end WITH the conversation: once the id rotates their
-        # completions have no live owner. Expire by durable id, routing key as legacy fallback.
-        with contextlib.suppress(Exception):
-            from agent.subagents.background import interrupt_for_session
-            interrupt_for_session(session_key=session_key, reason="session_reset",
-                                  parent_session_id=str(getattr(old_entry, "session_id", "") or ""))
-        _reset_process_scoped_tool_state()
-
-        _old_sid = old_entry.session_id if old_entry else None
-        from gateway.session_automation import move_route_wakes, route_owner_lock
-        async with route_owner_lock(self, _old_sid):
-            new_entry = await self.async_session_store.reset_session(session_key)
-            await move_route_wakes(self, session_key, _old_sid)  # main #114456: a parked wake survives /new
-            paused_count = await paused_followers(self, _old_sid)
-        await self._fire_session_reset_hooks(source, session_key, _old_sid,
-                                             new_entry.session_id if new_entry else None)
+        _old_sid, new_entry, paused_count = await self._end_route_conversation(
+            source, session_key, arrival=getattr(event, '_relay_arrival', None))
         # Scoped to the profile serving this source so a multiplexed /new banner reports the
         # profile's model, not the base config's.
         try:
@@ -428,6 +389,83 @@ class GatewaySessionCommandsMixin:
         if prompt:
             return await self._run_new_session_prompt(event, reply, prompt)
         return reply
+
+    async def _end_closed_thread_sessions(self, source: SessionSource, *, locked: bool) -> int:
+        """A Discord thread was archived, closed or locked: end every conversation routed to it in
+        the profile *source* is scoped to, as /new would, without a reply or a new thread. Its next
+        message (reopening the thread) starts fresh; /resume still reaches the ended one. A thread
+        only archived while one of its turns runs is left alone: that turn's reply reopens it, and
+        auto-archive of a quiet thread must not cancel a long silent turn. A lock always ends.
+        Returns how many conversations ended."""
+        from gateway.session_identity import replace_source
+        # Without a participant the key is the thread's shared one; per-user thread keys
+        # (thread_sessions_per_user) extend it with ``:<user>``.
+        base = self._session_key_for_source(replace_source(source, user_id=None, user_id_alt=None))
+        ended = 0
+        for entry in await self.async_session_store.list_sessions():
+            session_key = entry.session_key
+            if session_key != base and not session_key.startswith(base + ":"):
+                continue
+            if not locked and session_key in self._running_agents:
+                logger.info("Discord thread %s archived mid-turn; session %s kept", source.thread_id, session_key)
+                continue
+            origin = entry.origin or source
+            old_sid, new_entry, _paused = await self._end_route_conversation(origin, session_key)
+            if new_entry is not None:
+                await self._fire_plugin_session_reset(
+                    origin, session_key, old_sid, new_entry.session_id)
+            ended += 1
+            logger.info("Discord thread %s %s: ended session %s (%s)", source.thread_id,
+                        "locked" if locked else "archived", old_sid, session_key)
+        return ended
+
+    async def _end_route_conversation(self, source: SessionSource, session_key: str, *, arrival=None):
+        """/new's conversation boundary for *session_key*: stop its turn, tear down the cached agent
+        and conversation-scoped state, rotate the route to a fresh session id and fire the
+        session-end hooks. Returns ``(old_session_id, new_entry, paused_count)``; ``new_entry`` is
+        None when the route had no session."""
+        await self._hm_stop_owner_turn(session_key, arrival=arrival)
+        self._invalidate_session_run_generation(session_key, reason="session_reset")
+        # Evict the running-agent slot now that the generation is bumped: the in-flight run's own
+        # guarded release (old generation) returns False and would leave a zombie slot that silently
+        # drops all later messages. Idempotent, so the run's finally calling it again is harmless.
+        self._release_running_agent_state(session_key)
+        # Snapshot the old entry so on_session_finalize can report the expiring session id.
+        # Evict the running-agent slot now that the generation is bumped. The in-flight run's own guarded
+        # release (run_generation=old) will return False and leave its dead agent behind; clearing here
+        # keeps the slot from becoming a zombie that silently drops all later messages (#28686). Idempotent,
+        # so the run's finally calling it again is harmless.
+        old_entry = self.session_store._entries.get(session_key)
+        # The user ended this chat: its prepared summary must not be saved for it as the agent closes.
+        from agent.prepared_compaction import forget_for_agent, forget_saved
+        from gateway.run import _cached_agent_for_hygiene
+        forget_for_agent(_cached_agent_for_hygiene(self, session_key))
+        stores = getattr(self, "session_store", None)
+        if old_entry is not None and stores is not None:  # an idle eviction may already have saved it: delete it
+            _sid = old_entry.session_id                    # in the owning profile's store
+            await asyncio.to_thread(lambda: forget_saved(stores._persistence_for_session_id(_sid), _sid))
+        await self._cleanup_old_agent_for_reset(session_key)
+        self._evict_cached_agent(session_key)
+        # Conversation boundary: ALL conversation-scoped per-session state + security state in one
+        # funnel call (see _CONVERSATION_SCOPED_STATE in gateway/run.py).
+        self._clear_conversation_scope(session_key, reason="session_reset")
+        # In-flight async delegations end WITH the conversation: once the id rotates their
+        # completions have no live owner. Expire by durable id, routing key as legacy fallback.
+        with contextlib.suppress(Exception):
+            from agent.subagents.background import interrupt_for_session
+            interrupt_for_session(session_key=session_key, reason="session_reset",
+                                  parent_session_id=str(getattr(old_entry, "session_id", "") or ""))
+        _reset_process_scoped_tool_state()
+
+        _old_sid = old_entry.session_id if old_entry else None
+        from gateway.session_automation import move_route_wakes, route_owner_lock
+        async with route_owner_lock(self, _old_sid):
+            new_entry = await self.async_session_store.reset_session(session_key)
+            await move_route_wakes(self, session_key, _old_sid)  # main #114456: a parked wake survives /new
+            paused_count = await paused_followers(self, _old_sid)
+        await self._fire_session_reset_hooks(source, session_key, _old_sid,
+                                             new_entry.session_id if new_entry else None)
+        return _old_sid, new_entry, paused_count
 
     async def _run_prompted_new(self, event: MessageEvent) -> Optional[tuple[bool, Optional[str]]]:
         """Fork: run ``/new <prompt>`` now → ``(True, reply)``, the reply None when the first turn

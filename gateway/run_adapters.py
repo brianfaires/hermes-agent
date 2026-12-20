@@ -1811,7 +1811,14 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         return bool(getattr(self.config, "multiplex_profiles", False))
 
     async def _handle_gateway_platform_event(self, event: dict, source) -> None:
-        """Authorize and publish one normalized adapter event to plugin hooks."""
+        """Authorize and publish one normalized adapter event to plugin hooks. A Discord
+        ``thread_closed`` first ends the conversations bound to that thread: a platform fact, not a
+        user request, so it needs no authorized actor (auto-archive has none; Hermes's own
+        auto-threads are owned by the bot)."""
+        if event.get("platform") == "discord" and event.get("event_type") == "thread_closed":
+            with _log_suppressed(logging.WARNING, "ending sessions of a closed Discord thread failed",
+                                 exc_info=True):
+                await self._end_closed_thread_sessions(source, locked=bool(event["payload"].get("locked")))
         # Observer failures must never break the adapter's update loop.
         with _log_suppressed(logging.DEBUG, "gateway_platform_event hook dispatch failed", exc_info=True):
             from hermes_cli.lifecycle import has_hook, invoke_hook
