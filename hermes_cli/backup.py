@@ -1375,7 +1375,7 @@ def _create_quick_snapshot_locked(
             ", ".join(sorted(protected)), snap_id, ", ".join(missing_dbs),
         )
     _prune_quick_snapshots(
-        root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep, protect=protected
+        root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep, protect=protected | {snap_id}
     )
 
     logger.info(
