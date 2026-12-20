@@ -350,6 +350,7 @@ class GatewayStartupMixin:
         *before* ``_finish_startup_restore`` released the gate. See #91969.
         """
         from gateway.run import _startup_restore_drain_timeout_secs
+        self._take_boot_restart_initiator()
         claimed = await self._claim_pending_obligations()
 
         async def _boot_sends() -> None:

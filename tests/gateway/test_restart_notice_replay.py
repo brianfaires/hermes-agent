@@ -2,7 +2,8 @@
 
 The ``.restart_pending.json`` marker used to be consumed in ``finally`` even when no live transport
 existed for the home channel, so the "Gateway online" notice was never sent and never replayed.
-See #112109. Runs the real boot pass, marker helpers, home-channel sender and DeliveryTransport.
+See #112109. Runs the real boot pass, marker helpers, notice sender and DeliveryTransport. A marker
+with no recorded audience owes the launch profile's Telegram home (gateway/restart_audience.py).
 """
 
 import asyncio
@@ -16,6 +17,7 @@ from gateway import delivery
 import gateway.run as gateway_run
 from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
+from gateway.restart_notice import write_planned_restart_marker
 
 ONLINE_NOTICE = "♻️ Gateway online — Hermes is back and ready."
 
@@ -36,10 +38,10 @@ def boot_notice(tmp_path, monkeypatch):
     runner = object.__new__(gateway_run.GatewayRunner)
     runner.config = GatewayConfig(
         platforms={
-            Platform.DISCORD: PlatformConfig(
+            Platform.TELEGRAM: PlatformConfig(
                 enabled=True,
                 gateway_restart_notification=True,
-                home_channel=HomeChannel(platform=Platform.DISCORD, chat_id="unit-test-home", name="Test home"),
+                home_channel=HomeChannel(platform=Platform.TELEGRAM, chat_id="unit-test-home", name="Test home"),
             ),
         },
         sessions_dir=tmp_path / "sessions",
@@ -79,8 +81,8 @@ async def test_planned_restart_notice_reaches_home_channel(boot_notice, live):
     runner, marker = boot_notice
     adapter = _adapter()
     if live:
-        runner.adapters[Platform.DISCORD] = adapter
-    transport = delivery.resolve_delivery_transport(Platform.DISCORD, runner.config, runner.adapters)
+        runner.adapters[Platform.TELEGRAM] = adapter
+    transport = delivery.resolve_delivery_transport(Platform.TELEGRAM, runner.config, runner.adapters)
     assert (transport is not None) is live
 
     await _boot(runner)
@@ -89,8 +91,8 @@ async def test_planned_restart_notice_reaches_home_channel(boot_notice, live):
     if not live:
         adapter.send.assert_not_called()
         assert marker.exists(), "marker must survive a boot with no live transport"
-        await _reconnect(runner, Platform.DISCORD, adapter)
-    adapter.send.assert_awaited_once_with("unit-test-home", ONLINE_NOTICE, metadata={"non_conversational": True})
+        await _reconnect(runner, Platform.TELEGRAM, adapter)
+    adapter.send.assert_awaited_once_with("unit-test-home", ONLINE_NOTICE, metadata=None)
     assert not marker.exists()
 
 
@@ -98,14 +100,11 @@ async def test_planned_restart_notice_reaches_home_channel(boot_notice, live):
 async def test_partial_delivery_is_persisted_and_not_repeated(boot_notice):
     runner, marker = boot_notice
     telegram, discord = _adapter(), _adapter()
-    runner.config.platforms[Platform.TELEGRAM] = PlatformConfig(
-        enabled=True,
-        home_channel=HomeChannel(platform=Platform.TELEGRAM, chat_id="other-home", thread_id="7", name="Other"),
-    )
-    runner.config.platforms[Platform.SLACK] = PlatformConfig(
-        enabled=True, gateway_restart_notification=False,
-        home_channel=HomeChannel(platform=Platform.SLACK, chat_id="muted-home", name="Muted"),
-    )
+    runner.config.platforms[Platform.DISCORD] = PlatformConfig(enabled=True)
+    write_planned_restart_marker(recipients={"initiator": None, "targets": [
+        {"platform": "telegram", "chat_id": "other-home", "thread_id": "7"},
+        {"platform": "discord", "chat_id": "active-chat", "human_turn_at": 0},
+    ]})
     runner.adapters[Platform.TELEGRAM] = telegram
 
     await _boot(runner)
@@ -114,8 +113,7 @@ async def test_partial_delivery_is_persisted_and_not_repeated(boot_notice):
     discord.send.assert_not_called()
     assert json.loads(marker.read_text(encoding="utf-8"))["delivered_targets"] == [["telegram", "other-home", "7"]]
 
-    # A fresh process has no in-memory history: dedupe must come from the marker. The opted-out
-    # Slack home is never owed a notice, so Discord's delivery completes the set.
+    # A fresh process has no in-memory history: dedupe must come from the marker.
     recovered = object.__new__(gateway_run.GatewayRunner)
     recovered.__dict__.update(runner.__dict__)
     await _reconnect(recovered, Platform.DISCORD, discord)

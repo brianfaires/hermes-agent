@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 from typing import Callable
 
 from hermes_cli.subcommands._shared import add_accept_hooks_flag
@@ -56,6 +57,13 @@ def _add_compat_platform_flag(parser: argparse.ArgumentParser) -> None:
 
 def _add_system_flag(parser: argparse.ArgumentParser) -> None:
     _flag(parser, "--system", help="Target the Linux system-level gateway service")
+
+
+def _profile_name_arg(value: str) -> str:
+    """A profile name (``default`` or a ``profiles/<name>`` directory name)."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise argparse.ArgumentTypeError(f"not a profile name: {value!r}")
+    return value
 
 
 def _add_gateway_run_parser(gateway_subparsers) -> None:
@@ -218,6 +226,9 @@ def build_gateway_parser(
     _flag(gateway_restart, "--detach", help=(
         "Without an installed service, start the replacement in the background (as `gateway ensure` "
         "does) instead of in this terminal; used by apps that run the restart as a short-lived client"))
+    gateway_restart.add_argument("--initiator", type=_profile_name_arg, metavar="PROFILE", help=(
+        "Profile the restart is attributed to: its Telegram home gets the restart notices "
+        "(default: the invoking profile)"))
     _add_compat_platform_flag(gateway_restart)
 
     gateway_status = gateway_subparsers.add_parser("status", help="Show gateway status")

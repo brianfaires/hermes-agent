@@ -862,6 +862,15 @@ class GatewayAuthorizationMixin:
                         source.platform.value if source.platform else "", source.chat_id, state, source.user_id)
         return allowed
 
+    def _admit_inbound_turn(self, event) -> bool:
+        """Bot-loop budget and chain rules for one authorized inbound message. An admitted message a
+        person wrote is also a human turn for the restart-notice audience (``gateway/restart_audience.py``)."""
+        if not (self._admit_bot_message_for_source(event.source) and self._admit_bot_chain(event)):
+            return False
+        if not (getattr(event, "internal", False) or getattr(event, "_self_injected", False)):
+            self._note_human_turn(event.source)
+        return True
+
     def _note_bot_reply(self, source) -> None:
         """This turn's reply to a bot peer went out: its next message answers an answer."""
         if getattr(source, "is_bot", False):

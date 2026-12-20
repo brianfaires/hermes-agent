@@ -1049,17 +1049,13 @@ async def test_restart_notifies_home_channel_even_without_active_sessions():
 async def test_restart_home_channel_notification_not_deduped_across_threads():
     runner, adapter = make_restart_runner()
     runner._restart_requested = True
-    session_key = "agent:main:telegram:group:999"
-    runner.session_store._entries[session_key] = MagicMock(
-        origin=SessionSource(
-            platform=Platform.TELEGRAM,
-            chat_id="999",
-            chat_type="group",
-            user_id="u1",
-            thread_id="topic-7",
-        )
-    )
-    runner._running_agents[session_key] = MagicMock()
+    runner._note_human_turn(SessionSource(  # a person is in a topic of the home group
+        platform=Platform.TELEGRAM,
+        chat_id="999",
+        chat_type="group",
+        user_id="u1",
+        thread_id="topic-7",
+    ))
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM,
         chat_id="999",

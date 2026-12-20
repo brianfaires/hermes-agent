@@ -127,15 +127,10 @@ def _restart_notify_payload(event: MessageEvent) -> dict:
     """Requester routing info so the new gateway process can notify them once back online.
     ``profile`` is persisted so the notice leaves through the requester's own profile bot after the
     restart (a bare platform lookup would resolve the default profile's adapter)."""
-    source = event.source
-    data = {"platform": source.platform.value if source.platform else None,
-            "chat_id": source.chat_id, "chat_type": source.chat_type}
-    if source.delivered_via_upstream_relay is True:
-        data["delivered_via_upstream_relay"] = True
-        data.update({k: getattr(source, k) for k in ("user_id", "scope_id") if getattr(source, k)})
-    optional = (("thread_id", source.thread_id), ("message_id", event.message_id),
-                ("profile", getattr(source, "profile", None)))
-    data.update({k: v for k, v in optional if v})
+    from gateway.restart_audience import target_payload
+    data = target_payload(event.source)
+    if event.message_id:
+        data["message_id"] = event.message_id
     return data
 
 

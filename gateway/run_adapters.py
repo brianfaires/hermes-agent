@@ -1089,8 +1089,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         for profile_name in transient_failed:
             self._served_profile_signatures.pop(profile_name, None)
         # Cached configs follow the served set: a profile that failed to start (or stopped being
-        # served) keeps no home channel in the host-wide notice fan-out, where it would be owed a
-        # notice no transport can deliver and ``.restart_pending.json`` would never be unlinked.
+        # served) keeps no home channel in the host-wide notices (home-channel warnings, a restart
+        # initiator's home), where it would be owed a notice no transport can deliver.
         configs = getattr(self, "_profile_configs", None)
         if configs is not None:
             for profile_name in [p for p in configs if p not in self._served_profile_signatures]:

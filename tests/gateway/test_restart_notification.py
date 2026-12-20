@@ -10,7 +10,6 @@ import gateway.run as gateway_run
 from gateway.config import HomeChannel, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.session import build_session_key
 from tests.gateway.restart_test_helpers import (
     make_restart_runner,
     make_restart_source,
@@ -162,14 +161,13 @@ async def test_sethome_preserves_thread_target_for_same_process_restart(tmp_path
     assert home.thread_id == "topic-7"
 
 
-# ── home-channel startup notifications ─────────────────────────────────────
+# ── planned-restart "online" notices ──────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_send_home_channel_startup_notification_preserves_thread_metadata(
-    tmp_path, monkeypatch
-):
+async def test_online_notice_to_a_home_topic_preserves_thread_metadata(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    (tmp_path / ".restart_pending.json").write_text("{}", encoding="utf-8")
 
     runner, adapter = make_restart_runner()
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
@@ -190,9 +188,8 @@ async def test_send_home_channel_startup_notification_preserves_thread_metadata(
     adapter.__class__ = _DmTopicAdapter
     adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="home"))
 
-    delivered = await runner._send_home_channel_startup_notifications()
+    await runner._replay_pending_planned_restart_notification()
 
-    assert delivered == {("telegram", "parent-42", "777")}
     adapter.send.assert_called_once_with(
         "parent-42",
         "♻️ Gateway online — Hermes is back and ready.",
@@ -202,11 +199,15 @@ async def test_send_home_channel_startup_notification_preserves_thread_metadata(
             "direct_messages_topic_id": "777",
         },
     )
+    assert not (tmp_path / ".restart_pending.json").exists()
 
 
 @pytest.mark.asyncio
-async def test_relay_fronted_logical_home_gets_startup_notification(tmp_path, monkeypatch):
+async def test_relay_fronted_logical_home_gets_online_notification(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    (tmp_path / ".restart_pending.json").write_text(json.dumps({"targets": [{
+        "platform": "slack", "chat_id": "D123", "home": True, "user_id": "U123", "scope_id": "T123",
+    }]}), encoding="utf-8")
 
     runner, _native = make_restart_runner()
     relay = MagicMock()
@@ -215,21 +216,11 @@ async def test_relay_fronted_logical_home_gets_startup_notification(tmp_path, mo
     runner.adapters = {Platform.RELAY: relay}
     runner.config.platforms = {
         Platform.RELAY: PlatformConfig(enabled=True),
-        Platform.SLACK: PlatformConfig(
-            enabled=False,
-            home_channel=HomeChannel(
-                platform=Platform.SLACK,
-                chat_id="D123",
-                name="Owner DM",
-                user_id="U123",
-                scope_id="T123",
-            ),
-        ),
+        Platform.SLACK: PlatformConfig(enabled=False),
     }
 
-    delivered = await runner._send_home_channel_startup_notifications()
+    await runner._replay_pending_planned_restart_notification()
 
-    assert delivered == {("slack", "D123", None)}
     relay.send_for_platform.assert_awaited_once()
     assert relay.send_for_platform.await_args.args[:3] == (
         Platform.SLACK,
@@ -321,14 +312,10 @@ async def test_send_restart_notification_logs_warning_on_sendresult_failure(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_notifications_use_cached_live_thread_source_when_origin_missing():
+async def test_shutdown_notice_to_an_active_topic_keeps_its_thread():
     runner, adapter = make_restart_runner()
     source = make_restart_source(chat_id="parent-42", chat_type="group", thread_id="topic-7")
-    session_key = build_session_key(source)
-
-    runner._running_agents[session_key] = object()
-    runner.session_store._entries[session_key] = MagicMock(origin=None)
-    runner._cache_session_source(session_key, source)
+    runner._note_human_turn(source)
     adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="shutdown"))
 
     await runner._notify_active_sessions_of_shutdown()
@@ -346,16 +333,12 @@ async def test_shutdown_home_channel_broadcast_carries_interim_marker():
     stream-is-the-message adapter must not seal an in-flight answer with the advisory,
     including when the home channel has no thread routing metadata."""
     runner, adapter = make_restart_runner()
-    source = make_restart_source(chat_id="active-42", chat_type="dm")
-    session_key = build_session_key(source)
-
+    runner._note_human_turn(make_restart_source(chat_id="active-42", chat_type="dm"))
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM,
         chat_id="home-42",
         name="Ops Home",
     )
-    runner._running_agents[session_key] = object()
-    runner.session_store._entries[session_key] = MagicMock(origin=source)
     adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="m"))
 
     await runner._notify_active_sessions_of_shutdown()
@@ -369,21 +352,15 @@ async def test_shutdown_home_channel_broadcast_carries_interim_marker():
 @pytest.mark.asyncio
 async def test_shutdown_notifications_are_fully_muted_when_flag_disabled():
     runner, adapter = make_restart_runner()
-    source = make_restart_source(chat_id="active-42", chat_type="group", thread_id="topic-7")
-    session_key = build_session_key(source)
-
+    runner._note_human_turn(make_restart_source(chat_id="active-42", chat_type="group", thread_id="topic-7"))
     runner.config.platforms[Platform.TELEGRAM].gateway_restart_notification = False
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM,
         chat_id="home-42",
         name="Ops Home",
     )
-    runner._running_agents[session_key] = object()
-    runner.session_store._entries[session_key] = MagicMock(origin=source)
     adapter.send = AsyncMock()
 
     await runner._notify_active_sessions_of_shutdown()
 
     adapter.send.assert_not_awaited()
-
-

@@ -93,8 +93,11 @@ class GatewayRestartNoticeMixin:
                 if not keep:
                     notify_path.unlink(missing_ok=True)
 
-    async def _deliver_restart_notification(self, data: dict) -> tuple[Optional[tuple[str, str, Optional[str]]], bool]:
-        """One send of the requester notice: ``(delivered target or None, keep the marker)``."""
+    async def _deliver_restart_notification(
+        self, data: dict, *, message: Optional[str] = None,
+    ) -> tuple[Optional[tuple[str, str, Optional[str]]], bool]:
+        """One send of the requester notice (or *message* to a planned-restart target): ``(delivered
+        target or None, keep the marker)``."""
         from gateway.delivery import resolve_delivery_transport
         from gateway.run import _non_conversational_metadata
         platform_str = data.get("platform")
@@ -115,13 +118,13 @@ class GatewayRestartNoticeMixin:
             logger.info("Restart notification pending: no live transport for %s yet", platform_str)
             return None, True
         metadata = self._pending_marker_metadata(platform, chat_id, data, transport.adapter)
-        if data.get("delivered_via_upstream_relay") is True:
+        if data.get("delivered_via_upstream_relay") is True or transport.is_relay:
             metadata = dict(metadata or {})
             for field in ("user_id", "scope_id"):
                 if data.get(field):
                     metadata[field] = str(data[field])
         result = await transport.send(
-            platform, str(chat_id), t("gateway.startup.restarted"),
+            platform, str(chat_id), message or t("gateway.startup.restarted"),
             metadata=_non_conversational_metadata(metadata, platform=platform),
         )
         # adapter.send() catches provider errors (e.g. "Chat not found") and returns

@@ -2,7 +2,6 @@ import asyncio
 import subprocess
 import sys
 import time
-from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -13,7 +12,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.restart import (
     DEFAULT_GATEWAY_SIGNAL_INTERRUPT_GRACE_TIMEOUT,
 )
-from gateway.session import SessionEntry, build_session_key
+from gateway.session import build_session_key
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
@@ -693,30 +692,19 @@ async def test_posix_detached_restart_logs_helper_output_and_exit_status(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_shutdown_notification_uses_persisted_origin_for_colon_ids():
-    """Shutdown notifications should route from persisted origin, not reparsed keys."""
+async def test_shutdown_notification_reaches_a_colon_id_chat():
+    """A chat id with colons (Matrix rooms) routes from the recorded chat, not a reparsed key."""
     runner, adapter = make_restart_runner()
     adapter.send = AsyncMock()
     source = make_restart_source(chat_id="!room123:example.org", chat_type="group")
     source.platform = gateway_run.Platform.MATRIX
-    session_key = build_session_key(source)
-    runner._running_agents[session_key] = MagicMock()
-    runner.session_store._entries = {
-        session_key: SessionEntry(
-            session_key=session_key,
-            session_id="sess-1",
-            created_at=datetime.now(),
-            updated_at=datetime.now(),
-            origin=source,
-            platform=source.platform,
-            chat_type=source.chat_type,
-        )
-    }
+    runner._note_human_turn(source)
     runner.adapters = {gateway_run.Platform.MATRIX: adapter}
 
     await runner._notify_active_sessions_of_shutdown()
 
     assert adapter.send.await_count == 1
+    assert adapter.send.await_args.args[0] == "!room123:example.org"
 
 
 @pytest.mark.asyncio
@@ -739,8 +727,8 @@ async def test_drain_suppress_skips_home_channel_keeps_session_ping(tmp_path, mo
         chat_id="home-42",
         name="Ops Home",
     )
-    # One active session in a different chat.
-    runner._running_agents["agent:main:telegram:dm:999"] = MagicMock()
+    # A person is active in a different chat.
+    runner._note_human_turn(make_restart_source(chat_id="999"))
 
     # NAS auto-update drain: marker present with suppress_notification=True.
     dc.write_drain_request(principal="nas", suppress_notification=True)

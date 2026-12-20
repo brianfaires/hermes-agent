@@ -16,7 +16,7 @@ import shlex
 import sys
 import threading
 import time
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -30,11 +30,7 @@ from gateway.restart import (
 from gateway.run_common import _UNSET
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
-from gateway.run_shutdown_home_notice import (
-    HOME_NOTICE_MUTED,
-    GatewayHomeShutdownNoticeMixin,
-    settle_home_online_notice_debt,
-)
+from gateway.run_shutdown_home_notice import GatewayHomeShutdownNoticeMixin, settle_home_online_notice_debt
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
 
@@ -1020,87 +1016,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             return False
         return True
 
-    async def _notify_active_sessions_of_shutdown(self) -> None:
-        """Send shutdown/restart notifications to active chats and home channels.
-
-        Called at the start of stop() while adapters are connected; send failures never block shutdown.
-        """
-        restart_source = self._restart_command_source if self._restart_requested else None
-        msg = t("gateway.shutdown.notice_restart" if self._restart_requested else "gateway.shutdown.notice_shutdown")
-        restart_key = None
-        if restart_source is not None:
-            with suppress(Exception):
-                restart_key = _notice_target_key(
-                    restart_source.platform.value, restart_source.chat_id, restart_source.thread_id
-                )
-        notified: set[tuple[str, str, Optional[str]]] = set()
-        delivered: set[tuple[str, str, Optional[str]]] = set()  # the subset that really got the notice
-        # Record the loop before sending active-chat notices: a running task in a home chat must not
-        # bypass the same restart-loop cap that applies to the home broadcast (#60438).
-        home_skip_reason = self._home_shutdown_broadcast_skip_reason()
-        muted_home_targets = set()
-        if self._home_shutdown_notice == HOME_NOTICE_MUTED:
-            muted_home_targets = {
-                _delivery_target_key(platform.value, cfg.home_channel.chat_id,
-                                     cfg.home_channel.thread_id, profile=profile)
-                for profile, platform, cfg in self._served_home_channel_configs()
-                if cfg.home_channel and cfg.home_channel.chat_id
-            }
-        for session_key in self._snapshot_running_agents():
-            target = await self._shutdown_notification_target(session_key)
-            if target is None:
-                continue
-            source, platform_str, chat_id, thread_id, profile = target
-            dedup_key = _delivery_target_key(platform_str, chat_id, thread_id, profile=profile)
-            if dedup_key in muted_home_targets:
-                notified.add(dedup_key)
-                continue
-            if dedup_key in notified:
-                continue
-            try:
-                platform = Platform(platform_str)
-                # The session's OWN profile's bot (transport ref → profile map), never a bare
-                # self.adapters hit: under multiplex that is the default bot, so a secondary session's
-                # "Gateway shutting down" would land in the user's chat with the wrong bot.
-                adapter = self._delivery_adapter_for(source) if source is not None else None
-                if adapter is None:
-                    adapter = self._authorization_adapter(platform, profile)
-                if not adapter:
-                    continue
-                if not self._notice_allowed(platform, "active session"):
-                    continue
-                reply_to_message_id = getattr(source, "message_id", None)
-                if reply_to_message_id is None and restart_key == dedup_key:
-                    reply_to_message_id = getattr(restart_source, "message_id", None)
-                metadata = self._thread_metadata_for_target(
-                    platform, chat_id, thread_id, chat_type=getattr(source, "chat_type", None),
-                    reply_to_message_id=reply_to_message_id, adapter=adapter,
-                )
-                from gateway.run import _async_profile_runtime_scope  # unserved profile: skip the chat
-                scope = (_async_profile_runtime_scope(self._resolve_profile_home_for_source(source))
-                         if source is not None else nullcontext())
-            except Exception as e:
-                logger.debug("Failed to send shutdown notification to %s:%s: %s", platform_str, chat_id, e)
-                continue
-            # Automatic interrupt diagnostic, resolved under the session's own profile scope (same
-            # shape as the stall watcher). The requester's own chat on an in-chat /restart is the
-            # requested outcome of that command and is never suppressed.
-            async def _send_active(adapter=adapter, chat_id=chat_id, platform_str=platform_str,
-                                   metadata=metadata, dedup_key=dedup_key):
-                if await self._send_shutdown_notice(
-                    adapter, chat_id, msg, "active chat", platform_str, metadata=metadata
-                ):
-                    notified.add(dedup_key)
-                    delivered.add(dedup_key)
-            from gateway.warning_notifications import present_notification
-            async with scope:
-                presented = await present_notification(_send_active, platform=platform, diagnostic=restart_key != dedup_key)
-            if not presented:
-                notified.add(dedup_key)  # suppressed: latch so the home-channel pass does not re-target it
-        await self._notify_home_channels_of_shutdown(
-            msg, notified, delivered, skip_reason=home_skip_reason
-        )
-
     # Agent finalization / resource cleanup
     @staticmethod
     def _flush_agent_transcript_at_shutdown(agent: Any) -> None:
@@ -2002,14 +1917,16 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # Stuck-loop counter: sessions active across 3 consecutive restarts are auto-suspended next boot.
         if ctx.active_agents:
             self._increment_restart_failure_counts(set(ctx.active_agents.keys()))
-        if self._restart_requested and self._restart_command_source is None:
+        if self._restart_requested:
             # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
-            # file, and a rename on either side must not strand the other's write.
+            # file, and a rename on either side must not strand the other's write. A chat /restart writes
+            # it too: its requester is answered by .restart_notify.json, the rest of the audience here.
             from gateway.restart_notice import write_planned_restart_marker
             with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
                 write_planned_restart_marker(
                     via_service=bool(self._restart_via_service),
                     detached=bool(self._restart_detached),
+                    recipients=self._restart_marker_fields(),
                 )
         settle_home_online_notice_debt(self)
         if self._restart_requested and self._restart_via_service:
