@@ -34,7 +34,8 @@ Usage:
     pytest failure. Tokens after ``--`` are never validated.
 
 Environment:
-    HERMES_TEST_WORKERS  Override worker count (default: os.cpu_count())
+    HERMES_TEST_WORKERS  Override worker count (default: os.cpu_count(), at most
+                         4 inside the host's bounded scope, whose CPU quota is 4 cores)
     HERMES_TEST_PATHS    Override discovery roots (colon-sep; on Windows
                          ';' also works and drive letters are handled;
                          default: 'tests')
@@ -65,6 +66,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 # "skipped on this host" note and the lanes can never disagree.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
+from scripts.code_health.bounded import inside_bounded_scope
 from scripts.run_tests.split import plan_chunks
 from scripts.run_tests_launch import start_pytest
 
@@ -1458,6 +1460,17 @@ def _apply_slice_if_requested(files: list[Path], slice_index: int | None, slice_
     return files, test_counts, sum(test_counts.values())
 
 
+# Inside run-bounded-check's scope (CPU quota 400%) workers past four add memory, not speed.
+_BOUNDED_SCOPE_WORKERS = 4
+
+
+def _default_jobs() -> int:
+    if os.environ.get("HERMES_TEST_WORKERS"):
+        return int(os.environ["HERMES_TEST_WORKERS"])
+    cpus = os.cpu_count() or 4
+    return min(cpus, _BOUNDED_SCOPE_WORKERS) if inside_bounded_scope() else cpus
+
+
 def main() -> int:
     _make_stdio_glyph_safe()
     parser = argparse.ArgumentParser(
@@ -1465,8 +1478,9 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-j", "--jobs", type=int,
-                        default=int(os.environ.get("HERMES_TEST_WORKERS") or (os.cpu_count() or 4)),
-                        help="Parallel worker count (default: $HERMES_TEST_WORKERS or cpu_count)")
+                        default=_default_jobs(),
+                        help="Parallel worker count (default: $HERMES_TEST_WORKERS, else cpu_count;"
+                             " at most 4 inside the host's bounded scope)")
     parser.add_argument(
         "--paths",
         default=os.environ.get("HERMES_TEST_PATHS", ":".join(_DEFAULT_ROOTS)),

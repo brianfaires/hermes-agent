@@ -38,7 +38,7 @@ if sys.version_info < (3, 11):
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from scripts.code_health import gitio  # noqa: E402
+from scripts.code_health import bounded, gitio  # noqa: E402
 from scripts.code_health.guard_runner import IN_PROCESS_GUARDS, run_guards  # noqa: E402
 from scripts.code_health.ruff_runner import resolve_ruff  # noqa: E402
 
@@ -136,6 +136,14 @@ _DIFF_GUARDS = {
     "ty": ["scripts/ci/lint_baseline.py", "ty-gate"],
 }
 _CHECKS = (*_GUARDS, *_DIFF_GUARDS, "ruff", "health")
+# At most this many checker processes at once, across the forked guard pool and the subprocess
+# pool. An unbounded fan-out (~20 checkers plus two ty scans) swapped an 8-core, 16 GB host out;
+# a forked guard worker alone grows past 1 GB.
+_PARALLEL = 4
+# Checks that hold gigabytes on their own (a full-repo ty scan: ~2.7 GB) run after the rest, alone.
+_SOLO = frozenset({"ty"})
+# A full run inside the host's bounded scope is stopped after this long (and its scope with it).
+_BOUNDED_TIMEOUT_S = 2400
 
 
 @dataclass
@@ -147,10 +155,12 @@ class _Job:
 
 
 def _run(job: _Job) -> tuple[int, str]:
-    proc = subprocess.run(
-        job.argv, cwd=job.cwd, env=job.env, capture_output=True, text=True, encoding="utf-8",
-        errors="replace", stdin=subprocess.DEVNULL, timeout=900, check=False,
-    )
+    # Its own process group, killed whole on timeout or signal: a timed-out lint_baseline must
+    # take its ty scans with it instead of leaving them to the user manager.
+    try:
+        proc = bounded.run_owned(job.argv, cwd=job.cwd, env=job.env, timeout=900)
+    except subprocess.TimeoutExpired:
+        return 1, f"timed out after 900s: {' '.join(job.argv)}"
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
@@ -212,18 +222,23 @@ def _jobs(names: list[str], base: str | None, head: str | None,
 
 def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, str]]:
     in_proc = [name for name, job in jobs.items() if job.in_process is not None]
-    external = {name: job for name, job in jobs.items() if job.in_process is None}
+    external = {name: job for name, job in jobs.items() if job.in_process is None and name not in _SOLO}
+    solo = {name: job for name, job in jobs.items() if name in _SOLO}
     ext_results: dict[str, tuple[int, str]] = {}
+    # The two pools run side by side and share the budget; either one alone gets all of it.
+    guard_workers = _PARALLEL // 2 if external else _PARALLEL
+    ext_workers = _PARALLEL - guard_workers if in_proc else _PARALLEL
 
     def _run_external() -> None:
         if not external:
             return
-        with ThreadPoolExecutor(max_workers=len(external)) as pool:
+        with ThreadPoolExecutor(max_workers=min(len(external), ext_workers)) as pool:
             ext_results.update(dict(zip(external, pool.map(_run, external.values()), strict=True)))
 
-    guard_results = run_guards(in_proc, root, on_started=_run_external) if in_proc else {}
+    guard_results = run_guards(in_proc, root, on_started=_run_external, max_workers=guard_workers) if in_proc else {}
     if not in_proc:
         _run_external()
+    ext_results.update({name: _run(job) for name, job in solo.items()})
     combined = {**guard_results, **ext_results}
     return {name: combined[name] for name in jobs}
 
@@ -303,7 +318,12 @@ def _print_results(results: dict[str, tuple[int, str]]) -> None:
             print(f"\n=== {name} ({label}) ===\n{output.rstrip()}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _needs_bounded_scope(args: argparse.Namespace) -> bool:
+    """Every run but a single cheap guard (the pre-commit hook's `--only shims`) is a suite."""
+    return len(args.only) > 1 or "ty" in args.only
+
+
+def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     parser = argparse.ArgumentParser(prog="scripts/check", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", help=f"comma list of: {', '.join(_CHECKS)}")
@@ -321,6 +341,10 @@ def main(argv: list[str] | None = None) -> int:
         return install_hook(args.install_hook)
     if args.uninstall_hook:
         return uninstall_hooks()
+    if bound and _needs_bounded_scope(args):
+        bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                               timeout_s=_BOUNDED_TIMEOUT_S)
+    bounded.kill_owned_groups_on_signals()
     try:
         results = _run_all(args)
     except RuntimeError as exc:
@@ -334,4 +358,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(bound=True))

@@ -202,6 +202,14 @@ script or tool in this repository, so the commands below also work without
 | `just check-icons`, `just lint-docker`, `just check-plugin-catalog`, `just check-nix` | the committed-icons check, hadolint and shellcheck on the container inputs, the catalog validator, `nix flake check` |
 | `just test-catalog`, `just test-whatsapp-bridge`, `just test-rust` | the plugin-catalog tests, the WhatsApp bridge's node tests (after `just js-install-whatsapp-bridge`), the bootstrap installer's `cargo test --lib` |
 
+On a host that provides `run-bounded-check` (a capped systemd user scope that runs one suite at a
+time host-wide and tears the whole scope down on exit, timeout or signal), `scripts/check`,
+`scripts/run_tests.sh`, `scripts/pre_push.py`, `scripts/ci/lint_baseline.py` and the `check-js`,
+`check-js-ci` and `test-js` recipes re-run themselves inside it; a nested call or a host without it
+(CI) runs directly. Anything else heavy goes through `scripts/bounded-run COMMAND...`.
+`scripts/check` runs at most four checkers at once, runs the ty gate alone after the rest (one ty
+scan at a time), and kills a timed-out check's whole process group.
+
 Recipes that run Python go through `scripts/run-in-hermes-env`, so they work in
 a shell that was never activated. A new developer command is a script under
 `scripts/` plus a recipe that calls it; the recipe holds no logic.

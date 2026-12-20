@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +35,7 @@ from scripts.ci.lint_diff_context import (
     referenced_lines as _referenced_lines,
     slice_line_tokens as _slice_line_tokens,
 )
-from scripts.code_health import gitio
+from scripts.code_health import bounded, gitio
 from scripts.code_health.ruff_runner import pinned_version
 
 KEY_SCHEMA_VERSION = "v2"
@@ -49,6 +50,11 @@ DEFAULT_TY_EXCLUDE_PREFIXES: tuple[str, ...] = ("tests",)
 _TY_ENV_STRIP = frozenset({"VIRTUAL_ENV", "PYTHONPATH", "CONDA_PREFIX", "PYTHONHOME"})
 _SAFE_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9A-Za-z_-]+)*$")
 _SAFE_OUTPUT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# One ty scan at a time per process: a full-repo scan holds ~2.7 GB, and head and base scans
+# side by side (twice, with a concurrent scripts/check) exhausted a 16 GB host.
+_TY_SLOT = threading.Lock()
+# Commands that scan the repo; run locally, they go inside the host's bounded scope.
+_HEAVY_COMMANDS = frozenset({"generate", "diff", "ty-gate"})
 
 
 def _git(
@@ -284,18 +290,19 @@ def _run_ty(
             return "[]"
         cmd.extend(["--", *files])
     ty_env = {k: v for k, v in os.environ.items() if k not in _TY_ENV_STRIP}
-    proc = subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=ty_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        timeout=300,
-        check=False,
-    )
+    with _TY_SLOT:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=ty_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=300,
+            check=False,
+        )
     if proc.returncode != 0:
         raise RuntimeError(f"ty failed (exit {proc.returncode}): {proc.stderr.strip()[:400]}")
     raw = proc.stdout.strip()
@@ -731,7 +738,7 @@ def cmd_ty_gate(args: argparse.Namespace) -> int:
         return rc
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=REPO)
     parser.add_argument("--ruff-bin", default="ruff")
@@ -774,8 +781,10 @@ def main(argv: list[str] | None = None) -> int:
     p_gate.set_defaults(func=cmd_ty_gate)
 
     args = parser.parse_args(argv)
+    if bound and args.command in _HEAVY_COMMANDS:
+        bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], timeout_s=3600)
     return args.func(args)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(bound=True))
