@@ -182,12 +182,13 @@ def test_post_interrupt_grace_only_shortens_unexpected_signal_shutdown(
 
 
 @pytest.mark.asyncio
-async def test_in_chat_restart_skips_home_shutdown_even_with_active_session():
+async def test_in_chat_restart_notifies_the_initiator_home_not_the_requesting_chat():
+    """The /restart ack answers the requesting chat; the initiator's Telegram home gets the notice."""
     runner, adapter = make_restart_runner()
     source = make_restart_source(thread_id="42")
     session_key = build_session_key(source)
     runner._running_agents = {session_key: MagicMock()}
-    runner._cache_session_source(session_key, source)
+    runner._note_human_turn(source)
     restart_source = make_restart_source(thread_id="42")
     restart_source.message_id = "restart-command"
     runner._restart_requested = True
@@ -201,10 +202,9 @@ async def test_in_chat_restart_skips_home_shutdown_even_with_active_session():
     await runner._notify_active_sessions_of_shutdown()
 
     assert len(adapter.sent_calls) == 1
-    chat_id, message, metadata = adapter.sent_calls[0]
-    assert chat_id == source.chat_id
+    chat_id, message, _metadata = adapter.sent_calls[0]
+    assert chat_id == "home-chat"
     assert "Hermes is restarting" in message
-    assert metadata["telegram_reply_to_message_id"] == "restart-command"
 
 
 @pytest.mark.asyncio

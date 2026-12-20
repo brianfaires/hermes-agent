@@ -5181,7 +5181,7 @@ def _stop_host_multiplexer(owner) -> int:
         return 0
 
 
-def _restart_all(system: bool, detach: bool = False) -> None:
+def _restart_all(system: bool, detach: bool = False, *, initiator: str | None = None) -> None:
     from hermes_cli.gateway_profile_lifecycle import restart_all_verb_scope
     owner = _host_multiplexer_for_all_verb()
     if owner is not None and not _host_multiplexer_is_ours(owner):
@@ -5196,7 +5196,7 @@ def _restart_all(system: bool, detach: bool = False) -> None:
         sys.exit(GATEWAY_FATAL_CONFIG_EXIT_CODE)
     # No live owner: stop/kill/start as the host root, not as the invoking profile (whose own
     # gateway the run-side guard would refuse — the host stayed down after a Desktop update).
-    with restart_all_verb_scope(owner) as owe_online_notice:
+    with restart_all_verb_scope(owner, initiator) as owe_online_notice:
         _restart_all_as_host(owner, system, detach, owe_online_notice)
 
 
@@ -5247,25 +5247,25 @@ def _restart_all_as_host(owner, system: bool, detach: bool = False, owe_online_n
 
 def _cmd_restart(args):
     _refuse_from_inside_gateway("restart", "restart loops")
-    from hermes_cli.gateway_profile_lifecycle import profile_lifecycle
+    from hermes_cli.gateway_profile_lifecycle import profile_lifecycle, record_restart_initiator_here
     if profile_lifecycle("restart", args):
         return
     system = getattr(args, "system", False)
     restart_all = getattr(args, "all", False)
-    force = getattr(args, "force", False)
     # `--all` targets the ONE host multiplexer and _restart_all does its own ownership check with
     # the right one-liner; running the generic named-profile guard first made that branch
     # unreachable for `-p X gateway restart --all` (it printed a bare `gateway restart` instead).
     if not restart_all:
-        _guard_named_profile_under_multiplexer(force=force)
+        _guard_named_profile_under_multiplexer(force=getattr(args, "force", False))
     from hermes_cli.gateway_lifecycle_guards import refuse_while_sessions_live
     refuse_while_sessions_live("restart", args)
-    if restart_all and _dispatch_all_via_service_manager_if_s6("restart"):
-        return
-    if not restart_all and _dispatch_via_service_manager_if_s6("restart"):
-        return
+    initiator = getattr(args, "initiator", None) or _current_profile_name()  # its Telegram gets the notices
     if restart_all:
-        _restart_all(system, getattr(args, "detach", False))
+        if not _dispatch_all_via_service_manager_if_s6("restart"):
+            _restart_all(system, getattr(args, "detach", False), initiator=initiator)
+        return
+    record_restart_initiator_here(initiator)  # past the refusal: every path from here restarts
+    if _dispatch_via_service_manager_if_s6("restart"):
         return
 
     # Reap orphans only past the refusal guards above (#125394): the Desktop backend used to reap
@@ -5331,7 +5331,7 @@ def _cmd_restart(args):
     _wait_for_api_server_port_free()
     _forget_host_gateway_probe()
     print("Starting gateway...")
-    start_restart_replacement(args, force=force)
+    start_restart_replacement(args, force=getattr(args, "force", False))
 
 
 # ``hermes gateway status`` hints for a manually-run / stopped gateway, keyed by host kind.

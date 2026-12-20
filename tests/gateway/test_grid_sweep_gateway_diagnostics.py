@@ -11,7 +11,7 @@ import pytest
 from gateway.config import HomeChannel, Platform
 from gateway.pairing import PairingStore
 from gateway.run import GatewayRunner
-from gateway.session import SessionSource, build_session_key
+from gateway.session import SessionSource
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
@@ -33,9 +33,7 @@ async def test_shutdown_notice_to_active_chats_and_home_channel_honors_policy(tm
     _configure(tmp_path, monkeypatch, setting)
     runner, adapter = make_restart_runner()
     source = make_restart_source(thread_id="42")
-    session_key = build_session_key(source)
-    runner._running_agents = {session_key: MagicMock()}
-    runner._cache_session_source(session_key, source)
+    runner._note_human_turn(source)  # a person is in this chat
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM, chat_id="home-chat", name="Telegram Home")
 
@@ -50,13 +48,13 @@ async def test_shutdown_notice_to_active_chats_and_home_channel_honors_policy(tm
 
 
 @pytest.mark.asyncio
-async def test_in_chat_restart_ack_to_requester_is_never_suppressed(tmp_path, monkeypatch):
+async def test_in_chat_restart_leaves_the_requester_to_its_ack(tmp_path, monkeypatch):
+    """The requesting chat is answered by the /restart ack and the "restarted" reply, never by the
+    suppressible shutdown advisory; the initiator's home advisory honours the policy."""
     _configure(tmp_path, monkeypatch, True)
     runner, adapter = make_restart_runner()
     source = make_restart_source(thread_id="42")
-    session_key = build_session_key(source)
-    runner._running_agents = {session_key: MagicMock()}
-    runner._cache_session_source(session_key, source)
+    runner._note_human_turn(source)
     restart_source = make_restart_source(thread_id="42")
     restart_source.message_id = "restart-command"
     runner._restart_requested = True
@@ -66,10 +64,8 @@ async def test_in_chat_restart_ack_to_requester_is_never_suppressed(tmp_path, mo
 
     await runner._notify_active_sessions_of_shutdown()
 
-    assert len(adapter.sent_calls) == 1
-    chat_id, message, metadata = adapter.sent_calls[0]
-    assert chat_id == source.chat_id and "Hermes is restarting" in message
-    assert metadata["telegram_reply_to_message_id"] == "restart-command"
+    assert adapter.sent_calls == []
+    assert [t["chat_id"] for t in runner._restart_marker_fields()["targets"]] == ["home-chat"]
 
 
 @pytest.mark.asyncio

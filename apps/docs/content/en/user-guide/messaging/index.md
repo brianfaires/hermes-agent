@@ -987,9 +987,14 @@ Once upstream is healthy, `/platforms resume <name>` clears the breaker and re-a
 
 ### Restart notifications
 
-When the gateway restarts (or is shut down with in-flight sessions), it can send a one-shot "the agent is back" / "the agent was interrupted" message to each platform's home channel. This is controlled per-platform by the `gateway_restart_notification` flag in `config.yaml`, which defaults to `true`:
+When the gateway restarts or shuts down, it sends a one-shot "restarting" / "shutting down" notice, and a "back online" notice when it starts again. One gateway can serve several profiles, but the notices go only to:
 
-The "shutting down" and "online" home-channel notices come as a pair: once a home chat was told the gateway is going down, the next start says it is back online, whatever stopped it (a `/restart`, `hermes gateway restart`, or the service manager, such as `systemctl restart`). A `--replace` takeover sends neither, because the replacing gateway keeps serving. When the gateway is stopped over and over in a short time (a restart loop), it sends at most `gateway.restart_loop_guard.max_restarts` shutdown notices (default 3, chained while the gaps between them stay under `max_gap_seconds`) and then goes quiet until it stays up. The same settings drive the restart-loop breaker for session auto-resume.
+- the **Telegram home channel of the profile that initiated the stop**: the profile whose chat sent `/restart`, or the one `hermes gateway restart` ran as (`--initiator` overrides it). When the initiator is unknown (a crash, the service manager, a host reboot) the launch profile's Telegram home is used;
+- **every chat where a person took a turn in the last 20 minutes**, on any served profile and platform. Messages from bots, internal events (kanban pings, background-process notices) and webhooks don't count.
+
+Other home channels and idle chats get nothing. The chat that sent `/restart` gets its own acknowledgement and a "restarted successfully" reply instead. Each platform can still opt out with the `gateway_restart_notification` flag in `config.yaml`, which defaults to `true`:
+
+The "shutting down" and "online" notices come as a pair: the chats told the gateway is going down are the chats the next start tells it is back online, whatever stopped it (a `/restart`, `hermes gateway restart`, or the service manager, such as `systemctl restart`). A `--replace` takeover sends no home-channel notice, because the replacing gateway keeps serving. When the gateway is stopped over and over in a short time (a restart loop), it sends at most `gateway.restart_loop_guard.max_restarts` home-channel shutdown notices (default 3, chained while the gaps between them stay under `max_gap_seconds`) and then goes quiet until it stays up. The same settings drive the restart-loop breaker for session auto-resume.
 
 Configure the destination with a `home_channel` object containing both `platform` and `chat_id`:
 
@@ -1008,9 +1013,9 @@ gateway:
       # gateway_restart_notification omitted → defaults to true
 ```
 
-Disable it on noisy or low-priority platforms while leaving it on for your primary chat. The notification is sent once per restart, regardless of how many sessions were in flight.
+Disable it on noisy or low-priority platforms while leaving it on for your primary chat. Each chat gets the notice once per restart, regardless of how many sessions were in flight.
 
-A notice that cannot go out yet is kept, not dropped. This covers the home-channel notice and the "restarted successfully" reply to the chat that sent `/restart`. A platform can still be reconnecting, or Telegram can be waiting for its first successful poll. The gateway sends the notice once that platform reconnects or its send path is ready. A `/restart` reply still undelivered 30 minutes later is discarded.
+A notice that cannot go out yet is kept, not dropped. This covers the "back online" notices and the "restarted successfully" reply to the chat that sent `/restart`. A platform can still be reconnecting, or Telegram can be waiting for its first successful poll. The gateway sends the notice once that platform reconnects or its send path is ready. A `/restart` reply still undelivered 30 minutes later is discarded.
 
 ### Typing indicators
 

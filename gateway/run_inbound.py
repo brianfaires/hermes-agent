@@ -253,8 +253,7 @@ class GatewayInboundMixin(
                     logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
                 return None
             # The busy path charged this event on arrival; a drained follow-up must not pay twice.
-            if not getattr(event, "_bot_loop_admitted", False) and not (
-                    self._admit_bot_message_for_source(source) and self._admit_bot_chain(event)):
+            if not getattr(event, "_bot_loop_admitted", False) and not self._admit_inbound_turn(event):
                 return None
             return event, source, False
 
