@@ -867,7 +867,7 @@ class GatewayAuthorizationMixin:
         person wrote is also a human turn for the restart-notice audience (``gateway/restart_audience.py``)."""
         if not (self._admit_bot_message_for_source(event.source) and self._admit_bot_chain(event)):
             return False
-        if not getattr(event, "internal", False):
+        if not (getattr(event, "internal", False) or getattr(event, "_self_injected", False)):
             self._note_human_turn(event.source)
         return True
 

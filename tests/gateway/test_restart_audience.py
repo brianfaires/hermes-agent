@@ -236,6 +236,19 @@ def test_admitted_inbound_messages_count_only_when_a_person_wrote_them(host, kin
     assert [t["chat_id"] for t, _s in runner._active_human_targets()] == (["chat"] if counted else [])
 
 
+@pytest.mark.parametrize("internal", [False, True])
+def test_self_injected_goal_and_heartbeat_prompts_are_not_human_turns(host, internal):
+    """A goal continuation or heartbeat tick is admitted like a message but nobody wrote it."""
+    runner, _bots = host
+    runner._admit_bot_message_for_source = lambda source: True
+    runner._admit_bot_chain = lambda event: True
+    event = runner._synthetic_prompt_event(_person("chat"), "keep going", internal=internal)
+
+    assert runner._admit_inbound_turn(event) is True
+
+    assert runner._active_human_targets() == []
+
+
 def test_cli_stamp_keeps_the_audience_the_stopping_gateway_recorded(host):
     write_planned_restart_marker(recipients={"initiator": "coder", "targets": [{"platform": "telegram",
                                                                                "chat_id": "coder-tg"}]})

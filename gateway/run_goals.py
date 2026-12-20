@@ -120,7 +120,7 @@ class GatewayGoalsMixin:
         source = replace_source(source, message_id=None) if getattr(source, "message_id", None) else source
         return MessageEvent(
             text=text, message_type=MessageType.TEXT, source=source, internal=internal,
-            inherit_channel_pin=True,
+            inherit_channel_pin=True, _self_injected=True,
         )
 
     def _register_heartbeat_watch(self, quick_key: str, source: Any, session_id: str) -> None:
