@@ -40,7 +40,7 @@ from scripts.check_detached_spawns import (
     SKIP_PARTS as _DETACHED_SKIP_PARTS,
 )
 from scripts.ci.check_dockerfile_downloads import matches_dockerfile
-from scripts.code_health import gitio
+from scripts.code_health import bounded, gitio
 from scripts.code_health.guard_runner import SCOPED_PY_GUARD_SCRIPTS
 from scripts.code_health.ruff_runner import resolve_ruff
 
@@ -48,6 +48,8 @@ _JS_EXTS = frozenset({".js", ".jsx", ".cjs", ".mjs", ".ts", ".tsx", ".cts", ".mt
 _ARCHIVE_SUFFIXES = (".tar.gz", ".tgz")
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _PATH_ARG_LIMIT = 500
+# Checker processes at once (each typecheck job is a tsc of its own).
+_PARALLEL = 4
 # Mirrors ALL_ROOTS in scripts/check-windows-footguns.py so scoped footguns match `--all` scope.
 _FOOTGUN_ROOTS = (
     "hermes_cli",
@@ -643,7 +645,7 @@ def plan_checks(
     extra_full = [name for name, triggered in full_triggers.items() if triggered and name != "shebangs"]
     guards = _select_fast_guards(changed, full_shebangs=full_triggers["shebangs"], extra_full=extra_full)
     if guards and (repo / "scripts/check").is_file():
-        guards_argv = [sys.executable, str(repo / "scripts/check"), "--only", ",".join(guards)]
+        guards_argv = [sys.executable, str(repo / "scripts/check"), "--unbounded", "--only", ",".join(guards)]
         if base != _EMPTY_TREE:
             guards_argv.extend(["--base", base])
         jobs.append(CheckJob(f"fast guards ({','.join(guards)})", tuple(guards_argv), repo))
@@ -657,18 +659,10 @@ def plan_checks(
 
 def _run_job(job: CheckJob, env: dict[str, str] | None = None) -> tuple[CheckJob, int, str, float]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        list(job.argv),
-        cwd=job.cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        timeout=300,
-        check=False,
-    )
+    try:
+        proc = bounded.run_owned(job.argv, cwd=job.cwd, env=env, timeout=300)
+    except subprocess.TimeoutExpired:
+        return job, 1, f"timed out after 300s: {' '.join(job.argv)}", time.monotonic() - t0
     elapsed = time.monotonic() - t0
     return job, proc.returncode, (proc.stdout + proc.stderr).strip(), elapsed
 
@@ -685,7 +679,7 @@ def _execute_jobs(
         for job in jobs:
             print(f"{job.label}: {' '.join(job.argv)}")
         return 0
-    workers = min(len(jobs), max(os.cpu_count() or 1, 2))
+    workers = min(len(jobs), _PARALLEL)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda j: _run_job(j, env=env), jobs))
     failed = [r for r in results if r[1] != 0]
@@ -934,7 +928,7 @@ def _run_from_git_stdin(repo: Path, *, base_override: str | None = None, dry_run
     return status
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=REPO)
     parser.add_argument("--base", default=None, help="base revision (default: merge-base with origin/main)")
@@ -943,6 +937,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from-stdin", action="store_true", help="read git pre-push ref lines from stdin")
     parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
     args = parser.parse_args(argv)
+    # Not the host's bounded scope: a push must never queue on its lock behind a test suite, and
+    # this changed-files pass stays small (no ty, at most _PARALLEL jobs, each owning its group).
+    if bound:
+        bounded.kill_owned_groups_on_signals()
 
     repo = args.repo.resolve()
     # git exports GIT_DIR without GIT_WORK_TREE to hooks run from a linked worktree, and a check
@@ -976,4 +974,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(bound=True))

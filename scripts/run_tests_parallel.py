@@ -34,7 +34,8 @@ Usage:
     pytest failure. Tokens after ``--`` are never validated.
 
 Environment:
-    HERMES_TEST_WORKERS  Override worker count (default: os.cpu_count())
+    HERMES_TEST_WORKERS  Override worker count (default: os.cpu_count(), at most
+                         the CPU quota of this process's cgroup, e.g. a capped scope)
     HERMES_TEST_PATHS    Override discovery roots (colon-sep; on Windows
                          ';' also works and drive letters are handled;
                          default: 'tests')
@@ -1458,6 +1459,24 @@ def _apply_slice_if_requested(files: list[Path], slice_index: int | None, slice_
     return files, test_counts, sum(test_counts.values())
 
 
+def _cgroup_cpu_quota() -> int | None:
+    """Whole CPUs this process's cgroup v2 may use (``cpu.max``), or None when unlimited/unknown."""
+    try:
+        rel = Path("/proc/self/cgroup").read_text(encoding="utf-8").split("0::", 1)[1].split("\n", 1)[0]
+        quota, period = Path(f"/sys/fs/cgroup{rel}/cpu.max").read_text(encoding="utf-8").split()
+        return None if quota == "max" else -(-int(quota) // int(period))  # 150% -> 2
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _default_jobs() -> int:
+    if os.environ.get("HERMES_TEST_WORKERS"):
+        return int(os.environ["HERMES_TEST_WORKERS"])
+    # Under a CPU quota (the host's bounded check scope: 4 cores) workers past it add memory, not speed.
+    cpus, quota = os.cpu_count() or 4, _cgroup_cpu_quota()
+    return min(cpus, quota) if quota else cpus
+
+
 def main() -> int:
     _make_stdio_glyph_safe()
     parser = argparse.ArgumentParser(
@@ -1465,8 +1484,8 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-j", "--jobs", type=int,
-                        default=int(os.environ.get("HERMES_TEST_WORKERS") or (os.cpu_count() or 4)),
-                        help="Parallel worker count (default: $HERMES_TEST_WORKERS or cpu_count)")
+                        default=_default_jobs(), help="Parallel worker count (default: $HERMES_TEST_WORKERS,"
+                        " else cpu_count, at most the cgroup's CPU quota)")
     parser.add_argument(
         "--paths",
         default=os.environ.get("HERMES_TEST_PATHS", ":".join(_DEFAULT_ROOTS)),

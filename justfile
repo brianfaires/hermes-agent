@@ -63,13 +63,13 @@ fix:
 # Run every JS workspace check
 [group('check')]
 check-js:
-    pnpm -r check
+    scripts/bounded-run pnpm -r check
 
 # Run every JS workspace check in parallel, as CI does (`--shard 1/2`: CI's first shard; `--list`)
 [group('check')]
 [positional-arguments]
 check-js-ci *args:
-    node .github/scripts/run-workspace-checks.mjs "$@"
+    scripts/bounded-run node .github/scripts/run-workspace-checks.mjs "$@"
 
 # Fail when the committed icons differ from the generator's output (scripts/ci/check_icons.sh)
 [group('check')]
@@ -115,8 +115,7 @@ test-all:
 # Run every JS workspace's tests (builds @hermes/ink first, as the TUI's check does)
 [group('test')]
 test-js:
-    pnpm --dir ui-tui run build:ink
-    pnpm -r test
+    scripts/bounded-run bash -c 'pnpm --dir ui-tui run build:ink && pnpm -r test'
 
 # Run the plugin-catalog tests, the files scripts/ci/catalog_test_files.py selects
 [group('test')]

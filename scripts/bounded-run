@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run a command inside the host's bounded check scope when the host provides one.
+#
+#   scripts/bounded-run [--timeout SECS] [--] COMMAND [ARGS...]
+#   scripts/bounded-run --needed    # exit 0 when a run here would be moved into the scope
+#
+# `run-bounded-check` (a host tool, not part of this repo) runs COMMAND in a systemd user scope
+# with memory/CPU/task caps, one suite at a time host-wide, and stops the whole scope (orphans
+# included) on exit, timeout or signal. A command already inside such a scope (a nested run, or
+# a test under scripts/run_tests.sh, whose `env -i` children keep the cgroup) and every host
+# without the tool (CI) run COMMAND directly. scripts/code_health/bounded.py is the Python twin.
+set -euo pipefail
+
+inside_scope() {
+  [ -n "${HERMES_BOUNDED_CHECK_SCOPE:-}" ] || grep -q '/hermes-bounded-check-' /proc/self/cgroup 2>/dev/null
+}
+
+find_wrapper() {
+  local found home
+  found="$(command -v run-bounded-check 2>/dev/null || true)"
+  if [ -z "$found" ]; then
+    # Agent shells fake HOME and PATH; the OS account's ~/.local/bin still holds it.
+    home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -n "$home" ] && [ -x "$home/.local/bin/run-bounded-check" ]; then
+      found="$home/.local/bin/run-bounded-check"
+    fi
+  fi
+  printf '%s' "$found"
+}
+
+wrapper=""
+inside_scope || wrapper="$(find_wrapper)"
+
+if [ "${1:-}" = "--needed" ]; then
+  [ -n "$wrapper" ]
+  exit
+fi
+
+opts=()
+if [ "${1:-}" = "--timeout" ]; then
+  opts=(--timeout "$2")
+  shift 2
+fi
+[ "${1:-}" = "--" ] && shift
+if [ $# -eq 0 ]; then
+  echo "usage: scripts/bounded-run [--timeout SECS] [--] COMMAND [ARGS...] | --needed" >&2
+  exit 2
+fi
+
+[ -n "$wrapper" ] || exec "$@"
+# The wrapper starts COMMAND as a background job, which gets /dev/null for stdin: hand stdin over
+# on a spare descriptor (`run_tests.sh --files-from -`). bash picks it at 10 or above, clear of the
+# wrapper's lock on fd 9.
+if ! (exec 3<&0) 2>/dev/null; then  # stdin closed: nothing to hand over
+  exec "$wrapper" ${opts[@]+"${opts[@]}"} -- "$@"
+fi
+exec {stdin_fd}<&0
+exec "$wrapper" ${opts[@]+"${opts[@]}"} -- bash -c 'exec "$@" <&'"$stdin_fd"' '"$stdin_fd"'<&-' bash "$@"
