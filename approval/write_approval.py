@@ -88,6 +88,12 @@ def stage_write(subsystem: str, payload: dict[str, Any], *, summary: str, origin
         "summary": (summary or "").strip(), "origin": origin or "foreground",
         "created_at": time.time(), "payload": payload,
     }
+    # Fork: who proposed it, so a failed approval reports back to them rather than to the approver.
+    if requested_by := _requested_by():
+        record["requested_by"] = requested_by
+    if subsystem == SKILLS:  # fork: what the write was proposed against (skill_record_superseded)
+        with suppress(Exception):
+            record["base"] = skill_base_fingerprints(payload)
     try:
         atomic_json_write(_pending_path(subsystem, pid), record)
     except Exception as e:  # pragma: no cover - disk failure path
@@ -169,18 +175,30 @@ class GateDecision:
     message: str = ""
 
 
+def _session_env(name: str) -> str:
+    try:
+        from gateway.session_context import get_session_env
+        return get_session_env(name, "") or ""
+    except Exception:  # standalone/tests: process env is the fallback
+        return os.environ.get(name, "") or ""
+
+
+def _requested_by() -> dict[str, str]:
+    """Fork: the Kanban card (and its board) of the worker staging a write; {} outside a worker."""
+    task = _session_env("HERMES_KANBAN_TASK").strip()
+    if not task:
+        return {}
+    board = _session_env("HERMES_KANBAN_BOARD").strip()
+    return {"kanban_task": task, **({"kanban_board": board} if board else {})}
+
+
 def _slash_review_surface() -> bool:
     """Whether the ACTIVE turn has a human who can type ``/<subsystem> pending``: the interactive
     CLI, TUI/desktop (exec route), and chat-gateway sessions all answer it now. Headless worker
     contexts — cron (``HERMES_CRON_SESSION``), kanban (``HERMES_KANBAN_TASK``) and the unattended
     programmatic platforms (api_server, webhook delivery) — have nobody at a prompt, so the staged
     hint must not name a command nobody can deliver (#98330); it names the pending dir instead."""
-    def _env(name: str) -> str:
-        try:
-            from gateway.session_context import get_session_env
-            return get_session_env(name, "") or ""
-        except Exception:  # standalone/tests: process env is the fallback
-            return os.environ.get(name, "") or ""
+    _env = _session_env
     if _env("HERMES_KANBAN_TASK").strip():
         return False
     try:
@@ -591,3 +609,55 @@ def skill_pending_file_changes(record: dict[str, Any]) -> list[tuple[str, str, s
             old_text, new_text = ("", "(empty file)\n") if old is None else ("(empty file)\n", "")
         changes.append((f"{names[skill]}/{label}{suffix}", old_text, new_text))
     return changes
+
+
+# --- Fork: staleness of a staged skill write ---
+
+def _fingerprint(skill_dir: Optional[Path], label: str) -> Optional[str]:
+    """sha256 of the file *label* in *skill_dir* (of every file in it, by path, for ``""``: a
+    delete); None when the skill or the file does not exist."""
+    if skill_dir is None:
+        return None
+    if label:
+        path = skill_dir / label
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    digest = hashlib.sha256()
+    for path in sorted(p for p in skill_dir.rglob("*") if p.is_file()):
+        digest.update(path.relative_to(skill_dir).as_posix().encode("utf-8", "surrogateescape") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def skill_base_fingerprints(payload: dict[str, Any]) -> dict[str, Optional[str]]:
+    """Fork: ``{"<skill>/<file>": sha256 or None}`` for every file a staged skill write changes, as
+    it is on disk now (``"<skill>/"``: the whole skill, for a delete; None: it does not exist). Staged
+    with the record; ``skill_record_superseded`` compares it with disk at approval. An op whose
+    target cannot be read is left out: the approval then relies on the replay alone."""
+    ops = payload.get("operations") if payload.get("action") == "batch" else [payload]
+    prints: dict[str, Optional[str]] = {}
+    for op in ops if isinstance(ops, list) else []:
+        if not isinstance(op, dict) or not isinstance(op.get("name"), str) or not op["name"]:
+            continue
+        action = op.get("action", "")
+        try:
+            label = "" if action == "delete" else _preview_label(action, op)
+            key = f"{op['name']}/{label}"
+            if key not in prints:  # the first op on a file sees it as it was staged against
+                prints[key] = _fingerprint(_find_skill_path(op["name"]), label)
+        except Exception:
+            logger.debug("no base fingerprint for %s on %r", action, op.get("name"), exc_info=True)
+    return prints
+
+
+def skill_record_superseded(record: dict[str, Any]) -> list[str]:
+    """Fork: the files (``<skill>/<file>``) of staged skill write *record* that changed on disk
+    since it was staged, so approving it would no longer apply what was reviewed; [] when none did
+    or the record predates fingerprints."""
+    base = record.get("base")
+    if not isinstance(base, dict) or not base:
+        return []
+    try:
+        now = skill_base_fingerprints(record.get("payload") or {})
+    except Exception:
+        return []
+    return sorted(key for key, digest in base.items() if key in now and now[key] != digest)

@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import re
 from typing import List, Optional
 
 from approval import write_approval as wa
+
+logger = logging.getLogger(__name__)
 
 
 def _fmt_state(subsystem: str) -> str:
@@ -120,9 +124,16 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
         targets = [rec]
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
+    plain = []  # fork: skill writes that did not apply, as (id, the approver's one-line reason)
     for rec in targets:
         if (refused := _hash_refusal(subsystem, rec, rest)) is not None:
             failed.append(f"{rec['id']}: {refused}")
+            continue
+        moved = wa.skill_record_superseded(rec) if subsystem == wa.SKILLS else []
+        if moved and _review_state(rec)[0]:
+            # Fork: a locked-skill approval is of a picture of the change against the files as
+            # they were; once one changed, what was approved is no longer what would apply.
+            plain.append((rec["id"], _skill_failure(rec, "", moved)))
             continue
         ok, msg, result = _apply_one(subsystem, rec, memory_store)
         if ok:
@@ -131,9 +142,14 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
             overwritten.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "replaced"))
             patched.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "patched"))
             removed.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "removed"))
+        elif subsystem == wa.SKILLS:
+            plain.append((rec["id"], _skill_failure(rec, msg, moved)))
         else:
             failed.append(f"{rec['id']}: {msg}")
 
+    if len(targets) == 1 and plain:  # fork: the approver of one change gets one plain line
+        return f"Couldn't apply that change: {plain[0][1]}"
+    failed.extend(f"{pid}: couldn't apply it: {why}" for pid, why in plain)
     out = [f"Approved {applied} {subsystem} write(s)."]
     if overwritten:
         # A memory 'replace' overwrites the WHOLE matched entry (#117952); the approver
@@ -151,6 +167,55 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
         out.append("Failed:")
         out.extend(f"  {f}" for f in failed)
     return "\n".join(out)
+
+
+_TASK_ID = re.compile(r"t_[0-9a-f]{4,32}")
+_COMMENT_ERROR_MAX = 1500
+
+
+def _skill_failure(rec: dict, error: str, moved: list[str]) -> str:
+    """Fork: why staged skill write *rec* did not apply, as one plain sentence for the approver.
+    The applier's own *error* (a patch's near-miss sections, a scan report) is for the agent that
+    proposed the change: it goes to the log and to that agent's Kanban card, never to the chat.
+    *moved* lists the files that changed since it was staged: then it can never apply as reviewed,
+    so it is dropped; otherwise it stays pending."""
+    pid = rec["id"]
+    if moved:
+        wa.discard_pending(wa.SKILLS, pid)
+        error = f"superseded: {', '.join(moved)} changed after it was staged" + (f"; {error}" if error else "")
+    logger.warning("Staged skill write %s (%s) did not apply: %s", pid, rec.get("summary", ""), error)
+    where = _report_to_requester(rec, error, dropped=bool(moved))
+    if moved:
+        return f"the skill was edited after it was proposed, so the proposal was dropped. Nothing changed; {where}."
+    why = "the skill security scan blocked it" if "Security scan blocked" in error else "it failed when applied"
+    return f"{why}, and it stays pending. Nothing changed; {where}."
+
+
+def _report_to_requester(rec: dict, error: str, *, dropped: bool) -> str:
+    """Fork: post *error* on the Kanban card that staged *rec*; returns where the details are."""
+    req = rec.get("requested_by")
+    req = req if isinstance(req, dict) else {}
+    task, board = req.get("kanban_task"), req.get("kanban_board")
+    if not (isinstance(task, str) and _TASK_ID.fullmatch(task)):
+        return "the details are in the log"
+    board = board if isinstance(board, str) and board else None
+    detail = error if len(error) <= _COMMENT_ERROR_MAX else error[:_COMMENT_ERROR_MAX] + "\n… (truncated; full text in the gateway log)"
+    state = ("It was dropped; stage it again against the current skill if it is still wanted." if dropped
+             else f"It stays pending as {rec['id']}.")
+    body = (f"Staged skill write {rec['id']} ({rec.get('summary', '')}) was approved but did not apply. "
+            f"Nothing changed. {state}\n\n```\n{detail}\n```")
+    try:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli.profiles import current_profile_name
+        if board and not kb.board_exists(board):
+            raise ValueError(f"no board {board!r}")
+        with connect_closing(board=board) as conn:
+            kb.add_comment(conn, task, current_profile_name("default") or "hermes", body)
+    except Exception:
+        logger.warning("Could not report skill write %s to Kanban card %s", rec["id"], task, exc_info=True)
+        return "the details are in the log"
+    return f"the details are on Kanban card {task}"
 
 
 def _changed_entries(result: dict, kind: str) -> list[str]:
