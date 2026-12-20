@@ -51,6 +51,16 @@ def parse_exact_service_tier(raw: Any) -> str:
     return parse_service_tier(value) or ""
 
 
+def tier_agent_kwargs(raw_tier: Any, model: Any, provider: Any, base_url: Any, route_overrides: Any = None) -> dict[str, Any]:
+    """``AIAgent`` ``service_tier`` / ``request_overrides`` for a configured tier word: a static tier's
+    route-gated fast overrides over the route's own (fast keys are top-level, so they never collide
+    with its ``extra_body``); auto/cold windows open per request (:func:`effective_request_overrides`)."""
+    from hermes_cli.models import resolve_fast_mode_overrides
+    tier = parse_service_tier(raw_tier)
+    fast = resolve_fast_mode_overrides(model, provider=provider, base_url=base_url, tier=tier) if tier in STATIC_TIERS else None
+    return {"service_tier": tier, "request_overrides": {**(route_overrides or {}), **fast} if fast else route_overrides}
+
+
 def service_tier_word(tier: Any) -> str:
     """The user-facing word for a stored tier (``priority`` -> ``fast``, None/"" -> ``normal``)."""
     return {"priority": "fast", None: "normal", "": "normal"}.get(tier, tier)

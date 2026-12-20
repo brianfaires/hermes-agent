@@ -58,6 +58,15 @@ def _validate_timezone(config: dict[str, Any], issues: list[ConfigIssue]) -> Non
         _issue(issues, "error", f"timezone {name!r} is not a valid IANA zone name", hint)
 
 
+def _validate_platform_agent_overrides(config: dict[str, Any], issues: list[ConfigIssue]) -> None:
+    """Warn on each ``platform_agent_overrides`` entry the runtime ignores (it never fails startup)."""
+    from agent.session_type_overrides import override_problems
+    for problem in override_problems(config):
+        _issue(issues, "warning", problem,
+               "Rows are cron and kanban; each may set only service_tier and reasoning_effort, with the "
+               "values agent.service_tier and agent.reasoning_effort accept")
+
+
 def _container_slots() -> dict[str, str]:
     """Dotted key -> ``"list"``/``"mapping"`` for every slot the schema fixes to a container:
     ``DEFAULT_CONFIG`` (sections included) plus the known-container table for roots it omits."""
