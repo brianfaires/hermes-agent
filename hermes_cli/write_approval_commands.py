@@ -180,6 +180,8 @@ def _skill_failure(rec: dict, error: str, moved: list[str]) -> str:
     *moved* lists the files that changed since it was staged: then it can never apply as reviewed,
     so it is dropped; otherwise it stays pending."""
     pid = rec["id"]
+    scan_blocked = "Security scan blocked" in error
+    moved = [] if scan_blocked else moved  # blocked whatever the file holds: that is the reason
     if moved:
         wa.discard_pending(wa.SKILLS, pid)
         error = f"superseded: {', '.join(moved)} changed after it was staged" + (f"; {error}" if error else "")
@@ -187,12 +189,14 @@ def _skill_failure(rec: dict, error: str, moved: list[str]) -> str:
     where = _report_to_requester(rec, error, dropped=bool(moved))
     if moved:
         return f"the skill was edited after it was proposed, so the proposal was dropped. Nothing changed; {where}."
-    why = "the skill security scan blocked it" if "Security scan blocked" in error else "it failed when applied"
+    why = "the skill security scan blocked it" if scan_blocked else "it failed when applied"
     return f"{why}, and it stays pending. Nothing changed; {where}."
 
 
 def _report_to_requester(rec: dict, error: str, *, dropped: bool) -> str:
-    """Fork: post *error* on the Kanban card that staged *rec*; returns where the details are."""
+    """Fork: post *error* on the Kanban card that staged *rec*; returns where the details are.
+    ``requested_by`` is as agent-writable as the rest of the record (outside ``record_hash``): at
+    worst it points this note at another card, which any worker can comment on anyway."""
     req = rec.get("requested_by")
     req = req if isinstance(req, dict) else {}
     task, board = req.get("kanban_task"), req.get("kanban_board")
@@ -276,6 +280,11 @@ def _diff(rest: list[str]) -> str:
     locked, malformed = _review_state(rec)
     if malformed:
         out += f"This record is malformed ({malformed}) and will not apply. Reject it: /skills reject {rec['id']}\n\n"
+    elif locked and (moved := wa.skill_record_superseded(rec)):
+        # Fork: approve drops it (_approve): what was proposed was reviewed against other files.
+        return out + (f"This changes locked skill {', '.join(locked)}, and {', '.join(moved)} changed after it "
+                      f"was proposed, so it is out of date and will not apply. Reject it with /skills reject "
+                      f"{rec['id']} and propose the change again.")
     elif locked:  # the hash binds the approval to exactly this diff
         out += (f"This changes locked skill {', '.join(locked)}. Apply exactly the change below with:\n"
                 f"  /skills approve {rec['id']} {record_hash(rec)}\n\n")

@@ -618,21 +618,26 @@ def _fingerprint(skill_dir: Optional[Path], label: str) -> Optional[str]:
     delete); None when the skill or the file does not exist."""
     if skill_dir is None:
         return None
+    def file_digest(path: Path) -> bytes:
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").digest()
     if label:
         path = skill_dir / label
-        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        return file_digest(path).hex() if path.is_file() else None
     digest = hashlib.sha256()
     for path in sorted(p for p in skill_dir.rglob("*") if p.is_file()):
         digest.update(path.relative_to(skill_dir).as_posix().encode("utf-8", "surrogateescape") + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        digest.update(file_digest(path))
     return digest.hexdigest()
 
 
-def skill_base_fingerprints(payload: dict[str, Any]) -> dict[str, Optional[str]]:
+def skill_base_fingerprints(payload: Any) -> dict[str, Optional[str]]:
     """Fork: ``{"<skill>/<file>": sha256 or None}`` for every file a staged skill write changes, as
     it is on disk now (``"<skill>/"``: the whole skill, for a delete; None: it does not exist). Staged
     with the record; ``skill_record_superseded`` compares it with disk at approval. An op whose
     target cannot be read is left out: the approval then relies on the replay alone."""
+    if not isinstance(payload, dict):
+        return {}
     ops = payload.get("operations") if payload.get("action") == "batch" else [payload]
     prints: dict[str, Optional[str]] = {}
     for op in ops if isinstance(ops, list) else []:
@@ -644,7 +649,7 @@ def skill_base_fingerprints(payload: dict[str, Any]) -> dict[str, Optional[str]]
             key = f"{op['name']}/{label}"
             if key not in prints:  # the first op on a file sees it as it was staged against
                 prints[key] = _fingerprint(_find_skill_path(op["name"]), label)
-        except Exception:
+        except (OSError, ValueError):
             logger.debug("no base fingerprint for %s on %r", action, op.get("name"), exc_info=True)
     return prints
 
@@ -656,8 +661,5 @@ def skill_record_superseded(record: dict[str, Any]) -> list[str]:
     base = record.get("base")
     if not isinstance(base, dict) or not base:
         return []
-    try:
-        now = skill_base_fingerprints(record.get("payload") or {})
-    except Exception:
-        return []
+    now = skill_base_fingerprints(record.get("payload"))
     return sorted(key for key, digest in base.items() if key in now and now[key] != digest)

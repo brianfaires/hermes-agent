@@ -1541,8 +1541,11 @@ class TestLockedGuard:
             skill_md = d / "SKILL.md"
             skill_md.write_text(skill_md.read_text().replace("# Test Skill", "# Test Skill, edited"))
             edited = self._tree(d)
+            diff = handle_pending_subcommand(wa.SKILLS, ["diff", pid])
             with caplog.at_level(logging.WARNING):
                 out = handle_pending_subcommand(wa.SKILLS, ["approve", pid, record_hash(rec)])
+        # /skills diff no longer offers an approve command for it.
+        assert "is out of date and will not apply" in diff and "/skills approve" not in diff, diff
         assert out == ("Couldn't apply that change: the skill was edited after it was proposed, so the proposal "
                        f"was dropped. Nothing changed; the details are on Kanban card {task}.")
         assert self._tree(d) == edited
