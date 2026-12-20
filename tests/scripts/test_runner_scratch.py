@@ -19,6 +19,7 @@ def test_default_scratch_uses_var_tmp(monkeypatch, override):
         monkeypatch.setenv("HERMES_TEST_SCRATCH_ROOT", override)
     monkeypatch.setenv("TMPDIR", "/unused-temp")
     monkeypatch.setattr(runner.os.path, "isdir", lambda path: path == "/var/tmp")
+    monkeypatch.setattr(runner.os, "access", lambda path, mode: True)
     mkdir = Mock()
     monkeypatch.setattr(runner.os, "makedirs", mkdir)
 
@@ -26,6 +27,22 @@ def test_default_scratch_uses_var_tmp(monkeypatch, override):
 
     assert root == f"/var/tmp/hermes-pytest-{os.getuid()}"
     mkdir.assert_called_once_with(root, exist_ok=True)
+
+
+@pytest.mark.platforms("linux")
+def test_a_read_only_var_tmp_falls_back_to_tempdir(tmp_path, monkeypatch):
+    # Codex's workspace-write sandbox mounts /var/tmp read-only and keeps the temp dir writable.
+    monkeypatch.delenv("HERMES_TEST_SCRATCH_ROOT", raising=False)
+    monkeypatch.setattr(runner.os.path, "isdir", lambda path: path == "/var/tmp")
+    monkeypatch.setattr(runner.os, "access", lambda path, mode: path != "/var/tmp")
+    monkeypatch.setattr(runner.tempfile, "gettempdir", lambda: str(tmp_path))
+    mkdir = Mock()
+    monkeypatch.setattr(runner.os, "makedirs", mkdir)
+
+    root = Path(runner._runner_scratch_root())
+
+    assert root == tmp_path / f"hermes-pytest-{os.getuid()}"
+    mkdir.assert_called_once_with(str(root), exist_ok=True)
 
 
 @pytest.mark.parametrize("override", [None, ""])

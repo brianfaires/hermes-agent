@@ -2,6 +2,7 @@
   "title": "Developer Guide",
   "pages": [
     "contributing",
+    "agent-verification",
     "worktree-ui-dev",
     "desktop-rig",
     "(architecture)",

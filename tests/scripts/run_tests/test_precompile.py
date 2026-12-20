@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
 import subprocess
 import sys
@@ -65,3 +66,22 @@ def test_deleted_sources_are_not_counted_as_precompiled(tmp_path) -> None:
     )
     assert result.returncode == 0, result.stderr.decode()
     assert "precompiled 1/1 files" in result.stdout.decode()
+
+
+def test_no_process_pool_is_one_warning_line_not_a_traceback(tmp_path, monkeypatch, capsys) -> None:
+    # Codex's sandbox denies the AF_UNIX bind the pool's forkserver needs.
+    module = _load()
+
+    class _DeniedPool:
+        def __init__(self, *args, **kwargs):
+            raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(module, "ProcessPoolExecutor", _DeniedPool)
+    (tmp_path / "mod.py").write_bytes(b"VALUE = 1\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"mod.py\0")))
+
+    assert module.main() == 1
+    assert capsys.readouterr().out.strip() == (
+        "no process pool here ([Errno 1] Operation not permitted); test processes compile on import"
+    )

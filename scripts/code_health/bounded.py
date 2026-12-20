@@ -5,7 +5,8 @@ Two jobs:
 * ``wrapper_for_this_run`` / ``reexec_bounded``: when the host provides ``run-bounded-check``
   (a capped systemd user scope with one host-wide lock and whole-scope teardown), an entry point
   re-executes itself inside it. A run already inside such a scope (a nested ``scripts/check``, a
-  test under ``scripts/run_tests.sh``) runs directly; so does every host without the wrapper (CI).
+  test under ``scripts/run_tests.sh``) runs directly; so does every host without the wrapper (CI)
+  or without a user systemd manager to run it (an agent's sandbox).
   ``scripts/bounded-run`` is the shell twin, for shell entry points and ``just`` recipes.
 * ``run_owned``: run a child in its own process group and kill the whole group on timeout, error
   or a signal to this process, so grandchildren (``lint_baseline`` -> ``ty``) cannot outlive it.
@@ -63,11 +64,35 @@ def _find_wrapper() -> str | None:
     return str(candidate) if os.access(candidate, os.X_OK) else None
 
 
+def _user_manager_reachable() -> bool:
+    """What the wrapper needs before it can create a scope: ``systemd-run`` and a user manager
+    that answers. A sandboxed agent shell (Codex's workspace-write sandbox denies AF_UNIX
+    connects) has the wrapper on disk but no manager, and the wrapper then refuses with 70."""
+    if not (shutil.which("systemd-run") and shutil.which("systemctl")):
+        return False
+    env = dict(os.environ)
+    runtime = env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")  # windows-footgun: ok — POSIX only
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
+    try:
+        probe = subprocess.run(
+            ["systemctl", "--user", "show-environment"], env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
 def wrapper_for_this_run() -> str | None:
     """The wrapper to re-execute under, or None when this run must go on directly."""
     if sys.platform == "win32" or inside_bounded_scope():
         return None
-    return _find_wrapper()
+    wrapper = _find_wrapper()
+    if wrapper and not _user_manager_reachable():
+        print(f"{WRAPPER}: no user systemd manager reachable here (an agent sandbox?); "
+              "running unbounded", file=sys.stderr)
+        return None
+    return wrapper
 
 
 def reexec_bounded(argv: Sequence[str], *, timeout_s: int, wrapper: str | None = None) -> None:

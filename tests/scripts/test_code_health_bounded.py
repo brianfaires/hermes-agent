@@ -117,6 +117,49 @@ def test_the_wrapper_is_found_on_path(tmp_path: Path, monkeypatch: pytest.Monkey
     assert bounded._find_wrapper() == str(wrapper)
 
 
+def _fake_host(tmp_path: Path, *, manager_answers: bool) -> Path:
+    """A PATH dir holding a wrapper stand-in that refuses like the real one (70, nothing run)
+    when there is no user manager, plus systemd-run and a systemctl that answers or not."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {
+        "run-bounded-check": "echo wrapper-refused >&2\nexit 70\n",
+        "systemd-run": "exit 0\n",
+        "systemctl": f"exit {0 if manager_answers else 1}\n",
+    }.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    return bin_dir
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("manager_answers", [True, False])
+def test_the_wrapper_is_used_only_where_a_user_manager_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager_answers: bool,
+) -> None:
+    # An agent sandbox (Codex workspace-write) sees the wrapper on disk but cannot reach systemd.
+    bin_dir = _fake_host(tmp_path, manager_answers=manager_answers)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(bounded, "inside_bounded_scope", lambda: False)
+    expected = str(bin_dir / "run-bounded-check") if manager_answers else None
+    assert bounded.wrapper_for_this_run() == expected
+
+
+@pytest.mark.platforms("linux")
+def test_the_shell_twin_runs_directly_where_no_user_manager_answers(tmp_path: Path) -> None:
+    bin_dir = _fake_host(tmp_path, manager_answers=False)
+    cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+    if "/hermes-bounded-check-" in cgroup:
+        pytest.skip("already inside a bounded scope, where bounded-run never looks for the wrapper")
+    proc = subprocess.run(
+        ["bash", str(REPO / "scripts/bounded-run"), "--", "echo", "ran"],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert (proc.returncode, proc.stdout.strip()) == (0, "ran"), proc.stderr
+    assert "running unbounded" in proc.stderr
+
+
 def _load_check():
     loader = importlib.machinery.SourceFileLoader("_scripts_check_bounded", str(REPO / "scripts/check"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
