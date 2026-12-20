@@ -113,6 +113,7 @@ def _runner(entries, *, per_user=False):
     store._entries = {e.session_key: e for e in entries}
     store.list_sessions.side_effect = lambda *a, **k: list(store._entries.values())
     store._generate_session_key.side_effect = lambda s: build_session_key(s, thread_sessions_per_user=per_user)
+    store._has_active_processes_safe.return_value = False
     runner.session_store = store
     runner._running_agents = {}
     runner._end_route_conversation = AsyncMock(
@@ -157,6 +158,36 @@ class TestRunnerEndsThreadSessions:
 
         assert asyncio.run(runner._end_closed_thread_sessions(_thread_source(), locked=True)) == 1
 
+    def test_archive_keeps_session_with_background_work(self, monkeypatch):
+        mine = _entry(_thread_source(), "s-mine")
+        runner = _runner([mine])
+        runner.session_store._has_active_processes_safe.return_value = True
+
+        assert asyncio.run(runner._end_closed_thread_sessions(_thread_source(), locked=False)) == 0
+
+        runner.session_store._has_active_processes_safe.return_value = False
+        monkeypatch.setattr("agent.subagents.background.has_live_for_session",
+                            lambda **kw: kw == {"session_key": mine.session_key, "parent_session_id": "s-mine"})
+        assert asyncio.run(runner._end_closed_thread_sessions(_thread_source(), locked=False)) == 0
+        runner._end_route_conversation.assert_not_awaited()
+
+        assert asyncio.run(runner._end_closed_thread_sessions(_thread_source(), locked=True)) == 1
+
+    def test_already_ended_unused_session_is_not_churned(self):
+        fresh = _entry(_thread_source(), "s-fresh")
+        fresh.is_fresh_reset = True
+        runner = _runner([fresh])
+
+        assert asyncio.run(runner._end_closed_thread_sessions(_thread_source(), locked=True)) == 0
+        runner._end_route_conversation.assert_not_awaited()
+
+    def test_end_messages_are_not_posted_into_the_closed_thread(self):
+        runner = _runner([_entry(_thread_source(), "s-mine")])
+
+        asyncio.run(runner._end_closed_thread_sessions(_thread_source(), locked=False))
+
+        assert runner._end_route_conversation.await_args.kwargs == {"deliver_end_messages": False}
+
     def test_no_bound_session_is_a_no_op(self):
         runner = _runner([_entry(_thread_source("888"), "s-other")])
 
@@ -186,6 +217,10 @@ async def test_thread_close_runs_new_session_boundary_end_to_end():
     runner.session_store._entries = {key: entry}
     runner.session_store.list_sessions.return_value = [entry]
     runner.session_store.reset_session.return_value = fresh
+    runner.session_store._has_active_processes_safe.return_value = False
+    runner.session_store._profile_home_for_key.return_value = None
+    runner._finalize_session_off_loop = AsyncMock(return_value=["goodbye from a plugin"])
+    runner._deliver_session_end_messages = AsyncMock()
     runner.session_store._generate_session_key.side_effect = lambda s: build_session_key(s)
     runner._running_agents = {}
     runner._pending_messages = {}
@@ -198,6 +233,8 @@ async def test_thread_close_runs_new_session_boundary_end_to_end():
     runner.session_store.reset_session.assert_called_once_with(key)
     assert key not in runner._session_model_overrides
     runner.adapters[Platform.DISCORD].send.assert_not_awaited()  # no reply into the closed thread
+    runner._finalize_session_off_loop.assert_awaited_once()
+    runner._deliver_session_end_messages.assert_not_awaited()  # posting would reopen the thread
 
 
 class TestPlatformEventBoundary:
@@ -241,3 +278,30 @@ class TestPlatformEventBoundary:
         asyncio.run(runner._handle_gateway_platform_event(event, _thread_source()))
 
         runner._end_closed_thread_sessions.assert_not_awaited()
+
+
+def test_secondary_bot_event_runs_in_its_routed_runtime_scope(monkeypatch):
+    """A secondary bot routed to another runtime profile ends that runtime's sessions (#139726)."""
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda name: Path("/profiles/bot"))
+    runner._canonicalize = lambda source, **_: SimpleNamespace(runtime_home=Path("/profiles/runtime"))
+    scopes = []
+
+    @contextmanager
+    def scope(home):
+        scopes.append(home)
+        yield
+
+    monkeypatch.setattr("gateway.run._profile_runtime_scope", scope)
+    runner._handle_gateway_platform_event = AsyncMock()
+    handler = runner._make_profile_platform_event_handler("bot")
+
+    asyncio.run(handler({"platform": "discord", "event_type": "thread_closed", "payload": {}}, _thread_source()))
+
+    assert scopes == [Path("/profiles/runtime")]
+    runner._handle_gateway_platform_event.assert_awaited_once()

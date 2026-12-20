@@ -1831,8 +1831,10 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         profile_home = self._routed_profile_home(profile_name)
 
         async def _handler(event, source):
-            self._canonicalize(source, transport_profile=profile_name)
-            with self._scope_or_null(_profile_runtime_scope, profile_home):
+            identity = self._canonicalize(source, transport_profile=profile_name)
+            # The routed runtime's scope, as the message handler uses: a thread_closed ends that
+            # runtime's sessions through its authority (#139726).
+            with self._scope_or_null(_profile_runtime_scope, self._routed_runtime_home(identity, profile_home)):
                 return await self._handle_gateway_platform_event(event, source)
 
         return _handler

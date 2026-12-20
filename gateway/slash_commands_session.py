@@ -293,9 +293,10 @@ class GatewaySessionCommandsMixin:
                 session_key, cleanup_exc)
 
     async def _fire_session_reset_hooks(self, source: SessionSource, session_key: str, old_sid,
-                                        new_sid) -> None:
+                                        new_sid, *, deliver_end_messages: bool = True) -> None:
         """Session-boundary hooks: plugin finalize (off-loop + bounded — trace exports can block
-        arbitrarily), then session:end and session:reset."""
+        arbitrarily), then session:end and session:reset. Without ``deliver_end_messages`` the
+        finalize text is logged, not posted (posting into a closed Discord thread reopens it)."""
         platform_value = source.platform.value if source.platform else ""
         with contextlib.suppress(Exception):
             # session_key: the reset runs unscoped (confirm button, main loop), so finalize enters the
@@ -303,7 +304,10 @@ class GatewaySessionCommandsMixin:
             messages = await self._finalize_session_off_loop(
                 session_id=old_sid, platform=platform_value, reason="new_session",
                 old_session_id=old_sid, new_session_id=new_sid, session_key=session_key)
-            await self._deliver_session_end_messages(messages, source=source, session_key=session_key)
+            if deliver_end_messages:
+                await self._deliver_session_end_messages(messages, source=source, session_key=session_key)
+            elif messages:
+                logger.info("Session %s ended without a chat to post %d end message(s) into", old_sid, len(messages))
         hook_payload = {"platform": platform_value, "user_id": source.user_id, "session_key": session_key}
         # Gateway event-hook registries resolve from the ambient profile home. /new can arrive on an
         # unscoped callback, so bind the owner of the session that ended: the key names it, like the
@@ -394,9 +398,10 @@ class GatewaySessionCommandsMixin:
         """A Discord thread was archived, closed or locked: end every conversation routed to it in
         the profile *source* is scoped to, as /new would, without a reply or a new thread. Its next
         message (reopening the thread) starts fresh; /resume still reaches the ended one. A thread
-        only archived while one of its turns runs is left alone: that turn's reply reopens it, and
-        auto-archive of a quiet thread must not cancel a long silent turn. A lock always ends.
-        Returns how many conversations ended."""
+        only archived while its session has live work (a turn, background process or delegation)
+        is left alone: auto-archive of a quiet thread must not kill that work, and its reply reopens
+        the thread. A lock always ends. Plugin session-end text is logged, not posted: a post would
+        reopen the thread. Returns how many conversations ended."""
         from gateway.session_identity import replace_source
         # Without a participant the key is the thread's shared one; per-user thread keys
         # (thread_sessions_per_user) extend it with ``:<user>``.
@@ -406,20 +411,40 @@ class GatewaySessionCommandsMixin:
             session_key = entry.session_key
             if session_key != base and not session_key.startswith(base + ":"):
                 continue
-            if not locked and session_key in self._running_agents:
-                logger.info("Discord thread %s archived mid-turn; session %s kept", source.thread_id, session_key)
+            if entry.is_fresh_reset:
+                continue  # already ended (the previous close or a /new) and unused since
+            if not locked and self._thread_session_has_live_work(entry):
+                logger.info("Discord thread %s archived while session %s has live work; kept",
+                            source.thread_id, session_key)
                 continue
             origin = entry.origin or source
-            old_sid, new_entry, _paused = await self._end_route_conversation(origin, session_key)
+            old_sid, new_entry, paused = await self._end_route_conversation(
+                origin, session_key, deliver_end_messages=False)
             if new_entry is not None:
                 await self._fire_plugin_session_reset(
                     origin, session_key, old_sid, new_entry.session_id)
             ended += 1
-            logger.info("Discord thread %s %s: ended session %s (%s)", source.thread_id,
-                        "locked" if locked else "archived", old_sid, session_key)
+            logger.info("Discord thread %s %s: ended session %s (%s)%s", source.thread_id,
+                        "locked" if locked else "archived", old_sid, session_key,
+                        f"; {paused} paused input(s) stay saved on it" if paused else "")
         return ended
 
-    async def _end_route_conversation(self, source: SessionSource, session_key: str, *, arrival=None):
+    def _thread_session_has_live_work(self, entry) -> bool:
+        """A running turn, background process or background delegation, failing closed."""
+        if entry.session_key in self._running_agents:
+            return True
+        if self.session_store._has_active_processes_safe(entry.session_key, context="discord thread archive"):
+            return True
+        try:
+            from agent.subagents.background import has_live_for_session
+            return has_live_for_session(session_key=entry.session_key, parent_session_id=entry.session_id)
+        except Exception:
+            logger.warning("Could not read background delegations for %s; keeping it", entry.session_key,
+                           exc_info=True)
+            return True
+
+    async def _end_route_conversation(self, source: SessionSource, session_key: str, *, arrival=None,
+                                      deliver_end_messages: bool = True):
         """/new's conversation boundary for *session_key*: stop its turn, tear down the cached agent
         and conversation-scoped state, rotate the route to a fresh session id and fire the
         session-end hooks. Returns ``(old_session_id, new_entry, paused_count)``; ``new_entry`` is
@@ -429,12 +454,8 @@ class GatewaySessionCommandsMixin:
         # Evict the running-agent slot now that the generation is bumped: the in-flight run's own
         # guarded release (old generation) returns False and would leave a zombie slot that silently
         # drops all later messages. Idempotent, so the run's finally calling it again is harmless.
-        self._release_running_agent_state(session_key)
+        self._release_running_agent_state(session_key)  # (#28686)
         # Snapshot the old entry so on_session_finalize can report the expiring session id.
-        # Evict the running-agent slot now that the generation is bumped. The in-flight run's own guarded
-        # release (run_generation=old) will return False and leave its dead agent behind; clearing here
-        # keeps the slot from becoming a zombie that silently drops all later messages (#28686). Idempotent,
-        # so the run's finally calling it again is harmless.
         old_entry = self.session_store._entries.get(session_key)
         # The user ended this chat: its prepared summary must not be saved for it as the agent closes.
         from agent.prepared_compaction import forget_for_agent, forget_saved
@@ -464,7 +485,8 @@ class GatewaySessionCommandsMixin:
             await move_route_wakes(self, session_key, _old_sid)  # main #114456: a parked wake survives /new
             paused_count = await paused_followers(self, _old_sid)
         await self._fire_session_reset_hooks(source, session_key, _old_sid,
-                                             new_entry.session_id if new_entry else None)
+                                             new_entry.session_id if new_entry else None,
+                                             deliver_end_messages=deliver_end_messages)
         return _old_sid, new_entry, paused_count
 
     async def _run_prompted_new(self, event: MessageEvent) -> Optional[tuple[bool, Optional[str]]]:
