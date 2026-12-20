@@ -23,6 +23,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 if sys.platform != "win32":
+    import fcntl
     import pwd
 
 WRAPPER = "run-bounded-check"
@@ -31,6 +32,8 @@ WRAPPER = "run-bounded-check"
 # test runner's ``env -i`` children), so it is the authoritative "already inside" signal.
 _SCOPE_MARK = "/hermes-bounded-check-"
 _STOP_GRACE_S = 5.0
+# The wrapper holds its lock on fd 9 and closes it for the command: hand stdin over above that.
+_HANDOVER_MIN_FD = 10
 
 _live_groups: set[int] = set()
 _live_lock = threading.RLock()  # re-entrant: the signal handler runs on the main thread
@@ -78,7 +81,7 @@ def reexec_bounded(argv: Sequence[str], *, timeout_s: int, wrapper: str | None =
         return
     command = list(argv)
     try:
-        stdin_fd = os.dup(0)
+        stdin_fd = fcntl.fcntl(0, fcntl.F_DUPFD, _HANDOVER_MIN_FD)  # windows-footgun: ok — POSIX only
     except OSError:  # stdin closed: nothing to hand over
         stdin_fd = None
     if stdin_fd is not None:

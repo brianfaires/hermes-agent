@@ -49,6 +49,10 @@ fi
 
 [ -n "$wrapper" ] || exec "$@"
 # The wrapper starts COMMAND as a background job, which gets /dev/null for stdin: hand stdin over
-# on a spare descriptor (`run_tests.sh --files-from -`, git's pre-push ref lines).
+# on a spare descriptor (`run_tests.sh --files-from -`). bash picks it at 10 or above, clear of the
+# wrapper's lock on fd 9.
+if ! (exec 3<&0) 2>/dev/null; then  # stdin closed: nothing to hand over
+  exec "$wrapper" ${opts[@]+"${opts[@]}"} -- "$@"
+fi
 exec {stdin_fd}<&0
 exec "$wrapper" ${opts[@]+"${opts[@]}"} -- bash -c 'exec "$@" <&'"$stdin_fd"' '"$stdin_fd"'<&-' bash "$@"

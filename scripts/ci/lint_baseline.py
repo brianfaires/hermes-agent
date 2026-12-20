@@ -24,7 +24,7 @@ import threading
 import tomllib
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -50,9 +50,10 @@ DEFAULT_TY_EXCLUDE_PREFIXES: tuple[str, ...] = ("tests",)
 _TY_ENV_STRIP = frozenset({"VIRTUAL_ENV", "PYTHONPATH", "CONDA_PREFIX", "PYTHONHOME"})
 _SAFE_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9A-Za-z_-]+)*$")
 _SAFE_OUTPUT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-# One ty scan at a time per process: a full-repo scan holds ~2.7 GB, and head and base scans
-# side by side (twice, with a concurrent scripts/check) exhausted a 16 GB host.
-_TY_SLOT = threading.Lock()
+# Inside the host's bounded scope, one ty scan at a time: a full-repo scan holds ~2.7 GB, and head
+# and base scans side by side (twice, with a concurrent scripts/check) exhausted a 16 GB host.
+# Elsewhere (CI runners) they still run side by side.
+_TY_LOCK = threading.Lock()
 # Commands that scan the repo; run locally, they go inside the host's bounded scope.
 _HEAVY_COMMANDS = frozenset({"generate", "diff", "ty-gate"})
 
@@ -290,7 +291,7 @@ def _run_ty(
             return "[]"
         cmd.extend(["--", *files])
     ty_env = {k: v for k, v in os.environ.items() if k not in _TY_ENV_STRIP}
-    with _TY_SLOT:
+    with _TY_LOCK if bounded.inside_bounded_scope() else nullcontext():
         proc = subprocess.run(
             cmd,
             cwd=cwd,

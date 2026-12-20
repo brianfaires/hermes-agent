@@ -937,10 +937,10 @@ def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     parser.add_argument("--from-stdin", action="store_true", help="read git pre-push ref lines from stdin")
     parser.add_argument("--dry-run", action="store_true", help="print planned checks without running them")
     args = parser.parse_args(argv)
-    if bound and not args.dry_run:
-        # git's ref lines on stdin are handed into the scope with it.
-        bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], timeout_s=3600)
-    bounded.kill_owned_groups_on_signals()
+    # Not the host's bounded scope: a push must never queue on its lock behind a test suite, and
+    # this changed-files pass stays small (no ty, at most _PARALLEL jobs, each owning its group).
+    if bound:
+        bounded.kill_owned_groups_on_signals()
 
     repo = args.repo.resolve()
     # git exports GIT_DIR without GIT_WORK_TREE to hooks run from a linked worktree, and a check

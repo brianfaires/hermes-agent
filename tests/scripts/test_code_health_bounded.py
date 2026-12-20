@@ -59,17 +59,20 @@ def test_a_normal_exit_takes_what_the_child_left_behind(tmp_path: Path) -> None:
 
 @pytest.mark.platforms("linux")
 def test_reexec_runs_the_command_under_the_wrapper_with_stdin(tmp_path: Path) -> None:
-    # Stands in for run-bounded-check: options, then the command as a background job, which
-    # gets /dev/null for stdin as the real wrapper's does.
+    # Stands in for run-bounded-check: it holds its lock on fd 9, closes that for the command,
+    # and starts the command as a background job (stdin /dev/null), as the real wrapper does.
     wrapper = tmp_path / "run-bounded-check"
     wrapper.write_text(
-        '#!/usr/bin/env bash\necho "caps $1 $2" >&2\nshift 3\n"$@" </dev/null &\nwait $!\n',
+        '#!/usr/bin/env bash\nexec 9>>"$0.lock"\necho "caps $1 $2" >&2\nshift 3\n'
+        '"$@" </dev/null 9>&- &\nwait $!\n',
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
+    # Descriptors 3-8 in use, so a naive dup of stdin would land on the wrapper's fd 9.
     driver = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        "from scripts.code_health import bounded; "
+        "import os, sys; sys.path.insert(0, sys.argv[1]); "
+        "from scripts.code_health import bounded\n"
+        "while os.open(os.devnull, os.O_RDONLY) < 8: pass\n"
         "bounded.reexec_bounded([sys.executable, '-c', 'import sys; print(sys.stdin.read().upper())'],"
         " timeout_s=77, wrapper=sys.argv[2]); print('not re-executed')"
     )
@@ -80,9 +83,38 @@ def test_reexec_runs_the_command_under_the_wrapper_with_stdin(tmp_path: Path) ->
     assert (proc.returncode, proc.stdout.strip(), proc.stderr.strip()) == (0, "REFS ON STDIN", "caps --timeout 77")
 
 
+@pytest.mark.platforms("linux")
+def test_a_stop_signal_kills_the_running_checks_groups(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    driver = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from scripts.code_health import bounded\n"
+        "bounded.kill_owned_groups_on_signals()\n"
+        f"bounded.run_owned([sys.executable, '-c', {_SPAWN_GRANDCHILD.format(tail='import time; time.sleep(300)')!r},"
+        " sys.argv[2]], timeout=300)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", driver, str(REPO), str(pid_file)])
+    try:
+        wait_until(lambda: pid_file.exists() and pid_file.read_text(), what="the check's grandchild to start")
+        proc.terminate()
+        assert proc.wait(timeout=30) == 128 + 15
+    finally:
+        kill_if_alive(proc.pid)
+    _assert_gone(pid_file, "the stopped check's grandchild to die")
+
+
 def test_inside_the_scope_nothing_re_executes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_BOUNDED_CHECK_SCOPE", "hermes-bounded-check-1-2.scope")
     assert bounded.wrapper_for_this_run() is None
+
+
+@pytest.mark.platforms("posix")
+def test_the_wrapper_is_found_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wrapper = tmp_path / "run-bounded-check"
+    wrapper.write_text("#!/bin/sh\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert bounded._find_wrapper() == str(wrapper)
 
 
 def _load_check():

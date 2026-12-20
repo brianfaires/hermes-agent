@@ -1464,7 +1464,7 @@ def _cgroup_cpu_quota() -> int | None:
     try:
         rel = Path("/proc/self/cgroup").read_text(encoding="utf-8").split("0::", 1)[1].split("\n", 1)[0]
         quota, period = Path(f"/sys/fs/cgroup{rel}/cpu.max").read_text(encoding="utf-8").split()
-        return None if quota == "max" else max(1, int(quota) // int(period))
+        return None if quota == "max" else -(-int(quota) // int(period))  # 150% -> 2
     except (OSError, IndexError, ValueError):
         return None
 

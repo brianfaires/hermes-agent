@@ -142,6 +142,8 @@ _CHECKS = (*_GUARDS, *_DIFF_GUARDS, "ruff", "health")
 _PARALLEL = 4
 # Checks that hold gigabytes on their own (a full-repo ty scan: ~2.7 GB) run after the rest, alone.
 _SOLO = frozenset({"ty"})
+# Any of these, or more than one check, makes a run a suite that goes into the host's bounded scope.
+_HEAVY = frozenset({"ty", "health", "ruff"})
 # A full run inside the host's bounded scope is stopped after this long (and its scope with it).
 _BOUNDED_TIMEOUT_S = 2400
 
@@ -225,7 +227,8 @@ def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, 
     external = {name: job for name, job in jobs.items() if job.in_process is None and name not in _SOLO}
     solo = {name: job for name, job in jobs.items() if name in _SOLO}
     ext_results: dict[str, tuple[int, str]] = {}
-    # The two pools run side by side and share the budget; either one alone gets all of it.
+    # The two pools run side by side and split the budget (a pool that finishes first leaves its
+    # share idle: simpler than a shared semaphore across a fork pool); either one alone gets all.
     guard_workers = _PARALLEL // 2 if external else _PARALLEL
     ext_workers = _PARALLEL - guard_workers if in_proc else _PARALLEL
 
@@ -238,7 +241,10 @@ def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, 
     guard_results = run_guards(in_proc, root, on_started=_run_external, max_workers=guard_workers) if in_proc else {}
     if not in_proc:
         _run_external()
-    ext_results.update({name: _run(job) for name, job in solo.items()})
+    # On a worker thread, like every other check: the main thread keeps the signal handler free
+    # to kill whatever is running.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ext_results.update(dict(zip(solo, pool.map(_run, solo.values()), strict=True)))
     combined = {**guard_results, **ext_results}
     return {name: combined[name] for name in jobs}
 
@@ -319,8 +325,8 @@ def _print_results(results: dict[str, tuple[int, str]]) -> None:
 
 
 def _needs_bounded_scope(args: argparse.Namespace) -> bool:
-    """Every run but a single cheap guard (the pre-commit hook's `--only shims`) is a suite."""
-    return len(args.only) > 1 or "ty" in args.only
+    """Every run but a single light check (the pre-commit hook's `--only shims`) is a suite."""
+    return len(args.only) > 1 or not _HEAVY.isdisjoint(args.only)
 
 
 def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
@@ -341,10 +347,11 @@ def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
         return install_hook(args.install_hook)
     if args.uninstall_hook:
         return uninstall_hooks()
-    if bound and _needs_bounded_scope(args):
-        bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
-                               timeout_s=_BOUNDED_TIMEOUT_S)
-    bounded.kill_owned_groups_on_signals()
+    if bound:  # the process that owns the run (not a caller of main())
+        if _needs_bounded_scope(args):
+            bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                                   timeout_s=_BOUNDED_TIMEOUT_S)
+        bounded.kill_owned_groups_on_signals()
     try:
         results = _run_all(args)
     except RuntimeError as exc:
