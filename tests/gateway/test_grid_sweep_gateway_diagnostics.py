@@ -65,7 +65,8 @@ async def test_in_chat_restart_leaves_the_requester_to_its_ack(tmp_path, monkeyp
     await runner._notify_active_sessions_of_shutdown()
 
     assert adapter.sent_calls == []
-    assert [t["chat_id"] for t in runner._restart_marker_fields()["targets"]] == ["home-chat"]
+    # A home chat the policy kept quiet was never told "going down", so it is not owed "back online".
+    assert runner._restart_marker_fields()["targets"] == []
 
 
 @pytest.mark.asyncio

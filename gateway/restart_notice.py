@@ -26,7 +26,7 @@ from utils import atomic_json_write
 logger = logging.getLogger(__name__)
 
 PLANNED_RESTART_MARKER_FILENAME = ".restart_pending.json"
-_RECIPIENT_KEYS = ("initiator", "targets")
+_RECIPIENT_KEYS = ("initiator", "targets", "human_turns")
 
 
 def planned_restart_marker_path(home: Path | None = None) -> Path:

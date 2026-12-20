@@ -106,6 +106,8 @@ class GatewayRestartAudienceMixin:
     _human_turns: Optional[dict] = None  # served notice key -> (seen_at, payload, live source or None)
     _restart_initiator: Optional[str] = None
     _restart_targets: Optional[list] = None  # this stop's audience, owed "back online" by the next boot
+    _restart_human_turns: Optional[list] = None  # this stop's human-turn memory, for the next boot
+    _boot_recorded_initiator: Optional[str] = None  # the CLI's initiator record, consumed at boot
     _planned_restart_notice_lock: Optional[Any] = None  # asyncio.Lock, made on first replay
 
     # ---- inputs --------------------------------------------------------------------------------
@@ -178,7 +180,15 @@ class GatewayRestartAudienceMixin:
         fields = {"initiator": self._restart_initiator}
         if self._restart_targets is not None:
             fields["targets"] = list(self._restart_targets)
+            fields["human_turns"] = list(self._restart_human_turns or [])
         return fields
+
+    def _take_boot_restart_initiator(self) -> None:
+        """Consume the CLI's initiator record once per boot: it named the stop that just ended (the
+        stopping gateway already copied it into the marker), so it must not outlive this boot and
+        misattribute a later stop."""
+        from gateway.run import _hermes_home
+        self._boot_recorded_initiator = read_restart_initiator(_hermes_home, consume=True)
 
     # ---- shutdown ------------------------------------------------------------------------------
     async def _notify_active_sessions_of_shutdown(self) -> None:
@@ -192,32 +202,37 @@ class GatewayRestartAudienceMixin:
         restart_source = self._restart_command_source if self._restart_requested else None
         msg = t("gateway.shutdown.notice_restart" if self._restart_requested else "gateway.shutdown.notice_shutdown")
         self._restart_initiator = self._resolve_restart_initiator(restart_source)
+        active = list(self._active_human_targets())
+        # The next boot's human-turn memory, the /restart chat included (it is answered elsewhere).
+        self._restart_human_turns = [payload for payload, _source in active]
+        self._restart_targets = []
         skip_reason = self._home_shutdown_broadcast_skip_reason()
+        # A takeover is no outage and a restart loop must go quiet: nobody is told, so nobody is owed.
+        if self._planned_takeover_shutdown or self._home_shutdown_notice == HOME_NOTICE_MUTED:
+            logger.info("Shutdown notices suppressed: %s", skip_reason)
+            return
         excluded = set()
         if restart_source is not None:
             excluded.add(self._payload_chat(target_payload(restart_source)))
-        if self._home_shutdown_notice == HOME_NOTICE_MUTED:  # a restart loop: home chats stay quiet
-            excluded |= {self._payload_chat(_home_payload(profile, platform, cfg.home_channel))
-                         for profile, platform, cfg in self._served_home_channel_configs()
-                         if cfg.home_channel and cfg.home_channel.chat_id}
-        targets: list[tuple[dict, Any]] = list(self._active_human_targets())
+        targets: list[tuple[dict, Any]] = active
         home = None if skip_reason is not None else self._initiator_home_payload()
         if skip_reason is not None:
             logger.info("Initiator home-channel shutdown notice suppressed: %s", skip_reason)
         elif home is not None:
             targets.append((home, None))
-        audience, chats, delivered = [], set(), 0
+        chats = set()
         for payload, source in targets:
             chat = self._payload_chat(payload)
             if chat in excluded or chat in chats:
                 continue
             chats.add(chat)
-            audience.append(payload)
-            delivered += await self._send_audience_shutdown_notice(payload, source, msg)
-        self._restart_targets = audience
-        if delivered:
+            # Only a chat told "going down" is owed "back online": an opted-out, unreachable or
+            # suppressed chat would otherwise keep the next boot's marker alive.
+            if await self._send_audience_shutdown_notice(payload, source, msg):
+                self._restart_targets.append(payload)
+        if self._restart_targets:
             self._home_shutdown_notice = HOME_NOTICE_SENT
-        logger.info("Shutdown notice audience: %d chat(s), %d delivered", len(audience), delivered)
+        logger.info("Shutdown notice audience: %d chat(s), %d delivered", len(chats), len(self._restart_targets))
 
     async def _send_audience_shutdown_notice(self, payload: dict, source: Any, msg: str) -> bool:
         """One shutdown notice through the chat's own profile bot; True when delivered."""
@@ -258,18 +273,17 @@ class GatewayRestartAudienceMixin:
     # ---- next boot -----------------------------------------------------------------------------
     def _boot_restart_targets(self, data: dict) -> list:
         """The audience the stopping process recorded, else (it predates this, crashed, or never ran the
-        shutdown pass) the recorded initiator's Telegram home. Re-seeds the human-turn memory either way."""
-        from gateway.run import _hermes_home
-        recorded_initiator = read_restart_initiator(_hermes_home, consume=True)
+        shutdown pass) the recorded initiator's Telegram home. Re-seeds the human-turn memory either way;
+        a target whose profile this process no longer serves has no bot to reach it and is not owed."""
+        for payload in data.get("human_turns") or []:
+            if isinstance(payload, dict) and isinstance(payload.get("human_turn_at"), (int, float)):
+                clean = {k: v for k, v in payload.items() if k != "human_turn_at"}
+                self._note_human_turn(None, seen_at=payload["human_turn_at"], payload=clean)
         targets = data.get("targets")
         if isinstance(targets, list):
-            targets = [p for p in targets if isinstance(p, dict) and p.get("platform") and p.get("chat_id")]
-            for payload in targets:
-                if isinstance(payload.get("human_turn_at"), (int, float)):
-                    clean = {k: v for k, v in payload.items() if k != "human_turn_at"}
-                    self._note_human_turn(None, seen_at=payload["human_turn_at"], payload=clean)
-            return targets
-        self._restart_initiator = data.get("initiator") or recorded_initiator
+            return [p for p in targets if isinstance(p, dict) and p.get("platform") and p.get("chat_id")
+                    and self._is_served_profile(p.get("profile"))]
+        self._restart_initiator = data.get("initiator") or self._boot_recorded_initiator
         home = self._initiator_home_payload()
         return [home] if home is not None else []
 
@@ -285,6 +299,7 @@ class GatewayRestartAudienceMixin:
         import asyncio
 
         from gateway.run import _planned_restart_notification_path
+        from gateway.run_notifications_restart import _RESTART_NOTICE_TTL_SECONDS
 
         self._note_restart_notice_boot()
         if self._planned_restart_notice_lock is None:
@@ -297,6 +312,12 @@ class GatewayRestartAudienceMixin:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
                 if "boot_targets" not in data:
                     data["boot_targets"] = self._boot_restart_targets(data)
+                    data["boot_at"] = time.time()
+                elif time.time() - data.get("boot_at", 0) > _RESTART_NOTICE_TTL_SECONDS:
+                    logger.warning("Back-online notice dropped: still undelivered after %d minutes",
+                                   _RESTART_NOTICE_TTL_SECONDS // 60)
+                    path.unlink(missing_ok=True)
+                    return
                 delivered = {tuple(target) for target in data.get("delivered_targets", [])}
                 owed = {self._payload_key(payload): payload for payload in data["boot_targets"]}
                 chats = {self._payload_chat(owed[key]) for key in delivered if key in owed}
@@ -307,17 +328,18 @@ class GatewayRestartAudienceMixin:
                         delivered.add(key)
                         continue
                     try:
-                        reached, _keep = await self._deliver_restart_notification(
+                        reached, keep = await self._deliver_restart_notification(
                             payload, message=t("gateway.startup.online"))
                     except Exception:  # health: allow BLE001 -- one broken target never starves the rest
                         logger.warning("Back-online notice to %s:%s failed", payload["platform"], payload["chat_id"],
                                        exc_info=True)
                         continue
-                    if reached is not None:  # owed until reached; the next stop's marker replaces this one
-                        delivered.add(key)
+                    if reached is not None:
                         chats.add(self._payload_chat(payload))
                         logger.info("Back-online notice delivered: profile=%s %s:%s",
                                     payload.get("profile") or "default", payload["platform"], payload["chat_id"])
+                    if reached is not None or not keep:  # reached, opted out or permanently refused
+                        delivered.add(key)
                 if set(owed) <= delivered:
                     path.unlink(missing_ok=True)
                     return

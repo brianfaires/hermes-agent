@@ -118,7 +118,7 @@ async def test_private_home_notices_reach_both_bots(multiplex_runner, outcome):
     runner._profile_adapters = {"coder": {Platform.TELEGRAM: coder}}
     _owe((None, "telegram", "8776018003"), ("coder", "telegram", "8776018003"))
     if outcome == "failure":
-        coder.send.return_value = SendResult(success=False, error="temporary failure")
+        coder.send.return_value = SendResult(success=False, error="send_path_degraded")
 
     await runner._replay_pending_planned_restart_notification()
 
@@ -191,10 +191,8 @@ async def test_one_broken_profile_does_not_starve_the_rest(multiplex_runner, mon
 
 @pytest.mark.asyncio
 async def test_unserved_profile_config_is_pruned_from_the_fan_out(tmp_path, monkeypatch):
-    """A profile whose adapters failed keeps no cached config, or it is owed a notice forever.
-
-    ``owed`` is built from ``_profile_configs`` while delivery needs a live transport, so a stale
-    entry makes ``owed <= delivered`` permanently false and ``.restart_pending.json`` immortal.
+    """A profile whose adapters failed keeps no cached config: no host-wide home-channel notice
+    (a restart initiator's home included) may be owed to a profile no transport can reach.
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = object.__new__(gateway_run.GatewayRunner)
