@@ -411,7 +411,7 @@ class GatewaySessionCommandsMixin:
             session_key = entry.session_key
             if session_key != base and not session_key.startswith(base + ":"):
                 continue
-            if entry.is_fresh_reset:
+            if entry.is_fresh_reset and session_key not in self._running_agents:
                 continue  # already ended (the previous close or a /new) and unused since
             if not locked and self._thread_session_has_live_work(entry):
                 logger.info("Discord thread %s archived while session %s has live work; kept",

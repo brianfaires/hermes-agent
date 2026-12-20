@@ -237,6 +237,35 @@ async def test_thread_close_runs_new_session_boundary_end_to_end():
     runner._deliver_session_end_messages.assert_not_awaited()  # posting would reopen the thread
 
 
+@pytest.mark.asyncio
+async def test_new_still_posts_session_end_messages():
+    """Only the thread-close path holds end messages back; /new's default delivers them."""
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner._finalize_session_off_loop = AsyncMock(return_value=["bye"])
+    runner._deliver_session_end_messages = AsyncMock()
+    runner.hooks = SimpleNamespace(emit=AsyncMock())
+    runner.session_store = MagicMock()
+    runner.session_store._profile_home_for_key.return_value = None
+    runner._async_profile_scope_for_source = MagicMock(return_value=_null_async_scope())
+    source = _thread_source()
+
+    await runner._fire_session_reset_hooks(source, "k", "old", "new")
+
+    runner._deliver_session_end_messages.assert_awaited_once_with(["bye"], source=source, session_key="k")
+
+
+def _null_async_scope():
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def scope():
+        yield
+
+    return scope()
+
+
 class TestPlatformEventBoundary:
     def _runner(self):
         from gateway.run import GatewayRunner
