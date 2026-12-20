@@ -53,7 +53,7 @@ def _find_wrapper() -> str | None:
         return found
     # Agent shells run with a faked HOME and PATH; the OS account's ~/.local/bin still holds it.
     try:
-        account_home = pwd.getpwuid(os.getuid()).pw_dir
+        account_home = pwd.getpwuid(os.getuid()).pw_dir  # windows-footgun: ok — returned above on win32
     except KeyError:
         return None
     candidate = Path(account_home) / ".local" / "bin" / WRAPPER
@@ -105,7 +105,7 @@ def _stop_group(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=_STOP_GRACE_S)
     except subprocess.TimeoutExpired:
         pass
-    _signal_group(proc.pid, signal.SIGKILL)
+    _signal_group(proc.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only (returned above)
 
 
 def run_owned(
@@ -132,17 +132,17 @@ def run_owned(
     try:
         if stopping:  # a signal arrived while this child was starting: it must not run on
             _stop_group(proc)
-            proc.communicate()
+            proc.wait(timeout=_STOP_GRACE_S)  # SIGKILLed: returns at once
             raise RuntimeError("stopped by a signal before the check could run")
         try:
             out, err = proc.communicate(timeout=timeout)
         except BaseException:
             _stop_group(proc)
-            proc.communicate()
+            proc.wait(timeout=_STOP_GRACE_S)  # SIGKILLed: returns at once
             raise
         # The leader is gone; anything it left behind in its group goes with it.
         if os.name == "posix":
-            _signal_group(proc.pid, signal.SIGKILL)
+            _signal_group(proc.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only
     finally:
         with _live_lock:
             _live_groups.discard(proc.pid)
@@ -166,8 +166,8 @@ def kill_owned_groups_on_signals() -> None:
             _stopping.set()
             groups = list(_live_groups)
         for pgid in groups:
-            _signal_group(pgid, signal.SIGKILL)
+            _signal_group(pgid, signal.SIGKILL)  # windows-footgun: ok — POSIX only (returned above)
         raise SystemExit(128 + signum)
 
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # windows-footgun: ok — POSIX only
         signal.signal(sig, _handler)

@@ -35,7 +35,7 @@ Usage:
 
 Environment:
     HERMES_TEST_WORKERS  Override worker count (default: os.cpu_count(), at most
-                         4 inside the host's bounded scope, whose CPU quota is 4 cores)
+                         the CPU quota of this process's cgroup, e.g. a capped scope)
     HERMES_TEST_PATHS    Override discovery roots (colon-sep; on Windows
                          ';' also works and drive letters are handled;
                          default: 'tests')
@@ -66,7 +66,6 @@ from typing import Callable, Dict, List, Optional, Tuple
 # "skipped on this host" note and the lanes can never disagree.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
-from scripts.code_health.bounded import inside_bounded_scope
 from scripts.run_tests.split import plan_chunks
 from scripts.run_tests_launch import start_pytest
 
@@ -1460,15 +1459,22 @@ def _apply_slice_if_requested(files: list[Path], slice_index: int | None, slice_
     return files, test_counts, sum(test_counts.values())
 
 
-# Inside run-bounded-check's scope (CPU quota 400%) workers past four add memory, not speed.
-_BOUNDED_SCOPE_WORKERS = 4
+def _cgroup_cpu_quota() -> int | None:
+    """Whole CPUs this process's cgroup v2 may use (``cpu.max``), or None when unlimited/unknown."""
+    try:
+        rel = Path("/proc/self/cgroup").read_text(encoding="utf-8").split("0::", 1)[1].split("\n", 1)[0]
+        quota, period = Path(f"/sys/fs/cgroup{rel}/cpu.max").read_text(encoding="utf-8").split()
+        return None if quota == "max" else max(1, int(quota) // int(period))
+    except (OSError, IndexError, ValueError):
+        return None
 
 
 def _default_jobs() -> int:
     if os.environ.get("HERMES_TEST_WORKERS"):
         return int(os.environ["HERMES_TEST_WORKERS"])
-    cpus = os.cpu_count() or 4
-    return min(cpus, _BOUNDED_SCOPE_WORKERS) if inside_bounded_scope() else cpus
+    # Under a CPU quota (the host's bounded check scope: 4 cores) workers past it add memory, not speed.
+    cpus, quota = os.cpu_count() or 4, _cgroup_cpu_quota()
+    return min(cpus, quota) if quota else cpus
 
 
 def main() -> int:
@@ -1478,9 +1484,8 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-j", "--jobs", type=int,
-                        default=_default_jobs(),
-                        help="Parallel worker count (default: $HERMES_TEST_WORKERS, else cpu_count;"
-                             " at most 4 inside the host's bounded scope)")
+                        default=_default_jobs(), help="Parallel worker count (default: $HERMES_TEST_WORKERS,"
+                        " else cpu_count, at most the cgroup's CPU quota)")
     parser.add_argument(
         "--paths",
         default=os.environ.get("HERMES_TEST_PATHS", ":".join(_DEFAULT_ROOTS)),
