@@ -53,7 +53,7 @@ def read_restart_initiator(home: Path, *, consume: bool = False) -> Optional[str
     """The initiator recorded in the last ``INITIATOR_TTL_SECONDS``, else None (unknown)."""
     path = initiator_path(home)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         data = None
     if consume:

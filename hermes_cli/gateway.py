@@ -5264,9 +5264,7 @@ def _cmd_restart(args):
         if not _dispatch_all_via_service_manager_if_s6("restart"):
             _restart_all(system, getattr(args, "detach", False), initiator=initiator)
         return
-    # Past the refusals. A restart that still fails leaves the record to expire (INITIATOR_TTL_SECONDS);
-    # otherwise the stopping gateway reads it and the next boot consumes it.
-    record_restart_initiator_here(initiator)
+    record_restart_initiator_here(initiator)  # past the refusals; a failed restart's record expires
     if _dispatch_via_service_manager_if_s6("restart"):
         return
 
