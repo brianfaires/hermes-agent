@@ -206,10 +206,11 @@ On a host that provides `run-bounded-check` (a capped systemd user scope that ru
 time host-wide and tears the whole scope down on exit, timeout or signal), `scripts/check`,
 `scripts/run_tests.sh`, `scripts/ci/lint_baseline.py` and the `check-js`, `check-js-ci` and `test-js`
 recipes re-run themselves inside it; a nested call or a host without it (CI) runs directly. Anything
-else heavy goes through `scripts/bounded-run COMMAND...`. The pre-push hook stays outside it, so a
-push never queues behind a suite. `scripts/check` and the pre-push hook run at most four checkers at
-once and kill a stopped or timed-out check's whole process group; `scripts/check` runs the ty gate
-alone after the rest (one ty scan at a time).
+else heavy goes through `scripts/bounded-run COMMAND...`. The pre-push hook's changed-files pass
+stays outside it (`scripts/check --unbounded`), so a push never queues behind a suite.
+`scripts/check` and the pre-push hook run at most four checkers at once and kill a stopped or
+timed-out check's whole process group; `scripts/check` runs the ty gate alone after the rest (one ty
+scan at a time).
 
 Recipes that run Python go through `scripts/run-in-hermes-env`, so they work in
 a shell that was never activated. A new developer command is a script under

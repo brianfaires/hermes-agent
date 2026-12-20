@@ -325,7 +325,7 @@ def _print_results(results: dict[str, tuple[int, str]]) -> None:
 
 
 def _needs_bounded_scope(args: argparse.Namespace) -> bool:
-    """Every run but a single light check (the pre-commit hook's `--only shims`) is a suite."""
+    """Every run but a single light check (lefthook's pre-commit `--only shims`) is a suite."""
     return len(args.only) > 1 or not _HEAVY.isdisjoint(args.only)
 
 
@@ -341,6 +341,9 @@ def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     parser.add_argument("--install-hook", nargs="?", const="pre-commit", choices=sorted(_HOOKS),
                         help="run on every commit (default) or every push")
     parser.add_argument("--uninstall-hook", action="store_true", help="remove our git hooks")
+    parser.add_argument("--unbounded", action="store_true",
+                        help="run here even on a host with run-bounded-check (pre-push's guards:"
+                             " a push must not queue on the host lock behind a suite)")
     args = parser.parse_args(argv)
     args.only = _selected(parser, args.only)
     if args.install_hook:
@@ -348,7 +351,7 @@ def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     if args.uninstall_hook:
         return uninstall_hooks()
     if bound:  # the process that owns the run (not a caller of main())
-        if _needs_bounded_scope(args):
+        if _needs_bounded_scope(args) and not args.unbounded:
             bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
                                    timeout_s=_BOUNDED_TIMEOUT_S)
         bounded.kill_owned_groups_on_signals()
