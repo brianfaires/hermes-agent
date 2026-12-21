@@ -62,7 +62,40 @@ def test_selected_update_consumers_must_succeed(lane, jobs, result):
 
 
 def test_release_exclusion_policy():
-    assert required_results.EXCLUDED_JOBS == frozenset()
+    # Only the fork's headless suite, which release and full-qualification runs replace, may skip.
+    assert required_results.EXCLUDED_JOBS == {"headless-tests"}
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped", "missing"])
+def test_headless_tests_must_succeed_even_when_qualification_is_skipped(result):
+    needs = {name: {"result": "skipped"} for name in ("detect", "tests", "tests-os", "js-tests")}
+    if result != "missing":
+        needs["headless-tests"] = {"result": result}
+    verdict = evaluate_gate(needs, headless=True)
+    assert verdict["ok"] is (result == "success")
+    assert verdict["failed"] == ([] if result == "success" else ["headless-tests"])
+    # Any unexpected failing job still fails this smaller check set.
+    needs["lint"] = {"result": "failure"}
+    assert "lint" in evaluate_gate(needs, headless=True)["failed"]
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_skipped_headless_tests_pass_a_broad_run(release):
+    # Upstream, and a fork full-qualification or release run, skip the headless job.
+    needs = {"headless-tests": {"result": "skipped"}, "detect": {"result": "success"},
+             "tests": {"result": "success"}}
+    assert evaluate_gate(needs, release=release) == {
+        "ok": True, "failed": [], "allowed_skips": ["headless-tests"]}
+
+
+@pytest.mark.parametrize("result,code", [("success", 0), ("skipped", 1)])
+def test_headless_tests_cli_enforces_the_requested_job(result, code):
+    needs = {"headless-tests": {"result": result}, "detect": {"result": "skipped"}}
+    completed = subprocess.run([sys.executable, str(SCRIPT), "--headless-tests"],
+                               input=json.dumps(needs), text=True, capture_output=True, check=False)
+    assert completed.returncode == code, completed.stdout + completed.stderr
+    if not code:
+        assert "desktop/platform qualification was not requested" in completed.stdout
 
 
 @pytest.mark.parametrize("needs", [{}, None])
@@ -352,3 +385,13 @@ def test_gate_scripts_run_from_the_gate_jobs_sparse_checkout(tmp_path):
     report = subprocess.run([sys.executable, "-I", "-S", "scripts/ci/timings_report.py", "--help"], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=60, check=False)
     assert report.returncode == 0, report.stderr
+
+
+@pytest.mark.parametrize("twin,code", [(_dup(status="in_progress"), 0), (None, 1)])
+def test_cancelled_headless_duplicate_keeps_the_superseded_path(monkeypatch, capsys, twin, code):
+    # The fork's default gate runs --allow-superseded and --headless-tests together on PRs.
+    needs = {"headless-tests": {"result": "cancelled"}, "detect": {"result": "skipped"}}
+    fetch, _ = _fake_fetch([] if twin is None else [twin])
+    got, out = _run_main(monkeypatch, capsys, needs, ["--allow-superseded", "--headless-tests"], fetch)
+    assert got == code, out
+    assert ("run 2 on the same head SHA" in out) is (code == 0)

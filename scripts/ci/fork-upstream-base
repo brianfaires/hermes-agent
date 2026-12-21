@@ -1,0 +1,3 @@
+a6a705983d77be85fa50121eb5f7768f4f6c321d v1.0.8
+# Upstream commit this fork is rebuilt on (first token of line 1). The headless CI `fork` slice
+# runs every test file changed since it. Bump it with each upstream rebuild.

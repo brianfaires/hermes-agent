@@ -4,6 +4,9 @@ name: CI
 # calls the sub-workflows that a PR can actually affect. A final
 # ``all-checks-pass`` gate job aggregates results so branch protection only
 # needs to require a single check.
+# On brianfaires/hermes-agent CI defaults to the headless Ubuntu suite; a
+# full_qualification or release run opts back into the classifier and broad
+# sub-workflows. Every other repository runs the broad CI as before.
 #
 # Sub-workflows are triggered via ``workflow_call`` and keep their own job
 # definitions, matrices, and concurrency settings. They no longer have
@@ -17,6 +20,11 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      full_qualification:
+        description: 'brianfaires/hermes-agent only: opt into the broad CI (desktop, other operating systems, packaging) instead of the headless suite.'
+        required: false
+        type: boolean
+        default: false
       release:
         description: 'Stable-release candidate run: force every applicability lane and make the aggregate gate strict (skipped required lanes fail).'
         required: false
@@ -29,6 +37,11 @@ on:
         default: ''
   workflow_call:
     inputs:
+      full_qualification:
+        description: brianfaires/hermes-agent only; opt into the broad CI (desktop, other operating systems, packaging) instead of the headless suite.
+        required: false
+        type: boolean
+        default: false
       commit:
         description: Commit to test and build. Empty keeps the triggering commit.
         type: string
@@ -40,7 +53,8 @@ on:
         default: false
   pull_request:
   push:
-    branches: [main]
+    # dev/** carries the fork's integration branches; upstream pushes none.
+    branches: [main, 'dev/**']
 
 permissions:
   contents: read
@@ -62,17 +76,110 @@ concurrency:
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────
+  # headless-tests (brianfaires/hermes-agent only): the offline Python suite on
+  # Ubuntu, minus the unused-plugin and desktop-build suites named in
+  # scripts/ci/headless-test-exclusions.txt, in 14 slices partitioned by the
+  # committed scripts/run_tests_slice_weights.json. A full_qualification or
+  # release run skips it and runs detect and the broad lanes below instead.
+  # ─────────────────────────────────────────────────────────────────────
+  headless-tests:
+    name: Headless Ubuntu tests (${{ matrix.slice }})
+    if: github.repository == 'brianfaires/hermes-agent' && inputs.release != true && inputs.full_qualification != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # ``fork`` runs only the test files the fork adds or changes against its upstream base
+        # (scripts/ci/fork-upstream-base): fork breakage reports in minutes, beside the full slices.
+        slice: [fork, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+
+      # Exactly the extras the upstream test job (tests.yml `test`) installs. Do not add
+      # `messaging`/`tts-premium`: upstream's ordinary slices are written for those SDKs
+      # being absent (stubbed Discord/Telegram), and ~19 upstream tests fail with them
+      # installed. Messaging-gated cases run in full qualification (tests.yml).
+      # (tests/ci/test_headless_test_selection.py keeps the two jobs in step). ripgrep
+      # comes from PM's lock here; the upstream job downloads the release binary.
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          # pnpm (and with it PM's Node) for the tests that drive scripts/build/node-deps.mjs.
+          packages: ripgrep,pnpm
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Check SQLite runs WAL
+        run: |
+          "$HERMES_PYTHON" -c "import sqlite3, sys, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; v = w.is_sqlite_wal_reset_vulnerable(); print(f'Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}, WAL-reset vulnerable: {v}'); sys.exit(1 if v else 0)"
+
+      - name: Restore per-file duration cache
+        # Only scales per-file timeouts (_effective_file_timeout); the slices come from the
+        # committed weights. Same cache as tests.yml: main pushes write it, everything reads.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test_durations.json
+          key: test-durations-never-exact
+          restore-keys: |
+            test-durations-
+
+      - name: Run the headless Ubuntu suite
+        # The runner's default single retry stays on: a file that passes only on retry is
+        # reported FLAKY in the summary instead of failing the run.
+        env:
+          SLICE: ${{ matrix.slice }}
+          HERMES_TEST_FORKSERVER: "1"
+          HERMES_TEST_POOLED: "1"
+          HERMES_TEST_WORKERS: 4
+          HERMES_TEST_FILE_TIMEOUT: 600
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+        # `wait $!` fails the step when a process substitution feeding mapfile failed.
+        # The fork slice skips the e2e/integration/docker suites the runner's discovery skips.
+        run: |
+          set -euo pipefail
+          mapfile -t exclusions < <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' scripts/ci/headless-test-exclusions.txt); wait $!
+          if [ "$SLICE" = fork ]; then
+            base=$(awk '{print $1; exit}' scripts/ci/fork-upstream-base)
+            git fetch --no-tags --depth=1 origin "$base"
+            mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$base" HEAD -- 'tests/*test_*.py' \
+              ':!tests/e2e/' ':!tests/integration/' ':!tests/docker/'); wait $!
+            if [ "${#files[@]}" -eq 0 ]; then echo "No fork-changed test files."; exit 0; fi
+            echo "${#files[@]} fork-changed test files"
+            scripts/run_tests.sh "${exclusions[@]}" "${files[@]}" -q
+          else
+            HERMES_TEST_SLICE="$SLICE/14" scripts/run_tests.sh "${exclusions[@]}" -q
+          fi
+
+      - name: Save per-file duration cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('test_durations.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test_durations.json
+          key: test-durations-${{ github.run_id }}-headless-${{ matrix.slice }}
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  # ─────────────────────────────────────────────────────────────────────
   # detect: run the classifier once. Every downstream job reads its outputs
   # to decide whether to run. On push/dispatch the classifier fails open
   # (all lanes true) so post-merge validation is never weakened.
   #
-  # A release run (inputs.release) additionally forces every lane true via
+  # A release or full_qualification run additionally forces every lane true via
   # the `release-forced-*` outputs: a stable candidate must run the FULL
   # pipeline, not the lanes its diff would touch — the diff of a release
   # tag is not a meaningful applicability signal.
   # ─────────────────────────────────────────────────────────────────────
   detect:
     name: Detect affected areas
+    # Skipping detect skips every lane below; the fork's default run is headless-tests.
+    if: github.repository != 'brianfaires/hermes-agent' || inputs.release == true || inputs.full_qualification == true
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -116,21 +223,23 @@ jobs:
         uses: ./.github/actions/detect-changes
         with:
           github-token: ${{ github.token }}
-      - name: Force all lanes on release; E2E only on release or dispatch
-        # Overwrite the classifier outputs with 'true' when inputs.release. The E2E
-        # lanes are forced off unless this is a release run or a manual dispatch
+      - name: Force all lanes on release or full qualification; E2E only then or on dispatch
+        # Overwrite the classifier outputs with 'true' when inputs.release or
+        # inputs.full_qualification. The E2E lanes are forced off unless this is
+        # such a run or a manual dispatch
         # (whose empty diff already turns every lane on): never on a pull request
         # or a push to main, whatever the diff or labels say.
         id: gate-lanes
         env:
           RELEASE: ${{ inputs.release }}
+          FULL_QUALIFICATION: ${{ inputs.full_qualification }}
           EVENT_NAME: ${{ github.event_name }}
           CLASSIFIED: ${{ toJSON(steps.classify.outputs) }}
         run: |
           python3 - <<'PY'
           import json, os
           values = json.loads(os.environ['CLASSIFIED'])
-          release = os.environ['RELEASE'] == 'true'
+          release = os.environ['RELEASE'] == 'true' or os.environ['FULL_QUALIFICATION'] == 'true'
           e2e_allowed = release or os.environ['EVENT_NAME'] == 'workflow_dispatch'
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               for lane, value in values.items():
@@ -335,6 +444,7 @@ jobs:
   all-checks-pass:
     name: All required checks pass (v2)
     needs:
+      - headless-tests
       - detect
       - tests
       - tests-os
@@ -392,10 +502,12 @@ jobs:
           RELEASE: ${{ inputs.release }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
+          HEADLESS_TESTS: ${{ github.repository == 'brianfaires/hermes-agent' && inputs.release != true && inputs.full_qualification != true }}
         run: |
           args=()
           if [ "$RELEASE" = true ]; then args+=(--release);
           elif [ "$EVENT_NAME" = pull_request ]; then args+=(--allow-superseded); fi
+          if [ "$HEADLESS_TESTS" = true ]; then args+=(--headless-tests); fi
           printf '%s' "$NEEDS" | python3 scripts/ci/required_results.py "${args[@]}"
 
       # ───────────────────────────────────────────────────────────────────
