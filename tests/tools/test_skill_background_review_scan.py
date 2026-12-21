@@ -107,7 +107,8 @@ def test_approving_staged_background_write_still_scans(skills, monkeypatch):
     record = write_approval.get_pending("skills", staged["pending_id"])
     assert record is not None and record["origin"] == BACKGROUND_REVIEW
     response = handle_pending_subcommand("skills", ["approve", staged["pending_id"]])
-    assert isinstance(response, str) and "Security scan" in response
+    # Fork: the approver gets the plain reason; the scan report itself goes to the log.
+    assert isinstance(response, str) and "security scan blocked it" in response and "Verdict" not in response
     assert not (skills / "bg-skill" / "SKILL.md").exists()
 
 

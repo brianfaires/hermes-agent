@@ -1148,6 +1148,8 @@ class GatewaySlashCommandsMixin(
         from approval import write_approval as wa
         args = event.get_command_args().strip().split()
         sub = args[0].lower() if args else ""
+        if sub in {"approve", "apply"} and getattr(event.source, "is_bot", False):
+            return t("gateway.skills.human_only")  # fork: a bot never approves a skill write
         gate_off = not wa.write_approval_enabled(wa.SKILLS) and sub not in {"approval", "mode"}
         if gate_off and wa.pending_count(wa.SKILLS) == 0:
             return t("gateway.skills.gate_off")
@@ -1462,7 +1464,8 @@ class GatewaySlashCommandsMixin(
             from gateway.slash_access import policy_for_runner_source
             ids, requester = answerable_request_ids(
                 session_key, event.sender_id(), resolve_all=resolve_all, choice=choice,
-                admin_ids=policy_for_runner_source(self, event.source), admitted=answer_admitted(event))
+                admin_ids=policy_for_runner_source(self, event.source), admitted=answer_admitted(event),
+                sender_is_bot=bool(getattr(event.source, "is_bot", False)))
             return (session_key, refusal_text(requester), []) if requester else (session_key, None, ids)
         _approval_state = self._peek_session_state(session_key)
         if _approval_state is not None and _approval_state.persistent.approvals is not None:
@@ -1483,7 +1486,7 @@ class GatewaySlashCommandsMixin(
         choices = {_APPROVE_CHOICE_BY_ARG[a] for a in args if a in _APPROVE_CHOICE_BY_ARG}
         choice = "always" if "always" in choices else "session" if "session" in choices else "once"
         # Exactly the approvals the sender was checked against, never "the oldest" again.
-        count = approve_gateway_text_requests(session_key, choice, request_ids)
+        count = approve_gateway_text_requests(session_key, choice, request_ids, answered_by=event.sender_id())
         if count is None:
             notice = t("gateway.exec_approval.text_prompt_deny_only")
             return f"⛔ (0/{len(request_ids)}) — {notice}" if len(request_ids) > 1 else notice

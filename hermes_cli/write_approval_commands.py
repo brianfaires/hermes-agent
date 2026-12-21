@@ -6,7 +6,8 @@ from __future__ import annotations
 import json
 from typing import List, Optional
 
-from approval import write_approval as wa
+from approval import skill_preview, write_approval as wa
+from hermes_cli.skill_write_review import diff_notice, hash_refusal, pending_tag, review_state, skill_failure
 
 
 def _fmt_state(subsystem: str) -> str:
@@ -22,13 +23,16 @@ def _fmt_pending_list(subsystem: str) -> str:
     for r in records:
         origin = r.get("origin", "foreground")
         tag = " [auto]" if origin == "background_review" else ""
+        if subsystem == wa.SKILLS:
+            tag += pending_tag(r)
         lines.append(f"  {r['id']}{tag}  {r.get('summary', '')}")
         if subsystem == wa.MEMORY:
             lines.extend(f"      {line}" for line in _matched_entries(r["payload"]))
     lines.append("")
     lines.append(f"Apply: /{subsystem} approve <id>   Reject: /{subsystem} reject <id>")
     if subsystem == wa.SKILLS:
-        lines.append("Review full diff: /skills diff <id>")
+        lines.append("Review full diff: /skills diff <id> (a [locked] write is applied only with the "
+                     "command it shows)")
     return "\n".join(lines)
 
 
@@ -77,7 +81,17 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
         targets = [rec]
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
+    plain = []  # fork: skill writes that did not apply, as (id, the approver's one-line reason)
     for rec in targets:
+        if (refused := hash_refusal(subsystem, rec, rest)) is not None:
+            failed.append(f"{rec['id']}: {refused}")
+            continue
+        moved = skill_preview.skill_record_superseded(rec) if subsystem == wa.SKILLS else []
+        if moved and review_state(rec)[0]:
+            # Fork: a locked-skill approval is of a picture of the change against the files as
+            # they were; once one changed, what was approved is no longer what would apply.
+            plain.append((rec["id"], skill_failure(rec, "", moved)))
+            continue
         ok, msg, result = _apply_one(subsystem, rec, memory_store)
         if ok:
             wa.discard_pending(subsystem, rec["id"])
@@ -85,9 +99,14 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
             overwritten.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "replaced"))
             patched.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "patched"))
             removed.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "removed"))
+        elif subsystem == wa.SKILLS:
+            plain.append((rec["id"], skill_failure(rec, msg, moved)))
         else:
             failed.append(f"{rec['id']}: {msg}")
 
+    if len(targets) == 1 and plain:  # fork: the approver of one change gets one plain line
+        return f"Couldn't apply that change: {plain[0][1]}"
+    failed.extend(f"{pid}: couldn't apply it: {why}" for pid, why in plain)
     out = [f"Approved {applied} {subsystem} write(s)."]
     if overwritten:
         # A memory 'replace' overwrites the WHOLE matched entry (#117952); the approver
@@ -160,7 +179,9 @@ def _diff(rest: list[str]) -> str:
     rec = wa.get_pending(wa.SKILLS, rest[0])
     if not rec:
         return f"No pending skill write with id '{rest[0]}'."
-    return f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + wa.skill_pending_diff(rec)
+    notice, show_diff = diff_notice(rec)  # fork
+    return (f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + notice
+            + (wa.skill_pending_diff(rec) if show_diff else ""))
 
 
 _APPROVAL_VALUES = {

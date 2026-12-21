@@ -91,6 +91,9 @@ def stage_write(subsystem: str, payload: dict[str, Any], *, summary: str, origin
         "summary": (summary or "").strip(), "origin": origin or "foreground",
         "created_at": time.time(), "payload": payload,
     }
+    if subsystem == SKILLS:  # fork: who proposed it and against which files
+        from approval.skill_preview import staging_context  # health: allow PLC0415 -- it imports this module
+        record.update(staging_context(payload))
     try:
         atomic_json_write(_pending_path(subsystem, pid), record)
     except Exception as e:  # pragma: no cover - disk failure path
