@@ -27,8 +27,23 @@ class _Peer:
         pass
 
 
+@pytest.fixture
+def no_prompt_observers(monkeypatch):
+    """Keep the sudo request from starting the plugin-observer worker.
+
+    ``sudo`` is a person's prompt, so asking it hands ``on_session_prompt`` to
+    ``gateway.session_prompt_hooks``' daemon worker. That worker's first call discovers and imports
+    every plugin (a ``plugin-load:*`` thread each), which takes seconds; this test is done in about
+    two, so the worker was still importing while the process exited. It was the one thread still
+    working at exit when this file's pytest process occasionally never exited in CI. Nothing here
+    observes prompts, so the worker never starts.
+    """
+    from gateway import session_prompt_hooks
+    monkeypatch.setattr(session_prompt_hooks, '_enqueue', lambda *args, **kwargs: None)
+
+
 @pytest.mark.asyncio
-async def test_a_turn_blocked_on_a_viewer_request_reads_waiting(listing):
+async def test_a_turn_blocked_on_a_viewer_request_reads_waiting(listing, no_prompt_observers):
     from gateway.session_server_requests import ask_viewer, withdraw
 
     await listing.submit('hi')
