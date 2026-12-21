@@ -29,6 +29,7 @@ from gateway.voice_call import play_voice_event_ack
 from gateway.session import AsyncSessionStore, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
+from gateway.voice_summary import end_summaries, summary_command
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
 from gateway.slash_commands_model import GatewayModelCommandsMixin
 from gateway.slash_commands_session import GatewaySessionCommandsMixin
@@ -906,8 +907,10 @@ class GatewaySlashCommandsMixin(
         return event_muted(event, self._voice_key_for_source(event.source))
 
     async def _handle_voice_command(self, event: MessageEvent) -> str:
-        """Handle /voice [on|off|tts|channel|leave|status] command."""
+        """Handle /voice [on|off|tts|channel|leave|repeat|status|summary] command."""
         args = event.get_command_args().strip().lower()
+        if args.split()[:1] == ["summary"]:
+            return await summary_command(self, event, args)
         chat_id = event.source.chat_id
         # Voice state belongs to the (bot, chat) pair: resolve the adapter that received the
         # command and key the mode by its owning profile so two multiplexed bots in one chat keep
@@ -921,6 +924,8 @@ class GatewaySlashCommandsMixin(
             self._save_voice_modes()
             from gateway.session_config import local_voice_transition
             local_voice_transition(event.source, mode)
+            if mode == "off":  # voice off is also the spoken-summary off switch
+                end_summaries(self, event.source)
             if not adapter:
                 return
             if mode == "off":

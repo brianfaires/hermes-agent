@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seam: spoken-summary hooks (V4: summary scope, queued and streamed final speech); the logic lives in gateway/voice_summary.py; split belongs upstream
 """Agent-turn execution for GatewayRunner: _handle_message_with_agent, _run_agent*, proxy path,
 MCP reload. Bound onto ``GatewayRunner`` via the MRO; ``gateway.run`` internals
 are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.X")`` still works.
@@ -40,6 +41,7 @@ from gateway.session import (
 from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
 from gateway.turn_context import TurnContext
+from gateway.voice_summary import SummaryScope, begin_summary_turn, certain_stream, current_summary_turn, drop_summary_turn, streamed_final_speaker, summary_scope
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from gateway.run_turn_runner import run_turn_stream_consumer
 from hermes_constants import get_hermes_home_override
@@ -182,6 +184,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return None
         history, message_text = prepared.history, prepared.message_text
 
+        summary_token = summary_scope.set(SummaryScope())  # each queued leaf begins its own turn
         try:
             # Capture the launch session id so post-run compression publication is identity-guarded
             # (a /new may move session_entry.session_id while the old run is still unwinding).
@@ -272,6 +275,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         except Exception as e:
             return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
         finally:
+            summary_scope.reset(summary_token)
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
 
@@ -1485,6 +1489,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Delivery uses the finalized task result (empty/failure normalization), not raw ``result``.
         _delivery_result = response if isinstance(response, dict) else (result or {})
         first_response = _delivery_result.get("final_response", "")
+        summary_turn = None if self._is_intentional_silence(_delivery_result, first_response) else current_summary_turn()
         _already_streamed = self._run_agent_stream_confirmed_final_delivery(
             _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")),
         )
@@ -1529,7 +1534,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # The text send records a delivery-ledger obligation under this key, keyed on
                     # the raw inbound id (the anchor above is only the reply target).
                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
-                )
+                    summary_turn=summary_turn if _deliver_media else None)
             except Exception as e:
                 logger.warning("Failed to send first response before queued message: %s", e)
             else:
@@ -1792,11 +1797,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _streamed = self._run_agent_stream_confirmed_final_delivery(_sc, _final, previewed=_previewed)
         if _is_empty_sentinel:
             return
-        _sk = session_key or "?"
+        _sk, _speak = session_key or "?", streamed_final_speaker(self, turn_ctx, response)
         if not _transformed and (_streamed or _content_delivered):
             logger.info("Suppressing normal final send for session %s: final delivery already confirmed (streamed=%s previewed=%s content_delivered=%s).", _sk, _streamed, _previewed, _content_delivered)
             # A stream send counted as shown on a timeout may be lost: the ledger resends it marked.
             response["already_sent"], response["delivery_uncertain"] = True, getattr(_sc, "delivery_uncertain", False) is True
+            if _speak is not None and certain_stream(_sc, _final):
+                await _speak(self._delivery_adapter_for(source), _final, turn_ctx._status_thread_metadata)
         elif not _transformed and _stale_finalized and _sc is not None:
             # Stale finalize: edit the streamed message up to the complete response (on failure the
             # normal send delivers). Not for split delivery — message_id is only the LAST chunk.
@@ -1808,7 +1815,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 )
             elif _sc_msg_id and _sc_msg_id != "__no_edit__" and getattr(_sc, "adapter", None) is not None:
                 await edit_streamed_message(
-                    _sc, source, response, _final, sk=_sk,
+                    _sc, source, response, _final, sk=_sk, spoken=_speak,
                     ok=("Reconciled stale streamed finalize for session %s: edited message %s with the complete response (#71643).", _sk, _sc_msg_id),
                     fail_result="Stale-finalize reconciliation edit failed for session %s (%s); sending complete response via normal final send.",
                     fail_exc="Stale-finalize reconciliation edit failed for session %s: %s; sending complete response via normal final send.",
@@ -1822,7 +1829,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Transformed after streaming: edit the streamed message instead of sending a duplicate.
             if _sc.message_id:
                 await edit_streamed_message(
-                    _sc, source, response, response["final_response"], sk=_sk,
+                    _sc, source, response, response["final_response"], sk=_sk, spoken=_speak,
                     ok=("Edited streamed message %s for session %s to include plugin-transformed content.", _sc.message_id, _sk),
                     fail_result="Transformed-final edit failed for session %s (%s); sending transformed response via normal final send.",
                     fail_exc="Failed to edit streamed message for session %s: %s",
@@ -1831,7 +1838,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Unconfirmed final, one real preview on screen (a flood-frozen bubble, a cancelled
             # consumer): finish it in place; a plain final send would post the answer twice.
             await edit_streamed_message(
-                _sc, source, response, _sc._clean_for_display(_final), sk=_sk,
+                _sc, source, response, _sc._clean_for_display(_final), sk=_sk, spoken=_speak,
                 ok=("Finished streamed preview %s in place for session %s (final not confirmed).", _sc.message_id, _sk),
                 fail_result="Unconfirmed-final preview edit failed for session %s (%s); sending normally.",
                 fail_exc="Unconfirmed-final preview edit failed for session %s: %s; sending normally.")
@@ -1959,6 +1966,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         """Run the agent; returns the full run_conversation result dict.
 
         Keys: "final_response", "messages", "api_calls", "completed"."""
+        begin_summary_turn(session_key, session_id, run_generation)
         if self._get_proxy_url():
             result = await self._run_agent_via_proxy(
                 message=message, context_prompt=context_prompt, history=history, source=source,
@@ -2003,6 +2011,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
         self._voice_consult_mark_turn(turn_ctx, message_type)  # ty: ignore[missing-attribute]
+        if turn_ctx.voice_consult_turn:  # the Grok voice speaks its own summary of a hand-off turn
+            drop_summary_turn()
         # No streaming TTS for a muted diagnostic wake (ours), a scheduled heartbeat, or a Grok
         # Voice hand-off (the voice speaks for it; raw output would talk over it).
         if not (scheduled_heartbeat or turn_ctx.mute_notification_reply or turn_ctx.voice_consult_turn):

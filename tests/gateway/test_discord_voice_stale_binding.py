@@ -333,6 +333,7 @@ async def test_auto_join_adopts_voice_session_over_persisted_voice_off(tmp_path,
     assert '"second:discord:10": "all"' in runner._VOICE_MODE_PATH.read_text()
     assert "10" not in adapter._auto_tts_disabled_chats and "10" in adapter._auto_tts_enabled_chats
     assert adapter._voice_input_callback.keywords == {"adapter": adapter}
+    assert adapter._on_voice_disconnect.keywords["adapter"] is adapter
     assert adapter._voice_mode_getter("10") == "all"
     # This stand-in bot cannot speak event acks: the skipped acknowledgement is never silent.
     warnings = _ack_warnings(caplog)
