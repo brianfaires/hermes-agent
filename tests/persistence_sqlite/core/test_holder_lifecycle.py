@@ -291,3 +291,16 @@ class TestReadWithOwnTimeout:
         with holder._read_ctx() as again:
             assert again is conn
             assert again.execute("PRAGMA busy_timeout").fetchone()[0] == int(_READ_BUSY_TIMEOUT_S * 1000)
+
+
+class TestFinalizer:
+    """``__del__`` closes a forgotten holder, except at interpreter shutdown: close() imports, and a
+    daemon thread frozen mid-import holds the import lock forever, so a finalizer close hangs exit."""
+
+    @pytest.mark.parametrize("finalizing", [False, True], ids=["live", "shutdown"])
+    def test_close_runs_only_while_the_interpreter_is_live(self, holder, monkeypatch, finalizing):
+        closes = []
+        monkeypatch.setattr(holder, "close", lambda: closes.append(True))
+        monkeypatch.setattr(_holder.sys, "is_finalizing", lambda: finalizing)
+        holder.__del__()
+        assert closes == ([] if finalizing else [True])
