@@ -282,9 +282,10 @@ class GatewaySessionCommandsMixin:
                 session_key, cleanup_exc)
 
     async def _fire_session_reset_hooks(self, source: SessionSource, session_key: str, old_sid,
-                                        new_sid) -> None:
+                                        new_sid, *, deliver_end_messages: bool = True) -> None:
         """Session-boundary hooks: plugin finalize (off-loop + bounded — trace exports can block
-        arbitrarily), then session:end and session:reset."""
+        arbitrarily), then session:end and session:reset. Without ``deliver_end_messages`` the
+        finalize text is logged, not posted (posting into a closed Discord thread reopens it)."""
         platform_value = source.platform.value if source.platform else ""
         with contextlib.suppress(Exception):
             # session_key: the reset runs unscoped (confirm button, main loop), so finalize enters the
@@ -292,7 +293,10 @@ class GatewaySessionCommandsMixin:
             messages = await self._finalize_session_off_loop(
                 session_id=old_sid, platform=platform_value, reason="new_session",
                 old_session_id=old_sid, new_session_id=new_sid, session_key=session_key)
-            await self._deliver_session_end_messages(messages, source=source, session_key=session_key)
+            if deliver_end_messages:
+                await self._deliver_session_end_messages(messages, source=source, session_key=session_key)
+            elif messages:
+                logger.info("Session %s ended without a chat to post %d end message(s) into", old_sid, len(messages))
         hook_payload = {"platform": platform_value, "user_id": source.user_id, "session_key": session_key}
         # Gateway event-hook registries resolve from the ambient profile home. /new can arrive on an
         # unscoped callback, so bind the owner of the session that ended: the key names it, like the
@@ -335,17 +339,107 @@ class GatewaySessionCommandsMixin:
         event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         source = event.source
         session_key = self._session_key_for_source(source)
-        await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
+        _old_sid, new_entry, paused_count = await self._end_route_conversation(
+            source, session_key, arrival=getattr(event, '_relay_arrival', None))
+        # Scoped to the profile serving this source so a multiplexed /new banner reports the
+        # profile's model, not the base config's.
+        try:
+            session_info = await asyncio.to_thread(self._reset_notice_session_info, source)
+        except Exception:  # health: allow BLE001 -- upstream's: the /new banner is best effort
+            session_info = ""
+        if new_entry:
+            default_header = t("gateway.reset.header_default")
+        else:  # no existing session: create one
+            new_entry = await self.async_session_store.get_or_create_session(source, force_new=True)
+            default_header = t("gateway.reset.header_new")
+        header = await asyncio.to_thread(self._telegram_topic_new_header, source) or default_header
+        _title_arg = "" if prompt else event.get_command_args().strip()
+        if _title_arg and self.persistence is not None and new_entry:
+            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg)
+        # Telegram DM topic lane: rebind (chat_id, thread_id) → session_id so the next message uses
+        # the fresh session instead of switching back to the old one.
+        if await asyncio.to_thread(self._is_telegram_topic_lane, source) and new_entry is not None:
+            try:
+                await asyncio.to_thread(self._record_telegram_topic_binding, source, new_entry)
+            except Exception:
+                logger.debug("Failed to rebind Telegram topic after /new", exc_info=True)
+        _new_sid = new_entry.session_id if new_entry else None
+        # Plugin on_session_reset hook (new session guaranteed to exist); best-effort.
+        await self._fire_plugin_session_reset(source, session_key, _old_sid, _new_sid)
+        try:
+            from hermes_cli.tips import get_random_tip
+            _tip_line = t("gateway.reset.tip", tip=get_random_tip())
+        except Exception:  # health: allow BLE001 -- upstream's: the /new banner is best effort
+            _tip_line = ""
+        body = f"{header}\n\n{session_info}" if session_info else header
+        if paused_count:
+            from gateway.session_authorities import active_authority
+            body += t("gateway.reset.paused_left", count=paused_count, discard=discard_command_for(source),
+                      session_id=active_authority(self).logical_owner(_old_sid))
+        return await start_new_session(self, event, EphemeralReply(f"{body}{_tip_line}"), prompt)
+
+    async def _end_closed_thread_sessions(self, source: SessionSource, *, locked: bool) -> int:
+        """A Discord thread was archived, closed or locked: end every conversation routed to it in
+        the profile *source* is scoped to, as /new would, without a reply or a new thread. Its next
+        message (reopening the thread) starts fresh; /resume still reaches the ended one. A thread
+        only archived while its session has live work (a turn, background process or delegation)
+        is left alone: auto-archive of a quiet thread must not kill that work, and its reply reopens
+        the thread. A lock always ends. Plugin session-end text is logged, not posted: a post would
+        reopen the thread. Returns how many conversations ended."""
+        from gateway.session_identity import replace_source
+        # Without a participant the key is the thread's shared one; per-user thread keys
+        # (thread_sessions_per_user) extend it with ``:<user>``.
+        base = self._session_key_for_source(replace_source(source, user_id=None, user_id_alt=None))
+        ended = 0
+        for entry in await self.async_session_store.list_sessions():
+            session_key = entry.session_key
+            if session_key != base and not session_key.startswith(base + ":"):
+                continue
+            if entry.is_fresh_reset and session_key not in self._running_agents:
+                continue  # already ended (the previous close or a /new) and unused since
+            if not locked and self._thread_session_has_live_work(entry):
+                logger.info("Discord thread %s archived while session %s has live work; kept",
+                            source.thread_id, session_key)
+                continue
+            origin = entry.origin or source
+            old_sid, new_entry, paused = await self._end_route_conversation(
+                origin, session_key, deliver_end_messages=False)
+            if new_entry is not None:
+                await self._fire_plugin_session_reset(
+                    origin, session_key, old_sid, new_entry.session_id)
+            ended += 1
+            logger.info("Discord thread %s %s: ended session %s (%s)%s", source.thread_id,
+                        "locked" if locked else "archived", old_sid, session_key,
+                        f"; {paused} paused input(s) stay saved on it" if paused else "")
+        return ended
+
+    def _thread_session_has_live_work(self, entry) -> bool:
+        """A running turn, background process or background delegation, failing closed."""
+        if entry.session_key in self._running_agents:
+            return True
+        if self.session_store._has_active_processes_safe(entry.session_key, context="discord thread archive"):
+            return True
+        try:
+            from agent.subagents.background import has_live_for_session
+            return has_live_for_session(session_key=entry.session_key, parent_session_id=entry.session_id)
+        except Exception:
+            logger.warning("Could not read background delegations for %s; keeping it", entry.session_key,
+                           exc_info=True)
+            return True
+
+    async def _end_route_conversation(self, source: SessionSource, session_key: str, *, arrival=None,
+                                      deliver_end_messages: bool = True):
+        """/new's conversation boundary for *session_key*: stop its turn, tear down the cached agent
+        and conversation-scoped state, rotate the route to a fresh session id and fire the
+        session-end hooks. Returns ``(old_session_id, new_entry, paused_count)``; ``new_entry`` is
+        None when the route had no session."""
+        await self._hm_stop_owner_turn(session_key, arrival=arrival)
         self._invalidate_session_run_generation(session_key, reason="session_reset")
         # Evict the running-agent slot now that the generation is bumped: the in-flight run's own
         # guarded release (old generation) returns False and would leave a zombie slot that silently
         # drops all later messages. Idempotent, so the run's finally calling it again is harmless.
-        self._release_running_agent_state(session_key)
+        self._release_running_agent_state(session_key)  # (#28686)
         # Snapshot the old entry so on_session_finalize can report the expiring session id.
-        # Evict the running-agent slot now that the generation is bumped. The in-flight run's own guarded
-        # release (run_generation=old) will return False and leave its dead agent behind; clearing here
-        # keeps the slot from becoming a zombie that silently drops all later messages (#28686). Idempotent,
-        # so the run's finally calling it again is harmless.
         old_entry = self.session_store._entries.get(session_key)
         # The user ended this chat: its prepared summary must not be saved for it as the agent closes.
         from agent.prepared_compaction import forget_for_agent, forget_saved
@@ -375,43 +469,9 @@ class GatewaySessionCommandsMixin:
             await move_route_wakes(self, session_key, _old_sid)  # main #114456: a parked wake survives /new
             paused_count = await paused_followers(self, _old_sid)
         await self._fire_session_reset_hooks(source, session_key, _old_sid,
-                                             new_entry.session_id if new_entry else None)
-        # Scoped to the profile serving this source so a multiplexed /new banner reports the
-        # profile's model, not the base config's.
-        try:
-            session_info = await asyncio.to_thread(self._reset_notice_session_info, source)
-        except Exception:
-            session_info = ""
-        if new_entry:
-            default_header = t("gateway.reset.header_default")
-        else:  # no existing session: create one
-            new_entry = await self.async_session_store.get_or_create_session(source, force_new=True)
-            default_header = t("gateway.reset.header_new")
-        header = await asyncio.to_thread(self._telegram_topic_new_header, source) or default_header
-        _title_arg = "" if prompt else event.get_command_args().strip()
-        if _title_arg and self.persistence is not None and new_entry:
-            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg)
-        # Telegram DM topic lane: rebind (chat_id, thread_id) → session_id so the next message uses
-        # the fresh session instead of switching back to the old one.
-        if await asyncio.to_thread(self._is_telegram_topic_lane, source) and new_entry is not None:
-            try:
-                await asyncio.to_thread(self._record_telegram_topic_binding, source, new_entry)
-            except Exception:
-                logger.debug("Failed to rebind Telegram topic after /new", exc_info=True)
-        _new_sid = new_entry.session_id if new_entry else None
-        # Plugin on_session_reset hook (new session guaranteed to exist); best-effort.
-        await self._fire_plugin_session_reset(source, session_key, _old_sid, _new_sid)
-        try:
-            from hermes_cli.tips import get_random_tip
-            _tip_line = t("gateway.reset.tip", tip=get_random_tip())
-        except Exception:
-            _tip_line = ""
-        body = f"{header}\n\n{session_info}" if session_info else header
-        if paused_count:
-            from gateway.session_authorities import active_authority
-            body += t("gateway.reset.paused_left", count=paused_count, discard=discard_command_for(source),
-                      session_id=active_authority(self).logical_owner(_old_sid))
-        return await start_new_session(self, event, EphemeralReply(f"{body}{_tip_line}"), prompt)
+                                             new_entry.session_id if new_entry else None,
+                                             deliver_end_messages=deliver_end_messages)
+        return _old_sid, new_entry, paused_count
 
     async def _reset_titled_header(self, header: str, session_id: str, title_arg: str) -> str:
         """``/new <title>``: titled header on success, else the header plus a rejection note."""
