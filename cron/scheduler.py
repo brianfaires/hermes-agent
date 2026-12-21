@@ -501,9 +501,11 @@ def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str]:
 
 
 def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | None:
-    """Effective reasoning config for a cron run. A per-job ``reasoning_effort`` pin beats global
-    and per-model config and is model-independent by design (also governs an auth-fallback swap);
-    clamping stays with provider transports. An unparseable pin warns and falls back to config."""
+    """Effective reasoning config for a cron run. A per-job ``reasoning_effort`` pin beats per-model,
+    ``platform_agent_overrides.cron`` and global config and is model-independent by design (also
+    governs an auth-fallback swap); clamping stays with provider transports. An unparseable pin warns
+    and falls back to config."""
+    from agent.session_type_overrides import apply_session_type_overrides
     from hermes_constants import parse_reasoning_effort, resolve_reasoning_config
 
     pinned = job.get("reasoning_effort")
@@ -520,7 +522,7 @@ def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | No
             job.get("id", "?"),
             pinned,
             job.get("id", "?"))
-    return resolve_reasoning_config(cfg if isinstance(cfg, dict) else {}, str(model))
+    return resolve_reasoning_config(apply_session_type_overrides(cfg, "cron"), str(model))
 
 
 from cron.jobs import (
@@ -2307,6 +2309,8 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 
 
 def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None):
+    from agent.fast_mode import tier_agent_kwargs
+    from agent.session_type_overrides import apply_session_type_overrides
     runtime = setup.runtime
     pr = _cfg.get("provider_routing") or {}
     return AIAgent(
@@ -2316,7 +2320,9 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         provider=runtime.get("provider"),
         requested_provider=runtime.get("requested_provider"),
         api_mode=runtime.get("api_mode"),
-        request_overrides=runtime.get("request_overrides"),
+        # Normal speed unless platform_agent_overrides.cron opts in; a fast tier layers over the route's overrides.
+        **tier_agent_kwargs(apply_session_type_overrides(_cfg, "cron")["agent"].get("service_tier"), setup.model,
+                            runtime.get("provider"), runtime.get("base_url"), runtime.get("request_overrides")),
         acp_command=runtime.get("command"),
         acp_args=runtime.get("args"),
         max_iterations=setup.max_iterations,

@@ -193,3 +193,24 @@ class TestQuotedContainerValues:
             "plugins": {"enabled": ["a"]},
         })
         assert not [i for i in issues if "quoted string" in i.message]
+
+
+class TestPlatformAgentOverridesValidation:
+    """platform_agent_overrides: warnings only, one per ignored entry; quiet for the shipped defaults."""
+
+    def _warnings(self, block):
+        issues = validate_config_structure({"platform_agent_overrides": block})
+        assert not [i for i in issues if i.severity == "error"]
+        return [i.message for i in issues if "platform_agent_overrides" in i.message]
+
+    def test_each_ignored_entry_warns(self):
+        assert len(self._warnings({"telegram": {"service_tier": "fast"}})) == 1
+        assert len(self._warnings({"kanban": {"max_turns": 3}})) == 1
+        assert len(self._warnings({"cron": ["fast"]})) == 1
+        assert len(self._warnings({"kanban": {"service_tier": "warp", "reasoning_effort": "hgih"}})) == 2
+
+    def test_shipped_defaults_and_valid_rows_are_quiet(self):
+        from hermes_cli.config import DEFAULT_CONFIG
+
+        assert self._warnings(DEFAULT_CONFIG["platform_agent_overrides"]) == []
+        assert self._warnings({"kanban": {"service_tier": "fast", "reasoning_effort": "medium"}}) == []

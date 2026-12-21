@@ -77,3 +77,20 @@ def test_config_check_reports_disabled_platform_only_when_runtime_disables_it(tm
         if reported:
             assert "hermes plugins enable platforms/fakechat" in output
         assert "synthetic-test-token" not in output
+
+
+def test_config_check_reports_ignored_platform_agent_overrides(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(plugins_mod, "get_plugin_toolset_keys_nowait", set)
+    monkeypatch.setattr(plugins_mod, "get_plugin_toolset_view_nowait", lambda: (set(), {}))
+    monkeypatch.setattr(plugins_mod, "get_portable_mcp_server_names_nowait", set)
+    bad = _write_home(tmp_path / "bad", "platform_agent_overrides:\n"
+                      "  discord: {service_tier: fast}\n"
+                      "  kanban: {model: cheap, service_tier: warp}\n"
+                      "  cron: fast\n")
+    good = _write_home(tmp_path / "good", "platform_agent_overrides:\n"
+                       "  kanban: {service_tier: fast, reasoning_effort: medium}\n")
+    output = _check(bad, monkeypatch, capsys)
+    for needle in ("platform_agent_overrides.discord", "platform_agent_overrides.kanban.model",
+                   "platform_agent_overrides.kanban.service_tier", "platform_agent_overrides.cron"):
+        assert needle in output, needle
+    assert "platform_agent_overrides" not in _check(good, monkeypatch, capsys)

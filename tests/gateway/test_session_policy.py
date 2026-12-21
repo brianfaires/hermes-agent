@@ -541,3 +541,45 @@ def test_lazy_nous_pick_reflects_the_selected_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_provider, 'choose_pool_key', lambda *a, **kw: SimpleNamespace(entry=paid))
     for policy in policies:
         assert _lazy_model(authority, policy) == 'pick'
+
+
+def _typed_policy(tmp_path, source, agent, **params):
+    """A frozen launch policy relabelled as *source*, the way Kanban and cron admissions relabel theirs."""
+    from dataclasses import replace
+    from gateway.session_policy import SURFACES, build_policy
+    cfg = {'agent': agent, 'platform_agent_overrides': {'kanban': {'reasoning_effort': 'low'},
+                                                        'cron': {'reasoning_effort': 'minimal'}}}
+    policy = build_policy(dict(cwd=str(tmp_path), model='gpt-5.5', **params), cfg)
+    return replace(policy, source=source, platform={'cron': 'cron', 'kanban': 'cli'}.get(source) or SURFACES[source])
+
+
+def test_kanban_policy_resolves_its_row_and_per_model_and_card_picks_still_win(tmp_path):
+    from types import SimpleNamespace
+    runner = SimpleNamespace(_peek_session_state=lambda key: None)
+    policy = _typed_policy(tmp_path, 'kanban', {'reasoning_effort': 'high', 'service_tier': 'fast'})
+    assert policy.reasoning_config == {'enabled': True, 'effort': 'low'}
+    assert policy.current_reasoning_config(runner, 'k') == {'enabled': True, 'effort': 'low'}
+    assert policy.current_service_tier(runner, 'k') is None
+    per_model = _typed_policy(tmp_path, 'kanban', {'reasoning_effort': 'high', 'reasoning_overrides': {'gpt-5.5': 'xhigh'}})
+    assert per_model.reasoning_config == {'enabled': True, 'effort': 'xhigh'}
+    # A card's own reasoning_effort is a launch pick: it beats the row.
+    card = _typed_policy(tmp_path, 'kanban', {'reasoning_effort': 'high'}, reasoning='medium')
+    assert card.reasoning_config == {'enabled': True, 'effort': 'medium'}
+
+
+def test_cron_policy_tier_follows_its_row(tmp_path):
+    from types import SimpleNamespace
+    runner = SimpleNamespace(_peek_session_state=lambda key: None)
+    policy = _typed_policy(tmp_path, 'cron', {'service_tier': 'fast'})
+    assert policy.current_service_tier(runner, 'k') is None
+    assert policy.reasoning_config == {'enabled': True, 'effort': 'minimal'}
+
+
+@pytest.mark.parametrize('source', ['cli', 'tui', 'gui', 'acp'])
+def test_chat_policies_resolve_the_base_agent_section_over_any_row(tmp_path, source):
+    from types import SimpleNamespace
+    runner = SimpleNamespace(_peek_session_state=lambda key: None)
+    policy = _typed_policy(tmp_path, source, {'reasoning_effort': 'high', 'service_tier': 'fast'})
+    assert policy.reasoning_config == {'enabled': True, 'effort': 'high'}
+    assert policy.current_reasoning_config(runner, 'k') == {'enabled': True, 'effort': 'high'}
+    assert policy.current_service_tier(runner, 'k') == 'priority'

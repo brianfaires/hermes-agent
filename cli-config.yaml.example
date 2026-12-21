@@ -1403,6 +1403,8 @@ agent:
   # Also: /fast normal|fast|auto|cold [--global]
   service_tier: ""
   fast_auto_seconds: 60
+  # Cron jobs and Kanban workers ignore this and run normal speed unless
+  # platform_agent_overrides (below) opts them in.
 
   # OpenAI Daybreak (Trusted Access for Cyber) on the ChatGPT/Codex
   # subscription. Sent only on models your account's Codex catalog lists for
@@ -1510,6 +1512,17 @@ platform_toolsets:
   slack: [hermes-slack]
   signal: [hermes-signal]
   # Plugin platforms (teams, google_chat, ...) need no row: they default to hermes-<platform> once loaded.
+
+# Per-session-type agent settings for automated sessions: cron (scheduled job
+# runs) and kanban (Kanban workers). A row may set only service_tier and
+# reasoning_effort; they replace agent.service_tier / agent.reasoning_effort for
+# that type. Interactive chat always uses agent.*. A cron job's own
+# reasoning_effort, a card's reasoning effort and agent.reasoning_overrides still win.
+# Shipped default: both run normal speed, so Kanban workers no longer inherit a
+# profile's fast mode; set kanban: {service_tier: fast} to opt them in.
+platform_agent_overrides:
+  cron: {service_tier: normal}
+  kanban: {service_tier: normal}
 
 # =============================================================================
 # Gateway Platform Settings
