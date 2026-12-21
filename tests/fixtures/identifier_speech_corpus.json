@@ -1,5 +1,5 @@
 {
-  "description": "Identifier-dense tokens both speech normalizers must agree on (#119207). Unspeakable machine tokens become silence — never hardcoded English placeholder words (#86602). identifier_tokens: [text, mustNotContain[], mustContain[]] — prose around a replaced token must survive. pass_through_tokens: [text, mustContain[]] — ordinary speech must pass verbatim.",
+  "description": "Identifier-dense tokens both speech normalizers must agree on (#119207). Unspeakable machine tokens become silence — never hardcoded English placeholder words (#86602). identifier_tokens: [text, mustNotContain[], mustContain[]] — prose around a replaced token must survive. pass_through_tokens: [text, mustContain[]] — ordinary speech must pass verbatim. slash_commands: [text, mustNotContain[], mustContain[]] — a short slash command (letters only, up to 16, no further / or .) is read as \"slash <name>\"; paths stay silent.",
   "identifier_tokens": [
     ["Saved peyton-sample-20260922.wav and peyton-sample-20260922.ogg.", ["peyton", "20260922", ".wav", ".ogg"], ["Saved", "and"]],
     ["The digest is sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 for the file.", ["e3b0c442", "7852b855", "sha256:"], ["The digest is", "for the file"]],
@@ -18,5 +18,12 @@
     ["The final score was 3:2.", [], ["3:2"]],
     ["Call 941-555-8319 or 1-800-555-3135.", [], ["941-555-8319", "1-800-555-3135"]],
     ["Call 941.555.8319.", [], ["941.555.8319"]]
+  ],
+  "slash_commands": [
+    ["Say `/stop` to cut me off.", [], ["Say slash stop to cut me off"]],
+    ["Use /voice join, then /new.", ["/voice", "/new"], ["Use slash voice join", "then slash new."]],
+    ["Logs are in /home/brian/x.log and ~/.hermes/logs now.", ["slash", "/home", "x.log", "~/.hermes", "brian"], ["Logs are in", "and", "now"]],
+    ["Check /tmp/build then /x2 and /averyveryverylongname here.", ["slash", "/tmp", "build", "/x2", "averyveryverylongname"], ["Check", "then", "and", "here"]],
+    ["Notes are in ~/Downloads now.", ["slash", "Downloads", "about", "~"], ["Notes are in", "now"]]
   ]
 }
