@@ -152,6 +152,10 @@ starts no `workflow_run` workflow when it completes. This is why:
 
 ### Runners
 
+**Fork:** upstream's runner labels below are remapped on every sync to the standard GitHub-hosted
+ones (`ubuntu-24.04[-arm]`, `windows-2025`, `windows-11-arm`, `macos-15`, `macos-latest`);
+`tests/ci/test_runner_labels.py` rejects any other (hermes-shared fork-maintenance ADR 0001).
+
 `blacksmith-*` labels are Blacksmith runners (`2vcpu`/`4vcpu` for small jobs,
 `8vcpu`/`16vcpu`/`32vcpu` for test suites and builds, `-arm` for native arm64). For the
 CI jobs measured when right-sizing, a halving of the cores was kept only where the job got
@@ -423,7 +427,7 @@ workflow never overwrites a tag it finds (see L11 for the remaining race). A run
 | `admit` | `actions: read` | Decides whether another admitted run of the PR is still unfinished (ignored) or whether it cannot tell (could not start). One decision per PR at a time (group `docker-preview-admit-pr-<N>`, never cancelled); its own success is what the next decision looks for. |
 | `ack`, `notify`, `finish` | `pull-requests: write` | Post the "started" comment, post the "ignored", "could not start" or "not started" (with the PR's current head) reply, and edit the "started" comment (by the id `ack` returned) when the run ends. |
 | `plan` | `contents: read` | Base, version and tags from git data of the head; which variants the registry does not hold yet. |
-| `build` | nothing | Runs the release pipeline's profile-export check (`scripts/ci/check_profile_archive_boundary.py` of the trusted checkout) on the PR tree, then builds each missing variant with BuildKit on `blacksmith-8vcpu-ubuntu-2404` into an OCI archive (a run artifact kept 1 day). Skipped on a re-run. |
+| `build` | nothing | Runs the release pipeline's profile-export check (`scripts/ci/check_profile_archive_boundary.py` of the trusted checkout) on the PR tree, then builds each missing variant with BuildKit on `ubuntu-24.04` into an OCI archive (a run artifact kept 1 day). Skipped on a re-run. |
 | `publish` | environment `container-publish` (the release Docker Hub credentials), `contents: read`, `pull-requests: read` | Validates the archives offline, then per variant checks the PR is open at the same head, pushes the image by digest with no tag (`skopeo copy --preserve-digests`, digest verified), checks again that the PR is open at the same head and that the tag is absent, and only then writes this run's preview tag on that manifest (digest verified). A tag that already exists is never overwritten: it is `existing` when it holds the manifest digest this run built, or, for a variant this run did not build, when its platform and its six build metadata values (revision, source, version, PR, variant and base) are this head's (a metadata match, not a byte comparison); anything else is `conflict`. |
 | `report` | `contents: read` | Job summary and the `preview-result` artifact; red unless both images are published. |
 

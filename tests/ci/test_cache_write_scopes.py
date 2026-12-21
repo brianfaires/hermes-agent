@@ -121,6 +121,7 @@ def test_windows_openssl_cache_saves_only_when_setup_pm_saves_python(event):
 
 # --- image builds: PRs build on the layer disk main writes ---
 
+@pytest.mark.skip(reason="fork: GitHub-hosted runners have no Blacksmith layer disk")
 @pytest.mark.parametrize(("rel", "steps", "events"), [
     (".github/workflows/docker.yml", ("Set up Docker Buildx", "Set up Docker Buildx (retry)"), EVENTS),
     (".github/workflows/sandbox-image.yml", ("Set up Docker Buildx",),
