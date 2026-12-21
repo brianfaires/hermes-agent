@@ -36,7 +36,7 @@ from hermes_cli.worktree_registry import (
     DEFAULT_HOLD_SECONDS, SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation,
     filesystem_identity, lifecycle_common,
     lifecycle_git, lifecycle_lock, observe_checkout, save_checkout_records, legacy_hold_fingerprint, lifecycle_blocker,
-    source_landed, unrecoverable_content,
+    source_landed, unrecoverable_content, _lifecycle_run,
 )
 from hermes_platform.resolver import locate_command
 from hermes_cli.worktree_archive import ArchiveError
@@ -898,11 +898,14 @@ def _strict_checkout_reasons(record: Checkout, registration: dict) -> list[str]:
     from hermes_cli.worktree_retention import scan_tree
     from hermes_cli.worktree_archive import submodule_work
     reasons = []
-    observed = observe_checkout(Path(record.path), record.owner)
-    for name in ("common", "admin", "branch", "tip", "path_identity", "admin_identity", "common_identity"):
+    observed = observe_checkout(Path(record.path), record.owner, allow_detached=True)
+    detached = not observed.branch
+    branch = () if detached else ("branch",)
+    for name in ("common", "admin", *branch, "tip", "path_identity", "admin_identity", "common_identity"):
         if getattr(observed, name) != getattr(record, name):
             reasons.append(f"{name}-drift")
-    if registration.get("HEAD") != record.tip or registration.get("branch") != record.branch:
+    if (registration.get("HEAD") != record.tip or ("detached" in registration) != detached
+            or registration.get("branch") != (None if detached else record.branch)):
         reasons.append("registration-drift")
     if "locked" in registration and (not record.managed_lock or registration["locked"] != record.managed_lock):
         reasons.append("worktree-locked")
@@ -926,9 +929,32 @@ def _strict_checkout_reasons(record: Checkout, registration: dict) -> list[str]:
     scan = scan_tree(record.path)
     if scan.embedded or scan.blind:
         reasons.append("nested-or-unverifiable-repository")
+    if detached:
+        return reasons + _detached_head_reasons(record)
     tip = lifecycle_git(record.path, "rev-parse", "--verify", record.branch + "^{commit}").strip()
     if tip != record.tip:
         reasons.append("source-tip-drift")
+    return reasons
+
+
+def _detached_head_reasons(record: Checkout) -> list[str]:
+    """A checkout whose HEAD was detached no longer holds its recorded branch, so that branch
+    is never retired from here; and trashing the tree must not drop the detached commit, which
+    must already be on the (retained) recorded branch or landed on both mains.
+    """
+    reasons = ["detached-head-source-retire"] if record.source == "retire" else []
+    exists = _lifecycle_run(record.path, "rev-parse", "--verify", "--quiet", record.branch + "^{commit}")
+    if exists.returncode not in (0, 1):
+        raise OSError(f"git rev-parse failed ({exists.returncode}): {exists.stderr.strip()}")
+    on_branch = False
+    if exists.returncode == 0:
+        ancestry = _lifecycle_run(record.path, "merge-base", "--is-ancestor", record.tip, record.branch)
+        if ancestry.returncode not in (0, 1):
+            raise OSError(f"git merge-base failed ({ancestry.returncode}): {ancestry.stderr.strip()}")
+        on_branch = ancestry.returncode == 0
+    if not on_branch and not all(source_landed(record.path, record.tip, main)
+                                 for main in ("refs/heads/main", "refs/remotes/origin/main")):
+        reasons.append("detached-head-unique-commits")
     return reasons
 
 
@@ -1566,7 +1592,7 @@ def _verify_registration(repo: Path, target: dict, record: Checkout) -> None:
         raise ValueError("Registration path backpointer changed")
     if (admin / (admin / "commondir").read_text(encoding="utf-8-sig").strip()).resolve() != Path(record.common):
         raise ValueError("Registration common repository changed")
-    if lifecycle_git(repo, "rev-parse", "--verify", record.branch).strip() != record.tip:
+    if "detached" not in expected and lifecycle_git(repo, "rev-parse", "--verify", record.branch).strip() != record.tip:
         raise ValueError("Source branch tip changed")
 
 
