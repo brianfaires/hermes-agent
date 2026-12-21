@@ -651,26 +651,30 @@ cron:
   retry_unreachable: false   # default true; disables the automatic re-runs
 ```
 
-### Holding a job through a closed provider usage window
+### Provider usage outages: schedules kept, one alert
 
-The mirror case: the provider says exactly how long it will stay closed. When
-the scheduler resolves a subscription provider (currently the OpenAI Codex
-usage probe) and the provider reports its usage limit exhausted with a
-`retry after <N>s` hint (often many hours), and the whole fallback chain is
-unavailable, re-firing a sub-hourly job into that window is guaranteed to fail
-identically on every tick — and to alert every time. A 429 the model API
-returns mid-run is not held this way; it is retried on the normal cadence.
+When the scheduler resolves a subscription provider whose usage is exhausted
+(the OpenAI Codex usage probe's `retry after <N>s`, or an Anthropic login pool
+whose every login is benched for a rate limit) and the whole fallback chain is
+unavailable, the run fails but the job is **not** parked: it keeps its natural
+schedule, and each fire checks usage again, so an early usage reset takes
+effect at the job's next run. A 429 the model API returns mid-run is retried
+on the normal cadence as before.
 
-Instead, the scheduler **parks the job**: the one failure alert says the
-window is closed and that the job is held. If the provider reopens well before
-a **sparse** cron job's next natural occurrence (at least half a schedule
-period early), a blocked scheduled occurrence retries once at that recovery
-boundary; a second quota failure waits for the natural schedule. Dense
-schedules, manual runs and interval jobs retain their natural next run.
-Otherwise, missed occurrences are coalesced and
-`next_run_at` moves to the first scheduled occurrence after the window. The
-parked instant is stored as `quota_hold_until`; nothing fires or alerts before
-it. Any run that reaches the model clears the hold. One-shot jobs are not held.
+Alerts are per provider, not per run: the first such failure opens an outage
+and delivers one alert (with the provider's own wait estimate when it gives
+one); later usage failures on that provider, from any job, deliver nothing.
+The first successful run on that provider closes the outage and delivers one
+"usage is back" notice, appended to the run's report (or alone, when the run
+was silent). Only a job whose alert reaches a chat opens an outage: a
+`deliver: local` job (without a `failure_deliver` chat for the alert) keeps
+its ordinary failure text and leaves the alert to the jobs that deliver. Any
+successful run on the provider closes the outage; only a job whose report
+reaches a chat carries the "usage is back" notice. Other rate-limited sign-in
+errors, such as a short Nous Portal token-refresh 429, alert as ordinary
+failures. Open outages are kept in `cron/provider_outages.json` under the
+agent's home. A `quota_hold_until` marker saved by an earlier version is
+cleared by the job's next run.
 
 ### Failure incidents: alert once, remind on a cooldown, acknowledge
 

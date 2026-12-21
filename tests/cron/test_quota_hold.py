@@ -133,6 +133,7 @@ def _tick(job, home, deliveries, resolve):
     return open_store
 
 
+@pytest.mark.skip(reason="fork: a usage failure keeps the schedule (tests/cron/test_provider_outage.py)")
 def test_quota_hold_parks_past_window_survives_stale_rearm_and_clears_on_model_reach(tmp_cron_home, cron_owner):
     """A 30-minute job whose provider resolve raises the Codex quota AuthError ('retry after
     123518s') is parked by the real scheduler tick: preflight lets the rate-limited AuthError

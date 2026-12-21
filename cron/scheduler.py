@@ -42,6 +42,7 @@ if str(_checkout_root) not in sys.path:
 from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
+from cron import provider_outage
 from cron.env_settings import cron_env_setting
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
@@ -2427,6 +2428,8 @@ def run_job(
         if setup.blocked is not None:
             return setup.blocked
         model = setup.model
+        # After any fallback: only a run on the exhausted provider closes its outage (cron/provider_outage.py).
+        job["_run_provider"] = str(setup.runtime.get("provider") or "")
 
         # Open state.db only after every early-return gate has passed.
         _session_db = _open_cron_session_db(job)
@@ -2472,12 +2475,8 @@ def run_job(
         try:
             from cron.unreachable_retry import flag_transient_retry_failure
             flag_transient_retry_failure(job, e, agent, result)
-            # Provider usage window closed for a known duration (cron/quota_hold.py): flag it so the
-            # bookkeeping tail parks the job past the window instead of re-firing into it (#89376).
-            from cron.quota_hold import hold_seconds_from_failure
-            _hold_s = hold_seconds_from_failure(e)
-            if _hold_s:
-                job["_quota_hold_seconds"] = _hold_s
+            # Fork: never ``_quota_hold_seconds``, which parks the job (cron/provider_outage.py).
+            provider_outage.flag_usage_failure(job, e)
         except Exception:  # classification must never mask the real failure
             logger.debug("Job '%s': unreachable-failure classification failed", job_id)
         # No audit row when we failed before the agent existed; the audit write must never raise.
@@ -2757,7 +2756,7 @@ def _compose_run_delivery(
         from cron.scheduler_failure_copy import blocked_config_notice
         deliver_content = blocked_config_notice(job.get("name") or job["id"], _pf_text)
     elif success:
-        deliver_content = final_response
+        deliver_content = provider_outage.with_recovery_notice(job, final_response)
         _resolve_incidents_for_recovered_job(job)
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
@@ -2775,6 +2774,8 @@ def _compose_run_delivery(
             deliver_content = generic_failure_notice(
                 job.get("name") or job["id"], job["id"], err.strip().rstrip("."),
             ) + _failure_streak_nudge(job)
+        elif (outage_alert := provider_outage.failure_alert(job, error)) is not None:
+            deliver_content = outage_alert
         else:
             from cron.quota_hold import hold_notice
             deliver_content = (
