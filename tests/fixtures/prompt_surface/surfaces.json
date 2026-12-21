@@ -162,7 +162,7 @@
   "cron.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1018,
+      "stable": 1016,
       "volatile": 1247
     },
     "tool_tokens": 10323,

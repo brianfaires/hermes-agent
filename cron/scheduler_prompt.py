@@ -372,7 +372,7 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    prompt = _CRON_HINT + _run_time_line(job) + prompt
+    prompt = delivery_hint(job, _CRON_HINT) + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:
         return _scan_assembled_cron_prompt(
@@ -486,4 +486,5 @@ def _block_and_pause_job(
 # populated before ``scheduler`` re-exports from it.
 from cron import scheduler as _sched
 from cron import scheduler_delivery as _delivery
+from cron.local_delivery_hint import delivery_hint
 from cron import scheduler_script as _script
