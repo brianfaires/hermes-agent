@@ -220,6 +220,7 @@ from plugins.platforms.telegram.telegram_clarify_multi import handle_multi_token
 from plugins.platforms.telegram.telegram_topic_transfer import TopicTransferFn, apply_root_dm_topic_transfer
 from gateway.approval_actor import picker_refusal, update_prompt_refusal
 from plugins.platforms.telegram.callback_answer import TOAST_LIMIT as _TOAST_LIMIT, answer_callback, answer_or_note, refuse_tap
+from plugins.platforms.telegram import skill_approval_callback
 from plugins.platforms.telegram.telegram_network import (
     SEED_FALLBACK_IPS, TelegramFallbackTransport, bot_api_urls, build_ptb_requests, discover_fallback_ips,
     parse_fallback_ip_env, proxy_target_hosts, telegram_verify)
@@ -4357,6 +4358,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                             extra=self.config.extra)):
                         await handler(query, data, chat_id)
                 return
+        if data.startswith(skill_approval_callback.PREFIX):  # locked-skill request: a card from any process
+            if query.message is None:
+                await answer_callback(query, _toast("platform.telegram.slash_confirm.already_resolved"))
+            else:
+                await skill_approval_callback.handle(self, query, data, cb, _unauthorized())
+            return
         # Prompt cards are bound to the chat that got them; a tap with no card (one this process did not
         # send to the tapper's own DM) fails closed. gt: cards come from a script and need none.
         for prefix, handler, needs_card in (

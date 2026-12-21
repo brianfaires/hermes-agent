@@ -95,6 +95,15 @@
       },
       "version": "0.76.3"
     },
+    "diff2html": {
+      "artifacts": {
+        "any": {
+          "sha256": "0e0b417da107038f17d9d48436adaed3bf037c05501a231f7b3acec06124f65b",
+          "url": "https://registry.npmjs.org/diff2html/-/diff2html-3.4.56.tgz"
+        }
+      },
+      "version": "3.4.56"
+    },
     "dmgbuild": {
       "artifacts": {
         "darwin-arm64": {

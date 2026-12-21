@@ -1,7 +1,8 @@
 """The write gate's locked-skill branch: which writes it stages and how it asks for approval (fork).
 
 A foreground ``skill_manage`` write to a user-locked skill is staged even with the approval gate off, then
-offered to the user inline in an attended session (``skill_lock_approval``).
+offered to the user on Telegram (``skill_lock_telegram``) or, where that request could not be sent, inline
+in an attended session (``skill_lock_approval``).
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from typing import Any, Callable, Sequence
 
 from tools import skill_usage
 from tools.skill_lock_approval import request_one_time_edit
+from tools.skill_lock_telegram import request_on_telegram
 from tools.skill_manager_guards import _is_background_review, _locked_guard
 
 logger = logging.getLogger(__name__)
@@ -63,16 +65,23 @@ def _locked_for_approval(name: str) -> bool:
 
 def request_locked_write(record: dict, locked: Sequence[str], gist: str, decision: Any,
                          apply_pending: Callable[..., str]) -> str:
-    """Ask the user about staged *record* inline, in an attended session."""
-    if decision.allow and len(locked) == 1:
+    """Ask the user about staged *record* on the profile's Telegram (diff picture + Approve), from any
+    agent; only where that request could not be sent does an attended session ask inline."""
+    requested = request_on_telegram(record, list(locked), gist)
+    if requested is None and decision.allow and len(locked) == 1:
         # Only the lock stops this write, so an attended human may approve it once.
         if (answered := request_one_time_edit(record, locked[0], gist, apply_pending)) is not None:
             return answered
-    if not decision.allow:
+    if requested is not None:
+        message = (f"Locked skill {', '.join(locked)}: this change is staged as {record['id']}, not applied. An "
+                   "approval request with a picture of the diff went to the user on Telegram; the change "
+                   "applies only if they approve it there. Don't retry it or try another way around the lock.")
+    elif not decision.allow:
         message = decision.message
     else:
         message = (f"Locked skill {', '.join(locked)}: this change is staged, not applied. Ask the user to "
                    f"review it with /skills diff {record['id']}, which shows the /skills approve command (with "
                    f"the change's content hash) that applies it.")
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"], "gist": gist,
+                       **({"approval_requested": "telegram"} if requested is not None else {}),
                        "message": message}, ensure_ascii=False)
