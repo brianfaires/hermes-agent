@@ -152,6 +152,39 @@ class TestRestartRebindWithoutMirror:
         assert data[fresh.session_key]["session_id"] == fresh.session_id
         store.close_all_db_handles()
 
+    def test_metadata_write_takes_fast_path_and_survives_restart(self, tmp_path, monkeypatch):
+        """``set_session_metadata`` (the reset-policy clock, written on every inbound message) must
+        not rewrite the whole index: state.db alone carries it across a restart."""
+        store = _make_store(tmp_path, monkeypatch)
+        entry = store.get_or_create_session(_source())
+        sessions_json = tmp_path / "sessions" / "sessions.json"
+        sessions_json.unlink()
+
+        assert store.set_session_metadata(entry.session_key, "clock", "2026-12-15T01:00:00")
+        assert not sessions_json.exists()  # no full rewrite ran
+        assert _routing_row(store, entry.session_key)["metadata"]["clock"] == "2026-12-15T01:00:00"
+        store.close_all_db_handles()
+
+        restarted = _make_store(tmp_path, monkeypatch)
+        rebound = restarted.get_or_create_session(_source())
+        assert rebound.session_id == entry.session_id
+        assert restarted.get_session_metadata(entry.session_key, "clock") == "2026-12-15T01:00:00"
+        restarted.close_all_db_handles()
+
+    def test_failed_metadata_upsert_falls_back_to_full_rewrite(self, tmp_path, monkeypatch):
+        store = _make_store(tmp_path, monkeypatch)
+        entry = store.get_or_create_session(_source())
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("disk on fire")
+
+        monkeypatch.setattr(store._routing_persistence.routing, "upsert_routing_entry", boom)
+        assert store.set_session_metadata(entry.session_key, "clock", "t1")
+        data = json.loads((tmp_path / "sessions" / "sessions.json").read_text(encoding="utf-8"))
+        assert data[entry.session_key]["metadata"]["clock"] == "t1"
+        assert _routing_row(store, entry.session_key)["metadata"]["clock"] == "t1"
+        store.close_all_db_handles()
+
 
 class TestFallbacks:
     def test_no_db_falls_back_to_full_rewrite(self, tmp_path, monkeypatch):
