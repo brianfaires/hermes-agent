@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seam: one-line hooks into fork-owned modules; split belongs upstream
 """Gateway runner - entry point for messaging platform integrations.
 
 Provides ``start_gateway()`` (start all configured adapters) and ``GatewayRunner`` (lifecycle).
@@ -1978,6 +1979,7 @@ from gateway.run_adapters import GatewayAdapterLifecycleMixin
 from gateway.run_topics import GatewayTopicThreadsMixin
 from gateway.run_turn import GatewayTurnMixin
 from gateway.run_turn_context_overflow import is_context_overflow_failure_result
+from gateway.restart_audience import GatewayRestartAudienceMixin
 from gateway.run_shutdown import GatewayShutdownMixin, _resolve_gateway_exit_verdict
 from gateway.run_busy import GatewayBusySessionMixin
 from gateway.run_config_loaders import GatewayConfigLoadersMixin
@@ -3072,6 +3074,7 @@ from gateway.run_runtime_init import GatewayRuntimeInitMixin
 
 
 class GatewayRunner(
+    GatewayRestartAudienceMixin,  # first: overrides upstream's restart and back-online broadcasts
     GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, GatewaySlashCommandsMixin,
     GatewayVoiceMixin, GatewayAdapterLifecycleMixin, GatewayTopicThreadsMixin, GatewayTurnMixin,
     GatewayShutdownMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,

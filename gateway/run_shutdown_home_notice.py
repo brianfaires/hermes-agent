@@ -36,7 +36,7 @@ def settle_home_online_notice_debt(runner) -> None:
         except OSError:
             logger.debug("Could not drop the planned-restart marker after a loop-muted stop", exc_info=True)
     elif outcome == HOME_NOTICE_SENT and not runner._restart_requested:
-        write_planned_restart_marker()
+        write_planned_restart_marker(recipients=runner._restart_marker_fields())
     if outcome == HOME_NOTICE_SENT and getattr(runner, "_home_notice_loop_checked", False):
         # The loop cap counts goodbyes users saw, not stops that tried (a cycle with no adapter up).
         from gateway import restart_loop_guard as rlg
@@ -65,8 +65,6 @@ class GatewayHomeShutdownNoticeMixin:
 
     def _home_shutdown_broadcast_skip_reason(self) -> Optional[str]:
         """Why this stop sends no home-channel notice, or None to broadcast."""
-        if self._restart_requested and self._restart_command_source is not None:
-            return "in-chat restart"
         if self._planned_takeover_shutdown:
             # Another gateway is taking this home over: the service never went away.
             return "planned --replace takeover"

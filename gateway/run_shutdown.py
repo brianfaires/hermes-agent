@@ -1906,14 +1906,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # prior subthreshold strikes do not carry across an intervening clean restart.
         if ctx.stuck_strikes or (callable(getattr(self, "_stuck_loop_counts_path", None)) and self._stuck_loop_counts_path().exists()):
             self._increment_restart_failure_counts(ctx.stuck_strikes)
-        if self._restart_requested and self._restart_command_source is None:
+        if self._restart_requested:
             # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
             # file, and a rename on either side must not strand the other's write.
             from gateway.restart_notice import write_planned_restart_marker
             with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
                 write_planned_restart_marker(
                     via_service=bool(self._restart_via_service),
-                    detached=bool(self._restart_detached),
+                    detached=bool(self._restart_detached), recipients=self._restart_marker_fields(),
                 )
         settle_home_online_notice_debt(self)
         if self._restart_requested and self._restart_via_service:

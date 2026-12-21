@@ -7,13 +7,13 @@ skip that one item and keep serving every other profile, without a retry storm.
 
 import queue
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.base import SendResult
-from gateway.session import SessionSource, build_session_key
+from gateway.session import SessionSource
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
@@ -60,9 +60,7 @@ async def test_shutdown_notice_skips_only_the_unserved_profile_chat(homes):
     ghost.profile = "ghost"
     ok = make_restart_source(chat_id="ok-chat")
     for source in (ghost, ok):
-        key = build_session_key(source)
-        runner._running_agents[key] = object()
-        runner.session_store._entries[key] = MagicMock(origin=source)
+        runner._note_human_turn(source)  # a person spoke in both chats; ghost's profile is no longer served
     adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="m"))
     runner._delivery_adapter_for = lambda _source: adapter
 

@@ -1,9 +1,9 @@
-"""A planned restart notifies EVERY served profile's home channels, not just the launch profile's.
+"""A planned restart's "back online" notice reaches every recorded target through its own profile's bot.
 
 One host process multiplexes every profile, so ``self.config`` — the launch profile's — is not
-the fleet: the owed set and the online notice were both built from it alone, and a secondary
-profile's chat never heard that its gateway had restarted. The marker must also survive until
-every served profile was reached, or the missed channels are lost for good.
+the fleet: a secondary profile's chat must hear the notice through that profile's bot, and the
+marker must survive until every target was reached, or the missed chats are lost for good. Which
+chats are owed is ``gateway/restart_audience.py``'s call (tests/gateway/test_restart_audience.py).
 """
 
 import json
@@ -16,6 +16,7 @@ import gateway.delivery as gateway_delivery
 import gateway.run as gateway_run
 from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
+from gateway.restart_notice import write_planned_restart_marker
 
 ONLINE_NOTICE = "♻️ Gateway online — Hermes is back and ready."
 
@@ -39,6 +40,13 @@ def _home_config(platform: Platform, chat_id: str) -> GatewayConfig:
     )
 
 
+def _owe(*targets: tuple) -> None:
+    """Stamp the marker a stopping gateway writes: ``(profile or None, platform, chat_id)`` per target."""
+    write_planned_restart_marker(recipients={"initiator": None, "targets": [
+        {"platform": platform, "chat_id": chat_id, **({"profile": profile} if profile else {})}
+        for profile, platform, chat_id in targets]})
+
+
 @pytest.fixture
 def multiplex_runner(tmp_path, monkeypatch):
     """A host multiplexer: launch profile on Discord, served profile ``coder`` on Telegram."""
@@ -51,13 +59,12 @@ def multiplex_runner(tmp_path, monkeypatch):
     runner._profile_configs = {"coder": _home_config(Platform.TELEGRAM, "coder-home")}
     runner._profile_adapters = {"coder": {}}
     runner._planned_restart_notice_lock = None
-    marker = tmp_path / ".restart_pending.json"
-    marker.write_text("{}", encoding="utf-8")
-    return runner, marker
+    _owe((None, "discord", "launch-home"), ("coder", "telegram", "coder-home"))
+    return runner, tmp_path / ".restart_pending.json"
 
 
 @pytest.mark.asyncio
-async def test_planned_restart_notifies_every_served_profile(multiplex_runner):
+async def test_each_owed_target_hears_from_its_own_profile_bot(multiplex_runner):
     runner, marker = multiplex_runner
     launch, coder = _adapter(), _adapter()
     runner.adapters[Platform.DISCORD] = launch
@@ -109,8 +116,9 @@ async def test_private_home_notices_reach_both_bots(multiplex_runner, outcome):
     runner.adapters = {Platform.TELEGRAM: launch}
     runner._profile_configs = {"coder": _home_config(Platform.TELEGRAM, "8776018003")}
     runner._profile_adapters = {"coder": {Platform.TELEGRAM: coder}}
+    _owe((None, "telegram", "8776018003"), ("coder", "telegram", "8776018003"))
     if outcome == "failure":
-        coder.send.return_value = SendResult(success=False, error="temporary failure")
+        coder.send.return_value = SendResult(success=False, error="send_path_degraded")
 
     await runner._replay_pending_planned_restart_notification()
 
@@ -147,7 +155,7 @@ async def test_profiles_sharing_one_home_chat_get_one_notice(tmp_path, monkeypat
     runner._profile_adapters = {"coder": {Platform.TELEGRAM: coder}}
     runner._planned_restart_notice_lock = None
     marker = tmp_path / ".restart_pending.json"
-    marker.write_text("{}", encoding="utf-8")
+    _owe((None, "telegram", "-100999"), ("coder", "telegram", "-100999"))
 
     await runner._replay_pending_planned_restart_notification()
 
@@ -157,7 +165,7 @@ async def test_profiles_sharing_one_home_chat_get_one_notice(tmp_path, monkeypat
 
 @pytest.mark.asyncio
 async def test_one_broken_profile_does_not_starve_the_rest(multiplex_runner, monkeypatch):
-    """A profile whose transport resolution raises is skipped; the fan-out continues."""
+    """A target whose transport resolution raises stays owed; the targets after it are still notified."""
     runner, _marker = multiplex_runner
     runner.adapters[Platform.DISCORD] = _adapter()
     ok = _adapter()
@@ -166,6 +174,7 @@ async def test_one_broken_profile_does_not_starve_the_rest(multiplex_runner, mon
         "c": _home_config(Platform.SLACK, "c-home"),
     }
     runner._profile_adapters = {"b": {Platform.TELEGRAM: _adapter()}, "c": {Platform.SLACK: ok}}
+    _owe(("b", "telegram", "b-home"), ("c", "slack", "c-home"))
     real = gateway_delivery.resolve_delivery_transport
 
     def resolve(platform, config, adapters):
@@ -175,17 +184,15 @@ async def test_one_broken_profile_does_not_starve_the_rest(multiplex_runner, mon
 
     monkeypatch.setattr(gateway_delivery, "resolve_delivery_transport", resolve)
 
-    await runner._send_home_channel_startup_notifications()
+    await runner._replay_pending_planned_restart_notification()
 
     ok.send.assert_awaited_once(), "a profile after the broken one is still notified"
 
 
 @pytest.mark.asyncio
 async def test_unserved_profile_config_is_pruned_from_the_fan_out(tmp_path, monkeypatch):
-    """A profile whose adapters failed keeps no cached config, or it is owed a notice forever.
-
-    ``owed`` is built from ``_profile_configs`` while delivery needs a live transport, so a stale
-    entry makes ``owed <= delivered`` permanently false and ``.restart_pending.json`` immortal.
+    """A profile whose adapters failed keeps no cached config: no host-wide home-channel notice
+    (a restart initiator's home included) may be owed to a profile no transport can reach.
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = object.__new__(gateway_run.GatewayRunner)
