@@ -36,7 +36,7 @@ def _run(tmp_path: Path, snippet: str, *args: str, **extra: str) -> subprocess.C
 
 
 def _report(tmp_path: Path) -> tuple[Path, str]:
-    home, store = (tmp_path / "report").read_text(encoding="utf-8").splitlines()
+    home, store = (tmp_path / "report").read_text(encoding="utf-8-sig").splitlines()
     return Path(home), store
 
 
@@ -67,16 +67,50 @@ def test_signal_stops_the_command_and_removes_the_home(tmp_path):
         env=_env(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
     deadline = time.monotonic() + 30
-    while not started.exists() or not started.read_text(encoding="utf-8").strip():
+    while not started.exists() or not started.read_text(encoding="utf-8-sig").strip():
         assert proc.poll() is None and time.monotonic() < deadline
         time.sleep(0.05)
-    child = int(started.read_text(encoding="utf-8"))
+    child = int(started.read_text(encoding="utf-8-sig"))
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=30) == 128 + signal.SIGTERM
     home, _ = _report(tmp_path)
     assert not home.exists()
     with pytest.raises(ProcessLookupError):
-        os.kill(child, 0)
+        os.kill(child, 0)  # windows-footgun: ok — module skipped on Windows
+
+
+def test_ctrl_c_interrupts_the_command_and_removes_the_home(tmp_path):
+    """The terminal sends SIGINT to the whole foreground group; COMMAND must not be immune to it."""
+    started = tmp_path / "started"
+    # Start from a shell where SIGINT is not ignored, as in a terminal: the bounded test runner
+    # starts its tree as a background job, and bash cannot un-ignore an inherited ignore.
+    unignore_int = ("import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+                    "os.execvp('bash', ['bash', *sys.argv[1:]])")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", unignore_int, str(SCRIPT), sys.executable, "-c",
+         "import os, pathlib, sys, time\n"
+         f"pathlib.Path({str(tmp_path / 'report')!r}).write_text(os.environ['HERMES_HOME'] + '\\n-\\n')\n"
+         f"pathlib.Path({str(started)!r}).write_text('1')\n"
+         "try:\n    time.sleep(60)\nexcept KeyboardInterrupt:\n    sys.exit(42)\n"],
+        env=_env(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 30
+    while not started.exists():
+        assert proc.poll() is None and time.monotonic() < deadline
+        time.sleep(0.05)
+    os.killpg(proc.pid, signal.SIGINT)  # windows-footgun: ok — module skipped on Windows
+    assert proc.wait(timeout=30) == 42, "COMMAND got KeyboardInterrupt once and its status is kept"
+    home, _ = _report(tmp_path)
+    assert not home.exists()
+
+
+def test_live_tool_store_is_refused(tmp_path):
+    live = tmp_path / "home/.hermes/tools"
+    live.mkdir(parents=True)
+    result = _run(tmp_path, "exit 0", HERMES_RUNTIME_DIR=str(live))
+    assert result.returncode == 2 and "live tool store" in result.stderr
+    assert list((tmp_path / "tmp").iterdir()) == []
 
 
 def test_keep_leaves_the_home(tmp_path):

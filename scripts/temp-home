@@ -12,11 +12,12 @@
 #     The label is --label, else the Kanban card id in HERMES_KANBAN_TASK, else "hermes".
 #   * HERMES_RUNTIME_DIR is kept when the caller sets it; otherwise it is the developer data
 #     home's store, ${XDG_CACHE_HOME:-$HOME/.cache}/hermes-dev/tools, the one every worktree's
-#     .venv is built from (agent-verification.md), so it is provisioned once and shared. Never
-#     the live home's store: COMMAND may install into it.
-#   * The home is removed when COMMAND exits or fails, and when this script gets INT, TERM or
-#     HUP (forwarded to COMMAND first; only a SIGKILL of this script leaves it behind). The
-#     exit status is COMMAND's. --keep leaves the home and prints its path instead.
+#     .venv is built from (agent-verification.md), so it is provisioned once and shared. The
+#     live home's store (~/.hermes/tools) is refused: COMMAND may install into it.
+#   * The home is removed when COMMAND exits or fails, and when this script gets TERM or HUP
+#     (forwarded to COMMAND, not to processes COMMAND started) or INT (Ctrl-C reaches COMMAND
+#     from the terminal). Only a SIGKILL of this script leaves it behind. The exit status is
+#     COMMAND's. --keep leaves the home and prints its path instead.
 set -uo pipefail
 
 keep=0
@@ -27,7 +28,7 @@ while [ $# -gt 0 ]; do
     --label) [ $# -ge 2 ] || { echo "temp-home: --label needs a value" >&2; exit 2; }
              label="$2"; shift 2 ;;
     --) shift; break ;;
-    -h | --help) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "temp-home: unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -62,18 +63,25 @@ _on_signal() {
 trap _cleanup EXIT
 trap '_on_signal TERM 143' TERM
 trap '_on_signal HUP 129' HUP
-# A background job in a non-interactive shell ignores SIGINT, so Ctrl-C reaches it as TERM.
-trap '_on_signal TERM 130' INT
+# The terminal sends Ctrl-C to COMMAND itself; forwarding it too would interrupt it twice.
+trap '[ -n "$child" ] || exit 130' INT
 
 export HERMES_RUNTIME_DIR="${HERMES_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-dev/tools}"
+account="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+for live in "$HOME/.hermes/tools" ${account:+"$account/.hermes/tools"}; do
+  if [ -e "$live" ] && [ "$HERMES_RUNTIME_DIR" -ef "$live" ]; then
+    echo "temp-home: HERMES_RUNTIME_DIR is the live tool store $live; use a store of your own" >&2
+    exit 2
+  fi
+done
 home="$(mktemp -d "${TMPDIR:-/tmp}/$label-home-XXXXXX")" || exit 1
 export HERMES_HOME="$home"
 echo "temp-home: HERMES_HOME=$HERMES_HOME HERMES_RUNTIME_DIR=$HERMES_RUNTIME_DIR" >&2
 
 # A background job, so a signal to this script runs its trap at once (bash defers traps until
-# a foreground child exits). A non-interactive shell gives background jobs /dev/null as stdin,
-# so hand ours over explicitly.
-"$@" <&0 &
+# a foreground child exits). A non-interactive shell starts background jobs with SIGINT ignored
+# and /dev/null as stdin: restore both for COMMAND.
+(trap - INT; exec "$@") <&0 &
 child=$!
 while :; do
   wait "$child"

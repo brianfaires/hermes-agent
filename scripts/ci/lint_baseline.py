@@ -67,6 +67,7 @@ _HEAVY_COMMANDS = frozenset({"generate", "diff", "ty-gate"})
 # an flock on OWNER_LOCK for its lifetime and the next run removes any whose lock is free.
 _BASE_PREFIX = "hermes-lint-base-"
 _TY_ENV_PREFIX = "hermes-ty-env-"
+_TY_GATE_PREFIX = "hermes-ty-gate-"
 _OWNER_LOCK = ".owner.lock"
 # This run's live temp dirs, each with the repo its worktree is registered in (or None).
 _LIVE_TEMPDIRS: dict[Path, Path | None] = {}
@@ -418,7 +419,7 @@ def _sweep_orphaned_tempdirs(repo: Path) -> list[Path]:
     swept: list[Path] = []
     root = Path(tempfile.gettempdir())
     uid = os.getuid()  # windows-footgun: ok — fcntl is None on Windows (returned above)
-    for prefix in (_BASE_PREFIX, _TY_ENV_PREFIX):
+    for prefix in (_BASE_PREFIX, _TY_ENV_PREFIX, _TY_GATE_PREFIX):
         for entry in sorted(root.glob(f"{prefix}*")):
             try:
                 st = entry.lstat()
@@ -457,13 +458,16 @@ def _exit_on_termination() -> None:
         return
 
     def _handler(signum: int, _frame: object) -> None:
-        for tmp, repo in list(_LIVE_TEMPDIRS.items()):
-            shutil.rmtree(tmp, ignore_errors=True)
-            if repo is not None:
-                _git(repo, "worktree", "prune", check=False, env=_worktree_env())
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(128 + signum)
+        try:
+            for tmp, repo in list(_LIVE_TEMPDIRS.items()):
+                shutil.rmtree(tmp, ignore_errors=True)
+                if repo is not None:
+                    _git(repo, "worktree", "prune", check=False, env=_worktree_env())
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            # Exits even when the above raised (a closed pipe, a missing git): nothing propagates.
+            os._exit(128 + signum)
 
     for sig in (signal.SIGTERM, signal.SIGHUP):  # windows-footgun: ok — POSIX only (returned above)
         signal.signal(sig, _handler)
@@ -817,10 +821,10 @@ def cmd_ty_gate(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         print(f"ty gate failed: {exc}", file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory(prefix="hermes-ty-gate-") as tmp:
+    with _owned_tempdir(_TY_GATE_PREFIX) as tmp:
         rc, _, _ = _write_and_run_diff(
             repo,
-            Path(tmp),
+            tmp,
             head_ruff="[]",
             head_ty=head_ty,
             base_ruff="[]",
@@ -891,7 +895,10 @@ def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     if bound and args.command in _HEAVY_COMMANDS:
         bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], timeout_s=3600)
         _exit_on_termination()
-        _sweep_orphaned_tempdirs(args.repo.resolve())
+        try:
+            _sweep_orphaned_tempdirs(args.repo.resolve())
+        except (OSError, subprocess.SubprocessError) as exc:  # best effort: never fail the gate
+            print(f"lint_baseline: could not sweep orphaned temp dirs: {exc}", file=sys.stderr)
     return args.func(args)
 
 
