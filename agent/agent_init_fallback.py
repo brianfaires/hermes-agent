@@ -82,6 +82,8 @@ def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[A
             refused.append((fb_provider, "no usable credentials"))
             continue
         agent._fallback_activated = True
+        # The fallback_activated hook fires at the end of init_agent, once session_id exists.
+        agent._init_fallback_event = (primary_provider, primary_model)
         # Shown at turn start ("⚠️ Provider fallback: X unavailable; using Y"): the user must see which provider
         # answers. The gateway and TUI replace it with their own when they switched before building the agent.
         agent._pending_fallback_notice = pre_agent_fallback_notice(primary_provider, primary_model, fb_provider, fb["model"])

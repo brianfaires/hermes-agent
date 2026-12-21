@@ -2869,6 +2869,7 @@ class _RunDelivery:
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
+    output_file: Optional[Path] = None
 
 
 def _save_compose_deliver(
@@ -2885,6 +2886,7 @@ def _save_compose_deliver(
         output_file = (
             None if self_removal_delivery_allowed(job["id"])
             else save_job_output(job["id"], output))
+    d.output_file = output_file
     if verbose and output_file is not None:
         logger.info("Output saved to: %s", output_file)
 
@@ -3157,6 +3159,8 @@ def _run_one_job_body(
             "execution_id": execution_id}
         if fence.cancel_event is not None:
             _run_kwargs["cancel_event"] = fence.cancel_event
+        from cron.post_run_hook import post_cron_run_notifier
+        notify_post_cron_run = post_cron_run_notifier()
         outcome = _run_job_unless_cancelled(
             run_job, job, _run_kwargs, _teardown_deferred, fence, execution_id, fire_owner)
         if outcome is None:  # an operator cancel stopped it and is already booked
@@ -3217,6 +3221,7 @@ def _run_one_job_body(
             finish_interrupted_run(job, execution_id, delivery_error)
             return True
 
+        notify_post_cron_run(d, execution_id, final_response)
         from cron.scheduler_bookkeeping import finish_completed_run
         return finish_completed_run(d, fire_owner, execution_id, adapters=adapters, loop=loop)
 

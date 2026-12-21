@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seams: fallback_activated init-time emit (G3, +1 line), turn_notice_callback control slot (S7d voice delivery, +3 lines); split belongs upstream
 """Implementation of :meth:`AIAgent.__init__` as ``init_agent(agent, ...)``.
 
 ``init_agent`` is a thin, ordered orchestrator over ``_init_*`` / ``_build_*`` phase
@@ -27,6 +28,7 @@ from agent.context_engine.host import bind_engine_host, build_stock_compressor, 
 from agent.agent_init_fallback import (
     bind_init_fallback_runtime, _fallback_entries, _init_fallback_chain, raise_init_provider_unresolved,
     walk_init_fallback_chain)
+from agent.fallback_hook import emit_init_fallback_activated
 from agent.agent_init_params import _CALLBACK_PARAMS, _GATEWAY_IDENTITY_PARAMS, _PASSTHROUGH_PARAMS
 from agent.agent_runtime_helpers import _ra
 from agent.iteration_budget import IterationBudget, normalize_budget_warning_ratio
@@ -2140,6 +2142,7 @@ def init_agent(
     _clamp_compressor_to_ollama_num_ctx(agent)
     _emit_compression_summary(agent, cs)
     _snapshot_primary_runtime(agent)
+    emit_init_fallback_activated(agent)
 
 
 __all__ = ["init_agent"]
