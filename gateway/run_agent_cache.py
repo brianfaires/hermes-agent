@@ -1095,7 +1095,11 @@ class GatewayAgentCacheMixin:
     def _release_pressure_batch(self, plan: list[tuple]) -> None:
         """Release a pressure-evicted batch sequentially on one daemon thread, then ``malloc_trim`` so
         RSS actually falls. The plan is drained (``pop`` + ``del``), not iterated, so no local
-        reference pins evicted agents during ``gc.collect`` + trim (else the valve over-evicts)."""
+        reference pins evicted agents during the trim (else the valve over-evicts).
+
+        No full ``gc.collect()`` here: under pressure much of the heap sits in swap, and a full
+        collection pages it all back in with the GIL held (13-66 s), freezing every adapter and
+        worker RPC in the process. The evicted agents' cycles go to the next idle collection."""
         while plan:
             key, agent = plan.pop(0)  # FIFO — evict LRU-first order preserved
             try:
@@ -1105,8 +1109,9 @@ class GatewayAgentCacheMixin:
                 logger.debug("Pressure release failed for %s: %s", key, _e)
             del agent
         with suppress(Exception):
-            from hermes_cli.mem_trim import trim_memory
-            trim_memory(force=True, reason="agent_cache_pressure")
+            from hermes_cli.mem_trim import note_agent_closed, trim_memory
+            note_agent_closed()
+            trim_memory(force=True, reason="agent_cache_pressure", collect=False)
 
     def _enforce_agent_cache_cap(self) -> None:
         """Evict oldest cached agents past the LRU cap (requires _agent_cache_lock); cleanup on a

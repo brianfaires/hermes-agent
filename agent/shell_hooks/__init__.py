@@ -10,6 +10,7 @@ The names below are the cross-package surface. Modules:
 - ``wire``: the stdin payload and the per-event stdout directive parsers.
 - ``spawn``: the single subprocess site.
 - ``runner``: the per-firing callback and its failure semantics.
+- ``detached``: observer hooks fired on an event-loop thread, run off it.
 - ``consent``: the allowlist, the first-use prompt, the opt-in channels, script facts for the CLI.
 - ``registry``: registration on the hook manager, the gateway resync, launch/process opt-ins.
 - ``rewake``: ``async_rewake`` hooks, run in the background, that wake their session on exit 2.
