@@ -66,6 +66,13 @@ Run a directory only when the change spans one. Don't run the full suite locally
 To test hermes-extensions code, run its tests through this checkout's runner:
 `HERMES_PYTHON="$PWD/.venv/bin/python" scripts/run_tests.sh <extensions worktree>/plugins/tests/<file>`.
 
+**Throwaway homes.** Any other command that needs its own `HERMES_HOME` (a proof, a probe, a
+script exercising setup or a CLI) runs under `scripts/temp-home -- <command>`. It creates the home
+in the temp dir, points `HERMES_RUNTIME_DIR` at the developer data home's tool store (the one
+`.venv` was built from above) and removes the home when the command exits, fails or is stopped. A
+hand-made `mktemp -d` home provisions its own ~1.5 GB tool store on first bootstrap and stays
+behind whenever its cleanup is skipped.
+
 ## 5. Isolated runtime smoke: not defined yet
 
 Which isolated runtime an agent should use to exercise behaviour no test reaches is still open.

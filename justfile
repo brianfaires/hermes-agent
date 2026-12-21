@@ -112,6 +112,12 @@ test +args:
 test-all:
     scripts/run_tests.sh
 
+# Run a command against a throwaway HERMES_HOME on the shared dev tool store, removed on exit
+[group('test')]
+[positional-arguments]
+temp-home +args:
+    scripts/temp-home "$@"
+
 # Run every JS workspace's tests (builds @hermes/ink first, as the TUI's check does)
 [group('test')]
 test-js:

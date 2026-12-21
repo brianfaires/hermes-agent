@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Run a command against a throwaway Hermes home that shares a tool store and is removed on exit.
+#
+#   scripts/temp-home [--keep] [--label NAME] [--] COMMAND [ARGS...]
+#
+# Use it for every test, proof or probe that needs its own HERMES_HOME. A fresh home otherwise
+# provisions its own tool store (~1.5 GB of Python, Node, Chromium, ffmpeg...) the first time
+# anything bootstraps in it, and a run that dies or forgets its cleanup leaves home and store
+# behind in the temp dir.
+#
+#   * The home is created in the temp dir as <label>-home-XXXXXX and exported as HERMES_HOME.
+#     The label is --label, else the Kanban card id in HERMES_KANBAN_TASK, else "hermes".
+#   * HERMES_RUNTIME_DIR is kept when the caller sets it; otherwise it is the developer data
+#     home's store, ${XDG_CACHE_HOME:-$HOME/.cache}/hermes-dev/tools, the one every worktree's
+#     .venv is built from (agent-verification.md), so it is provisioned once and shared. The
+#     live home's store (~/.hermes/tools) is refused: COMMAND may install into it.
+#   * The home is removed when COMMAND exits or fails, and when this script gets TERM or HUP
+#     (forwarded to COMMAND, not to processes COMMAND started) or INT (Ctrl-C reaches COMMAND
+#     from the terminal). Only a SIGKILL of this script leaves it behind. The exit status is
+#     COMMAND's. --keep leaves the home and prints its path instead.
+set -uo pipefail
+
+keep=0
+label="${HERMES_KANBAN_TASK:-hermes}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep) keep=1; shift ;;
+    --label) [ $# -ge 2 ] || { echo "temp-home: --label needs a value" >&2; exit 2; }
+             label="$2"; shift 2 ;;
+    --) shift; break ;;
+    -h | --help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "temp-home: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+if [ $# -eq 0 ]; then
+  echo "usage: scripts/temp-home [--keep] [--label NAME] [--] COMMAND [ARGS...]" >&2
+  exit 2
+fi
+case "$label" in
+  "" | *[!A-Za-z0-9._-]*) echo "temp-home: --label must be letters, digits, '.', '_' or '-'" >&2; exit 2 ;;
+esac
+
+home=""
+child=""
+_cleanup() {
+  [ -n "$home" ] && [ -d "$home" ] || return 0
+  if [ "$keep" = 1 ]; then
+    echo "temp-home: kept $home" >&2
+    return 0
+  fi
+  # Installs can leave read-only directories, which rm cannot empty until made writable.
+  rm -rf -- "$home" 2>/dev/null || { chmod -R u+w -- "$home" 2>/dev/null; rm -rf -- "$home"; } \
+    || echo "temp-home: could not remove $home" >&2
+}
+_on_signal() {
+  if [ -n "$child" ]; then
+    kill -s "$1" "$child" 2>/dev/null || :
+  else
+    exit "$2"
+  fi
+}
+trap _cleanup EXIT
+trap '_on_signal TERM 143' TERM
+trap '_on_signal HUP 129' HUP
+# The terminal sends Ctrl-C to COMMAND itself; forwarding it too would interrupt it twice.
+trap '[ -n "$child" ] || exit 130' INT
+
+export HERMES_RUNTIME_DIR="${HERMES_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-dev/tools}"
+account="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+for live in "$HOME/.hermes/tools" ${account:+"$account/.hermes/tools"}; do
+  if [ -e "$live" ] && [ "$HERMES_RUNTIME_DIR" -ef "$live" ]; then
+    echo "temp-home: HERMES_RUNTIME_DIR is the live tool store $live; use a store of your own" >&2
+    exit 2
+  fi
+done
+home="$(mktemp -d "${TMPDIR:-/tmp}/$label-home-XXXXXX")" || exit 1
+export HERMES_HOME="$home"
+echo "temp-home: HERMES_HOME=$HERMES_HOME HERMES_RUNTIME_DIR=$HERMES_RUNTIME_DIR" >&2
+
+# A background job, so a signal to this script runs its trap at once (bash defers traps until
+# a foreground child exits). A non-interactive shell starts background jobs with SIGINT ignored
+# and /dev/null as stdin: restore both for COMMAND.
+(trap - INT; exec "$@") <&0 &
+child=$!
+while :; do
+  wait "$child"
+  status=$?
+  # wait returns early (status > 128) when a trapped signal arrives; go on until COMMAND is gone.
+  kill -0 "$child" 2>/dev/null || break
+done
+exit "$status"
