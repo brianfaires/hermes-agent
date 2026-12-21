@@ -14,6 +14,7 @@ import re
 import sqlite3
 from typing import Any, Optional
 
+from hermes_cli.kanban_park import json_release_at, record_park, refresh_park
 from hermes_time import get_timezone
 
 # The marker grammar ``kanban_schedule`` documents. Explicit rather than
@@ -96,6 +97,8 @@ def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[in
             raise ValueError(
                 f"unparseable until {until!r}: expected ISO8601, e.g. 2026-10-14T09:30:00+03:00")
         return deadline
+    if (alias := json_release_at(reason)) is not None:
+        return alias
     raw, deadline = parse_scheduled_marker(reason)
     if raw is not None and deadline is None:
         raise ValueError(
@@ -121,7 +124,9 @@ def backfill_scheduled_deadlines(conn: sqlite3.Connection) -> None:
             reason = (json.loads(payload or "{}") or {}).get("reason")
         except (ValueError, AttributeError):
             continue
-        _raw, deadline = parse_scheduled_marker(reason if isinstance(reason, str) else None)
+        reason = reason if isinstance(reason, str) else None
+        if (deadline := json_release_at(reason)) is None:
+            _raw, deadline = parse_scheduled_marker(reason)
         if deadline is not None:
             conn.execute("UPDATE tasks SET scheduled_until = ? WHERE id = ?", (deadline, task_id))
 
@@ -156,6 +161,7 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
+    comment_author: Optional[str] = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
 
@@ -164,11 +170,18 @@ def schedule_task(
     tick (``recompute_ready``) wakes the park once it passes. Without one,
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
     ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
-    write, so the caller learns its park would have had no timer."""
+    write, so the caller learns its park would have had no timer.
+
+    Fork (``kanban_park``): an already-parked task is refreshed in place, a JSON
+    ``release_at`` reason is a deadline too, and ``comment_author`` records the
+    ``SCHEDULED: <reason>`` comment in the same transaction."""
     from hermes_cli import kanban_db as _kb
 
     deadline = resolve_deadline(reason, until)
     with _kb.write_txn(conn):
+        if _kb._task_status(conn, task_id) == "scheduled":
+            return refresh_park(conn, task_id, reason=reason, deadline=deadline,
+                                expected_run_id=expected_run_id, comment_author=comment_author)
         params: list[Any] = [deadline, task_id]
         sql = """
             UPDATE tasks
@@ -188,6 +201,5 @@ def schedule_task(
         run_id = _kb._end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
-        extra = {"scheduled_until": deadline} if deadline is not None else {}
-        _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
+        record_park(conn, task_id, reason=reason, deadline=deadline, run_id=run_id, comment_author=comment_author)
         return True
