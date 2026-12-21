@@ -475,6 +475,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_total_gb": 0,
         "install_state_retention_days": 14,  # installs/<key> of a missing checkout, unused this long, goes; 0 = never
         "install_state_keep_recent": 2,  # idle installs/<key> of existing checkouts kept besides the live one; older go to trash; 0 = off
+        "install_state_checkout_roots": [],  # absolute dirs where a missing checkout was deleted: its installs/<key> goes at once
+        "install_state_trash": True,  # false = reclaimed installs/<key> are deleted instead of moved to the trash
+        "lane_close_cleanup": False,  # Kanban complete/archive: delete the card's t_<id> scratch entries, reclaim orphan installs
     },
     # Filesystem checkpoints: snapshot the working directory once per turn (on the first
     # write_file/patch call); restore with /rollback. Opt-in via `hermes chat --checkpoints` or
