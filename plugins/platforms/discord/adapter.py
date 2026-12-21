@@ -662,6 +662,7 @@ from plugins.platforms.discord.adapter_config_readers import (
     _resolve_exec_approval_admin_gate)
 from plugins.platforms.discord.adapter_exec_approval_view import build_exec_approval_view
 from plugins.platforms.discord.adapter_component_auth import opener_refusal
+from plugins.platforms.discord.bot_tag_threads import BotTagThreads
 from plugins.platforms.discord.command_text import stash_original_command_text
 
 
@@ -737,6 +738,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         # messages. Keep its unmentioned continuation chunks eligible for the
         # existing text batcher during this short, sender-scoped window.
         self._bot_tag_debounce_until: dict[str, float] = {}
+        # Auto-thread a tagged bot message opened: its unmentioned continuation chunks join it.
+        self._bot_tag_threads = BotTagThreads()
         self._voice_text_channels: dict[int, int] = {}  # guild_id -> text_channel_id
         self._voice_sources: dict[int, dict[str, Any]] = {}  # guild_id -> linked text channel source metadata
         self._voice_timeout_tasks: dict[int, asyncio.Task] = {}  # guild_id -> timeout task
@@ -5534,7 +5537,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 ):
                     return False
         # Auto-thread: isolate each @mention in a text channel into its own thread (Slack-style).
-        auto_threaded_channel = None
+        auto_threaded_channel = created_auto_thread = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels = self._get_no_thread_channels()
             # Voice-linked and reply exclusions live in the auto-thread gate below, not in skip_thread.
@@ -5544,7 +5547,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             auto_thread = self._extra_or_env_flag("auto_thread", "DISCORD_AUTO_THREAD", "true", truthy=True)
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
-                thread = await self._auto_create_thread(message)
+                thread, created_auto_thread = await self._bot_tag_threads.thread_for_message(self, message)
                 if thread:
                     parent_channel_id = str(message.channel.id)
                     is_thread = True
@@ -5613,11 +5616,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             parent_chat_id=parent_channel_id,
             message_id=str(message.id),
             role_authorized=role_authorized,
-            auto_thread_created=auto_threaded_channel is not None,
+            auto_thread_created=created_auto_thread is not None,
             auto_thread_initial_name=(
-                getattr(auto_threaded_channel, "_hermes_auto_thread_initial_name", None)
+                getattr(created_auto_thread, "_hermes_auto_thread_initial_name", None)
                 or self._derive_auto_thread_name(message.content or "")
-            ) if auto_threaded_channel is not None else None,
+            ) if created_auto_thread is not None else None,
         )
         media_urls, media_types, media_text_inlined, pending_text_injection = await self._collect_attachment_media(
             all_attachments, others_files)
