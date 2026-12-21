@@ -1069,14 +1069,26 @@ hermes kanban schedule t_1234 "vendor reopens Monday" --until 2026-10-19T09:00:0
 A worker sets the same deadline with the tool's `until` field, or by writing
 `SCHEDULED_UNTIL=<ISO8601>` in the `reason`. A stamp without an offset is read in the configured Hermes `timezone` (server-local when none is set), and a
 date alone means local midnight. A deadline that cannot be read is refused rather than parked, so
-a timed park never quietly becomes one nobody wakes. A park with no deadline is an event-park:
+a timed park never quietly becomes one nobody wakes. A `reason` that is a JSON object with a
+`release_at` ISO 8601 instant (with a time and a UTC offset) also sets the deadline; any other
+`release_at` value is not a deadline and is not refused. A park with no deadline is an event-park:
 only `hermes kanban unblock` ends it. Parks made before this timer existed have their
-`SCHEDULED_UNTIL=` marker armed once, on the first start after upgrading; any already past wake on
-the next tick. `hermes kanban show <id> --json` reports the deadline as `scheduled_until` (epoch).
+`SCHEDULED_UNTIL=` marker or JSON `release_at` armed once, on the first start after upgrading; any
+already past wake on the next tick. `hermes kanban show <id> --json` reports the deadline as
+`scheduled_until` (epoch).
+
+Scheduling a card that is already **Scheduled** refreshes its reason and deadline in place: the
+original parked attempt and its run id are kept (so a fenced resume still matches) and only a new
+`scheduled` event is recorded. Repeating the same reason and deadline, or re-parking with neither
+(a dashboard drag), changes nothing. A worker whose run has ended cannot refresh its own park; an
+orchestrator does. The CLI's `SCHEDULED:` comment commits with the park, so a refused park leaves no
+comment. Each park wakes the card's
+`notify+wake` subscribers; a subscription is pinged about the first park of a card only, while
+later parks still wake it.
 
 ### Respawn guard
 
-The dispatcher refuses to re-spawn a ready or review task when its latest ended run recorded a quota/auth/429 error (`blocker_auth`; crashes and rate-limit requeues don't count, a card with no ended run, or whose latest run is a failed spawn, timeout or give-up with a NULL error, is judged on its last failure text, and completion, unblocking a blocked or scheduled card, a manual reclaim or `hermes kanban assign` to another agent clears it). For a ready task it also holds a successful run within the guard window (`recent_success`) and a recent task comment that links to a GitHub PR (`active_pr`). Two cooldowns hold a card without ever counting against it: `rate_limit_cooldown` after a quota-wall requeue and `infrastructure_cooldown` after the host refused to place the worker (no restart-safe systemd scope — see [Workers and systemd cgroups](#workers-and-systemd-cgroups)); both share the `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` window (default 300 s). This prevents repeat worker storms on the same bug or task while a human catches up. See the `respawn_guarded` row in the [event reference](#event-reference).
+The dispatcher refuses to re-spawn a ready or review task when its latest ended run recorded a quota/auth/429 error (`blocker_auth`; crashes and rate-limit requeues don't count, a card with no ended run, or whose latest run is a failed spawn, timeout or give-up with a NULL error, is judged on its last failure text, and completion, unblocking a blocked or scheduled card, a manual reclaim or `hermes kanban assign` to another agent clears it). For a ready task it also holds a successful run within the guard window (`recent_success`) and a recent task comment that links to a GitHub PR (`active_pr`). `active_pr` lifts once every linked PR is merged or closed (looked up with `gh` as the card's assignee profile on a live dispatch tick, cached for 10 minutes; an unknown state keeps the guard), and a deliberate `unblock` (or the dispatcher's own `promoted` re-gate; a manual `hermes kanban promote` does not count) after the newest PR comment grants the owner one continuation on its PR until the next non-benign event (a claim, run outcome or block) spends it. Two cooldowns hold a card without ever counting against it: `rate_limit_cooldown` after a quota-wall requeue and `infrastructure_cooldown` after the host refused to place the worker (no restart-safe systemd scope — see [Workers and systemd cgroups](#workers-and-systemd-cgroups)); both share the `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` window (default 300 s). This prevents repeat worker storms on the same bug or task while a human catches up. See the `respawn_guarded` row in the [event reference](#event-reference).
 
 To see why a ready card is not spawning, run `hermes kanban dispatch --dry-run` — the output lists `Guarded (<reason>): <task id>` per held card (and `respawn_guarded`, `rate_limited`, `skipped_locked`, `memory_pressure` with `--json`). The gateway's and the standalone daemon's "dispatcher stuck" warning also names what the last tick held back, e.g. `Last tick held back: active_pr=1`.
 

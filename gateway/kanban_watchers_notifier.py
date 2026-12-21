@@ -48,6 +48,9 @@ TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "st
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
+# Fork: a park ends the active slice like a block, so it pings and wakes too.
+TERMINAL_KINDS += ("scheduled",)
+_WAKE_KINDS += ("scheduled",)
 
 
 def diagnostic_event(ev) -> bool:
@@ -337,9 +340,11 @@ class _Collector:
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
+        from hermes_cli.kanban_park import park_already_pinged  # health: allow PLC0415 -- kanban_db stays lazy here
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
+        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug,
+                "park_pinged": park_already_pinged(conn, sub, events)}
 
     def collect_board(self, slug: str) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
@@ -492,6 +497,10 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "completed": _fmt_completed,
     "blocked": lambda ev, n: (
         t("gateway.kanban.ping.blocked", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160)),
+        None, None,
+    ),
+    "scheduled": lambda ev, n: (
+        t("gateway.kanban.ping.scheduled", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160)),
         None, None,
     ),
     "gave_up": _fmt_gave_up,
@@ -730,6 +739,7 @@ class _KanbanNotification:
 
     async def _send_pings(self) -> bool:
         """Send every text ping; False when a send failed (claim already rewound/dropped)."""
+        park_pinged = bool(self.d.get("park_pinged"))
         for ev in self.d["events"]:
             msg = self.format_event(ev)
             if msg is None:
@@ -749,9 +759,14 @@ class _KanbanNotification:
                 continue
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
+            if ev.kind == "scheduled" and park_pinged:
+                # Repeat park of the same card: the wake still runs, the visible ping does not.
+                logger.debug("kanban notifier: skipping repeat park ping for %s", self.task_id)
+                continue
             try:
                 if await self._send_event(ev, msg) is False:
                     continue
+                park_pinged = park_pinged or ev.kind == "scheduled"
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
                     event_id=ev.id,
