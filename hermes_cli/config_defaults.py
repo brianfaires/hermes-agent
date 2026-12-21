@@ -1538,8 +1538,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Mention allowed users on approval prompts so owners notice them in shared channels. Env:
         # DISCORD_APPROVAL_MENTIONS.
         "approval_mentions": False,
-        # Voice-channel inactivity timeout (seconds); 0 = stay until `/voice leave`.
+        # Voice-channel silent interval (seconds) between spoken check-ins; 0 = stay until `/voice leave`.
         "voice_channel_inactivity_timeout_seconds": 300,
+        # Silent intervals until the bot leaves the call (minimum 1 = leave at the first, no check-in).
+        "voice_channel_inactivity_cycles": 3,
         # Minimum seconds before force-stopping a VC playback; the adapter probes clip duration and
         # extends this floor so long TTS isn't cut off.
         "voice_playback_timeout_seconds": 120,

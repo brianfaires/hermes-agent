@@ -1207,6 +1207,7 @@ class TestVoiceTimeoutCleansRunnerState:
         adapter._voice_timeout_tasks[111] = MagicMock()
         adapter._voice_receivers[111] = MagicMock()
         adapter._voice_listen_tasks[111] = MagicMock()
+        adapter._voice_timeout_cycles = 1  # leave at the first timeout; check-ins: test_discord_voice_idle_nudges.py
 
         # Patch sleep to return immediately
         with patch("asyncio.sleep", new_callable=AsyncMock):
