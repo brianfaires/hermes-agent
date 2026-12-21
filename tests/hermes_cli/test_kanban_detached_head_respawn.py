@@ -149,6 +149,21 @@ def test_respawn_refuses_a_branch_checked_out_elsewhere(board, tmp_path):
     assert git(elsewhere, "branch", "--show-current") == f"wt/{task}"
 
 
+def test_respawn_refuses_to_orphan_commits_made_on_the_detached_head(board):
+    repo, conn = board
+    task, checkout, _spawned = first_run(conn, repo)
+    git(checkout, "checkout", "--detach")
+    (checkout / "tracked.txt").write_text("committed while detached\n")
+    git(checkout, "commit", "-am", "detached work")
+    head = git(checkout, "rev-parse", "HEAD")
+    claimed = claim(conn, task)
+
+    with pytest.raises(ValueError, match="commits that are not on"):
+        resolve_task_checkout(conn, claimed)
+    assert detached(checkout)
+    assert git(checkout, "rev-parse", "HEAD") == head
+
+
 def test_respawn_refuses_to_carry_uncommitted_edits_onto_a_moved_branch(board, tmp_path):
     repo, conn = board
     task, checkout, _spawned = first_run(conn, repo)

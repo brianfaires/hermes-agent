@@ -1084,10 +1084,10 @@ def _reattach_detached_checkout(record: Checkout) -> dict | None:
     Workers have run ``git checkout --detach`` in their dispatcher worktree to free the branch
     for a second checkout; the next respawn then died on ``symbolic-ref HEAD``. Only the exact
     recorded checkout is touched, and never so that work moves or is lost: a missing branch is
-    recreated at HEAD, an existing one is switched to when it points at HEAD or the tree has no
-    tracked changes. A branch checked out in another worktree stays refused (git's own check):
-    two checkouts must never share one branch. Returns the repair made, or None when HEAD is
-    already on a branch.
+    recreated at HEAD, an existing one is switched to when it points at HEAD, or when it already
+    contains HEAD and the tree has no tracked changes. A branch checked out in another worktree
+    stays refused (git's own check): two checkouts must never share one branch. Returns the
+    repair made, or None when HEAD is already on a branch.
     """
     path = Path(record.path)
     probe = _lifecycle_run(path, "symbolic-ref", "-q", "HEAD")
@@ -1105,6 +1105,11 @@ def _reattach_detached_checkout(record: Checkout) -> dict | None:
             args, how = ("switch", "--no-track", "-c", branch), "recreated at HEAD"
         elif tip.stdout.strip() == head:
             args, how = ("switch", branch), "re-attached at HEAD"
+        elif _lifecycle_run(path, "merge-base", "--is-ancestor", head, tip.stdout.strip()).returncode:
+            raise ValueError(
+                f"Checkout {path} has a detached HEAD {head[:12]} with commits that are not on "
+                f"{branch}; keep them on a branch (git branch <name> {head[:12]}), then "
+                f"`git switch {branch}` there")
         elif not lifecycle_git(path, "status", "--porcelain", "--untracked-files=no").strip():
             args, how = ("switch", branch), "switched to the branch tip"
         else:
