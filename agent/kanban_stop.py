@@ -12,6 +12,7 @@ import os
 from typing import Any, Iterable, Optional
 
 from agent.delegation_context import owned_kanban_task
+from agent.kanban_handoff import card_handed_off
 
 
 # Every tool that ends this worker's responsibility for the card, not just the two that
@@ -74,6 +75,7 @@ def build_kanban_stop_nudge(
         not kanban_stop_nudge_enabled()
         or attempts >= max_attempts
         or session_called_kanban_terminal(messages)
+        or card_handed_off(task_id)
     ):
         return None
 
