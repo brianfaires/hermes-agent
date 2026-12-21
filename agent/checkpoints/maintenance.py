@@ -140,7 +140,7 @@ def prune_checkpoints(
     checkpoint_base: Optional[Path] = None,
     max_total_size_mb: int = 0,
     orphan_allowlist: Optional[set] = None,
-    gc_timeout: Optional[int] = None,
+    gc_timeout: Optional[float] = None,
 ) -> dict[str, int]:
     """Delete stale/orphan checkpoints and reclaim store space.
 
@@ -171,7 +171,9 @@ def prune_checkpoints(
     ``gc_timeout`` bounds each ``git gc`` in seconds (``0`` = no limit). ``None`` keeps the
     short default for unattended callers; ``hermes checkpoints prune`` passes a long one, since
     a GB store's gc outruns the default. A gc that does not finish leaves the store
-    gc-pending (``gc_pending`` in the result) and the next prune resumes it.
+    gc-pending (``gc_pending`` in the result) and the next prune resumes it. A killed gc keeps
+    no progress, so a store whose gc needs longer than the short bound is reclaimed only by
+    the CLI prune.
 
     Returns a dict with counts ``{"scanned", "deleted_orphan",
     "deleted_stale", "errors", "bytes_freed", "gc_pending"}``.
@@ -204,7 +206,7 @@ def prune_checkpoints(
 
 def _prune_checkpoints(
     base: Path, result: dict[str, int], retention_days: int, delete_orphans: bool,
-    max_total_size_mb: int, orphan_allowlist: Optional[set], gc_timeout: Optional[int] = None,
+    max_total_size_mb: int, orphan_allowlist: Optional[set], gc_timeout: Optional[float] = None,
 ) -> dict[str, int]:
     size_before = _dir_size_bytes(base)
 
@@ -333,13 +335,13 @@ def _prune_checkpoints(
             if reason is None:
                 continue
             ref = _ref_name(dir_hash)
+            # The deleted history's objects stay on disk until a gc finishes; marking first means
+            # a gc that times out or dies (or a crash right after the delete) is resumed next prune.
+            pruner.mark_gc_pending()
             if not _delete_ref(store, ref):
                 result["errors"] += 1
                 result["gc_pending"] = int(pruner.gc_pending())
                 return result
-            # The deleted history's objects stay on disk until a gc finishes; if this prune's
-            # gc times out or dies, the marker makes the next prune reclaim them.
-            pruner.mark_gc_pending()
             # Drop per-project index and metadata.
             try:
                 idx = _index_path(store, dir_hash)
@@ -359,7 +361,7 @@ def _prune_checkpoints(
                 result["deleted_stale"] += 1
 
         try:
-            if pruner.gc_pending():
+            if result["deleted_orphan"] + result["deleted_stale"] or pruner.gc_pending():
                 pruner.reclaim()
             if not pruner.enforce_size(max_total_size_mb * 1024 * 1024):
                 result["errors"] += 1

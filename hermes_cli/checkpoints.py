@@ -132,7 +132,8 @@ def cmd_prune(args: argparse.Namespace) -> int:
         # Exit non-zero so an unattended run does not read a half-done prune as done.
         print()
         print("Git gc did not finish (see logs), so deleted checkpoints still use disk space.")
-        print("Run `hermes checkpoints prune` again to resume it; --gc-timeout raises the limit.")
+        print("Run `hermes checkpoints prune` again to retry it; if it timed out, --gc-timeout")
+        print("raises the limit.")
         return 1
     return 0
 
@@ -233,7 +234,7 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
                          metavar="SECONDS",
                          help="Stop git gc after this many seconds, 0 for no limit "
                               f"(default {DEFAULT_GC_TIMEOUT_SECONDS}); an unfinished gc resumes "
-                              "on the next prune")
+                              "on the next prune. New checkpoints are skipped while gc runs")
     p_prune.set_defaults(func=cmd_prune)
 
     for name, help_text, func in (

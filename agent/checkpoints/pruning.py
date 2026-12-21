@@ -47,7 +47,7 @@ class Pruner:
     dir_size: Callable[[Path], int]
     refs_prefix: str
     # Bound on one ``git gc``: None = ``timeout * 3``; 0 = no limit (explicit prune on a big store).
-    gc_timeout: Optional[int] = None
+    gc_timeout: Optional[float] = None
 
     def _git(self, args: list[str], **kwargs) -> str:
         ok, output, error = self.run_git(args, self.store, self.cwd, **kwargs)
@@ -69,7 +69,7 @@ class Pruner:
         debris_before = set(tmp_write_debris(self.store))
         try:
             self._git(["gc", "--prune=now", "--quiet"], timeout=timeout, kill_process_group=True)
-        except PruneError:
+        except BaseException:  # PruneError, or Ctrl-C during a long CLI gc
             # Under the store lock no other checkpoint git writes here, so temp files that
             # appeared during this gc are this gc's own leftovers.
             for path in set(tmp_write_debris(self.store)) - debris_before:

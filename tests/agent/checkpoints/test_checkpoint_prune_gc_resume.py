@@ -122,6 +122,23 @@ def test_failed_gc_removes_only_its_own_temp_packs_and_stays_pending(tmp_path):
     assert pruner.gc_pending()
 
 
+def test_interrupted_gc_also_removes_its_temp_packs(tmp_path):
+    pack_dir = tmp_path / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+
+    def run_git(args, store, cwd, **kwargs):
+        if args[0] == "gc":
+            (pack_dir / "tmp_pack_fromgc").write_bytes(b"half a pack")
+            raise KeyboardInterrupt
+        return True, "", ""
+
+    pruner = Pruner(run_git, tmp_path, str(tmp_path), 30, lambda _: 0, "refs/hermes/")
+    with pytest.raises(KeyboardInterrupt):
+        pruner.reclaim()
+    assert list(pack_dir.iterdir()) == []
+    assert pruner.gc_pending()
+
+
 def test_real_gc_killed_by_its_timeout_leaves_no_debris_and_resumes(stale_project):
     """Real git, real kill: a gc stopped by its bound leaves the refs deleted, the store pending and
     no temp pack; the next prune with room to finish reclaims the space."""
@@ -142,10 +159,11 @@ def test_real_gc_killed_by_its_timeout_leaves_no_debris_and_resumes(stale_projec
 def test_run_owned_timeout_kills_grandchildren(tmp_path):
     """``subprocess.run`` kills only its child; gc's repack/pack-objects kept writing."""
     pid_file = tmp_path / "grandchild.pid"
-    script = f"sleep 60 & echo $! > {pid_file}; wait"
+    script = f"sleep 60 & echo $! > {pid_file}.tmp && mv {pid_file}.tmp {pid_file}; wait"
     with pytest.raises(subprocess.TimeoutExpired):
-        checkpoints._run_owned(["sh", "-c", script], timeout=1, capture_output=True, text=True)
-    grandchild = int(pid_file.read_text().strip())
+        checkpoints._run_owned(["sh", "-c", script], timeout=3, capture_output=True, text=True)
+    grandchild = int(wait_until(lambda: pid_file.exists() and pid_file.read_text().strip(),
+                                timeout=10, what="grandchild pid written"))
 
     def gone() -> bool:
         try:
