@@ -150,6 +150,15 @@ def _telegram_bot(token, extra=None):
     return Bot(token=token, **urls)
 
 
+def _inline_keyboard(buttons):
+    """``InlineKeyboardMarkup`` from rows of ``(label, callback_data)``; None for no buttons."""
+    if not buttons:
+        return None
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data) for label, data in row]
+                                 for row in buttons])
+
+
 def _telegram_thread_kwargs(thread_id):
     """Topic id -> ``message_thread_id`` kwargs. Forum "General" is thread "1" inbound but
     the Bot API rejects message_thread_id=1, so it maps to no thread — same as the adapter."""
@@ -216,7 +225,7 @@ async def _telegram_send_text_chunk(bot, chat_id, chunk, parse_mode, has_html, t
 
 
 async def _telegram_send_one_media(bot, chat_id, media_path, is_voice, *, caption, parse_mode, has_html,
-                                   thread_kwargs, force_document):
+                                   thread_kwargs, force_document, reply_markup=None):
     """Upload one file with adapter-matching fallbacks (thread-not-found -> no
     ``message_thread_id``; caption parse failure -> plain caption); retries re-seek the file."""
     ext = os.path.splitext(media_path)[1].lower()
@@ -224,7 +233,8 @@ async def _telegram_send_one_media(bot, chat_id, media_path, is_voice, *, captio
     # ``caption`` is only set for a single captionable file, so this never double-captions
     # a multi-file send or a voice note.
     media_kwargs = {**thread_kwargs, **({"caption": caption, "parse_mode": parse_mode}
-                                        if caption is not None and not voice_note else {})}
+                                        if caption is not None and not voice_note else {}),
+                    **({"reply_markup": reply_markup} if reply_markup is not None else {})}
     if voice_note or ext in _TELEGRAM_SEND_AUDIO_EXTS:
         with contextlib.suppress(Exception):
             from plugins.platforms.telegram.adapter import _probe_voice_duration_seconds
@@ -366,10 +376,11 @@ def _rich_send_result(rich, chat_id, outcome) -> dict:
 
 
 async def _send_telegram(token, chat_id, message, media_files=None, thread_id=None, disable_link_previews=False,
-                         force_document=False, extra=None, notify=None):
+                         force_document=False, extra=None, notify=None, buttons=None):
     """One-shot Telegram Bot API send over the platform's ``extra`` (base_url, proxy, fallback IPs,
     ``rich_messages``), under the adapter's push-notification mode (``notify`` rings regardless);
-    parse failures fall back to plain text."""
+    parse failures fall back to plain text. ``buttons`` (rows of ``(label, callback_data)``) ride
+    as an inline keyboard on the media file (``standalone_send`` admits them with exactly one)."""
     if str(thread_id or "").strip() and not str(thread_id).strip().lstrip("-").isdigit():
         # ``<chat>:<topic name>`` parses for every caller, but only the live gateway's cron router
         # resolves a name (ensure_dm_topic): the Bot API has no topic lookup by name (#80483).
@@ -453,7 +464,8 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
             try:
                 last_msg = await _telegram_send_one_media(
                     bot, int_chat_id, media_path, is_voice, caption=_tg_caption, parse_mode=send_parse_mode,
-                    has_html=_has_html, thread_kwargs=thread_kwargs, force_document=force_document)
+                    has_html=_has_html, thread_kwargs=thread_kwargs, force_document=force_document,
+                    reply_markup=_inline_keyboard(buttons))
             except Exception as e:
                 last_msg = _record_media_failure(e, media_path, warnings, last_msg)
         if last_msg is None:
@@ -474,10 +486,14 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
 
 
 async def standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False,
-                          notify=None, **_ignored):
+                          notify=None, buttons=None, **_ignored):
     """``standalone_sender_fn``: the target profile's token (``pconfig.token``, else its scoped
     ``TELEGRAM_BOT_TOKEN``) and ``extra`` (base_url, proxy, fallback IPs, rich_messages, link
-    previews); ``notify`` rings under the ``important`` notification mode (cron.delivery.notify)."""
+    previews); ``notify`` rings under the ``important`` notification mode (cron.delivery.notify).
+    ``buttons``: inline keyboard rows of ``(label, callback_data)`` on a single media file (the
+    locked-skill approval request; the adapter's callback handler owns the data)."""
+    if buttons and len(media_files or ()) != 1:
+        return _error("Telegram inline buttons need exactly one media file to ride on")
     token = getattr(pconfig, "token", None)
     if not token:
         from agent.secret_scope import get_secret  # profile-scoped: never borrow another profile's token
@@ -486,6 +502,6 @@ async def standalone_send(pconfig, chat_id, message, *, thread_id=None, media_fi
     result = await _send_telegram(
         token, chat_id, message, media_files=media_files, thread_id=thread_id,
         disable_link_previews=bool(extra.get("disable_link_previews")), force_document=force_document,
-        extra=extra, notify=notify)
+        extra=extra, notify=notify, buttons=buttons)
     from plugins.platforms.telegram.telegram_send_errors import explain_username_chat_not_found
     return explain_username_chat_not_found(result, chat_id)
