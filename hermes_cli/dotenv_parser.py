@@ -17,6 +17,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from hermes_cli.dotenv_grammar import assignments as _assignments, bindings, expand, variable_names
+
 
 def decode_dotenv_bytes(raw: bytes, *, decode_utf16: bool = True, strip_nul: bool = True) -> str:
     """Decode raw ``.env`` bytes: handle UTF-16 BOM, strip UTF-8 BOM, fall back to latin-1, strip NULs."""
@@ -40,11 +42,7 @@ def decode_dotenv_bytes(raw: bytes, *, decode_utf16: bool = True, strip_nul: boo
 
 def parse_dotenv_text(text: str) -> list[tuple[str, str | None]]:
     """``(name, raw value)`` assignments of one dotenv document, uninterpolated, in file order."""
-    # Imported lazily: gateway tests stub ``sys.modules["dotenv"]`` with a bare module exposing
-    # only ``load_dotenv``, and ``gateway.run`` imports env_loader at import time.
-    from dotenv.main import DotEnv
-
-    return list(DotEnv(dotenv_path=None, stream=io.StringIO(text), interpolate=False).parse())
+    return _assignments(text)
 
 
 def parse_dotenv_file(
@@ -76,11 +74,6 @@ def resolve_dotenv_assignments(
     *live_names* marks takes that value (which later lines see), and *live_env* is updated with
     the file's live values.
     """
-    from dotenv.variables import parse_variables
-
-    def expand(value: str, lookup: Mapping[str, str | None]) -> str:
-        return "".join(atom.resolve(lookup) for atom in parse_variables(value))
-
     resolved: dict[str, str | None] = {}
     resolved_values: dict[str, str] = {}
     live_values: dict[str, str] = {}
@@ -123,25 +116,20 @@ def load_dotenv_dict(
 
 def outside_env_reads(assignments: list[tuple[str, str | None]]) -> dict[str, set[str]]:
     """For each name *assignments* sets, the external env vars its final value reads under override."""
-    from dotenv.variables import Variable, parse_variables
-
     outside: dict[str, set[str]] = {}
     for name, value in assignments:
         if value is None:  # bare key (no '='): skipped by resolve_dotenv_assignments, never shadows env
             continue
         reads: set[str] = set()
-        for atom in parse_variables(value):
-            if isinstance(atom, Variable):
-                reads |= outside.get(atom.name, {atom.name})
+        for variable in variable_names(value):
+            reads |= outside.get(variable, {variable})
         outside[name] = reads
     return outside
 
 
 def parse_dotenv_bindings_text(text: str) -> list[Any]:
     """Parse *text* into raw ``python-dotenv`` ``Binding`` records (preserving spans/comments)."""
-    from dotenv.parser import parse_stream
-
-    return list(parse_stream(io.StringIO(text)))
+    return list(bindings(text))
 
 
 def dotenv_bindings(raw: bytes) -> list[Any]:
