@@ -1256,13 +1256,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     def _source_for_platform_event(
         self, *, chat_id: str, user_id: Optional[str], user_name: Optional[str],
         thread_id: Optional[str], guild_id: Optional[str], message_id: Optional[str] = None,
+        parent_chat_id: Optional[str] = None,
     ):
-        """Build the SessionSource the gateway authorizes against; missing identity raises (fail closed)."""
+        """Build the SessionSource the gateway authorizes against; missing identity raises (fail closed).
+        ``parent_chat_id`` lets channel-scoped profile routes match a thread, as on_message does."""
         if not user_id or not chat_id:
             raise ValueError("gateway_platform_event requires actor and chat identities")
         return self.build_source(
             chat_id=chat_id, chat_type="thread" if thread_id else "group", user_id=user_id,
             user_name=user_name, thread_id=thread_id, guild_id=guild_id, message_id=message_id,
+            parent_chat_id=parent_chat_id,
         )
 
     async def _fire_platform_event(self, event: dict[str, Any], source) -> None:
@@ -1339,6 +1342,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             chat_id=str(thread_id), user_id=str(owner_id) if owner_id is not None else None,
             user_name=None, thread_id=str(thread_id),
             guild_id=str(getattr(guild, "id", "")) if guild else None,
+            parent_chat_id=str(parent_id) if parent_id is not None else None,
         )
 
     async def _on_platform_message_edit(self, before, after) -> None:
@@ -1374,8 +1378,33 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             }
         await self._emit_platform_event("thread_created", lambda: self._thread_event_parts(thread, _extra))
 
+    @staticmethod
+    def _thread_is_closed(thread) -> bool:
+        """Archived (Discord's "close post" too) or locked."""
+        return bool(getattr(thread, "archived", False) or getattr(thread, "locked", False))
+
     async def _on_platform_thread_update(self, before, after) -> None:
-        """Normalize ``on_thread_update`` renames into ``thread_renamed``; non-rename updates are dropped."""
+        """Normalize ``on_thread_update`` renames into ``thread_renamed`` and an open thread's
+        archive/close/lock into ``thread_closed``; other updates are dropped."""
+        await self._emit_thread_rename(before, after)
+        if after is None or self._thread_is_closed(before) or not self._thread_is_closed(after):
+            return
+        # Not gated on a hook subscriber: the gateway ends the sessions bound to the thread even
+        # when no plugin observes the event. Only the open -> closed edge fires, so a lock on an
+        # already-archived thread does not end the fresh session the archive left behind.
+        try:
+            payload, source_kwargs = self._thread_event_parts(after, lambda t, _o: {
+                "archived": bool(getattr(t, "archived", False)),
+                "locked": bool(getattr(t, "locked", False)),
+            })
+            source = self._source_for_platform_event(**source_kwargs)
+        except Exception:
+            logger.debug("[%s] thread_closed normalize error", self.name, exc_info=True)
+            return
+        await self._fire_platform_event(
+            {"platform": "discord", "event_type": "thread_closed", "payload": payload}, source)
+
+    async def _emit_thread_rename(self, before, after) -> None:
         def _build():
             old_name = getattr(before, "name", None)
             new_name = getattr(after, "name", None)
