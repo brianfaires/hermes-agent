@@ -13,7 +13,7 @@ import zlib
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, List, Optional, Tuple
 
 from hermes_constants import (
     LOCAL_RUNTIME_ROOT_DIRS, _get_platform_default_hermes_home, get_default_hermes_root, get_hermes_home,
@@ -1152,6 +1152,14 @@ def create_quick_snapshot(
         )
 
 
+def _discard_failed_copy(dst: Path, rel: str, failed_dbs: list[str]) -> None:
+    """Drop a copy that raised mid-write (ENOSPC leaves a truncated file) and record a failed DB."""
+    with suppress(OSError):
+        dst.unlink(missing_ok=True)
+    if rel.endswith(".db") and rel not in failed_dbs:
+        failed_dbs.append(rel)
+
+
 def _create_quick_snapshot_locked(
     label: Optional[str] = None,
     hermes_home: Optional[Path] = None,
@@ -1219,10 +1227,9 @@ def _create_quick_snapshot_locked(
 
     manifest: dict[str, int] = {}  # rel_path -> file size
     failed_dbs: list[str] = []  # present *.db that could not be snapshotted
-    # #68805: track protected DB files skipped for size — they are snapshot
-    # incompleteness just like a failed copy, so pruning must be suppressed
-    # to preserve the older complete snapshot that may contain the only
-    # recoverable database.
+    # #68805: track protected DB files skipped for size. They make the snapshot
+    # incomplete just like a failed copy; rotation keeps the newest older
+    # snapshot holding each DB this one lacks.
     oversized_skipped: list[str] = []
 
     for rel in _QUICK_STATE_FILES:
@@ -1271,6 +1278,7 @@ def _create_quick_snapshot_locked(
                     manifest[sub_rel] = dst.stat().st_size
                 except (OSError, PermissionError) as exc:
                     logger.warning("Could not snapshot %s: %s", sub_rel, exc)
+                    _discard_failed_copy(dst, sub_rel, failed_dbs)
             continue
 
         if not src.is_file():
@@ -1303,6 +1311,7 @@ def _create_quick_snapshot_locked(
             manifest[rel] = dst.stat().st_size
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
+            _discard_failed_copy(dst, rel, failed_dbs)
 
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
@@ -1351,28 +1360,33 @@ def _create_quick_snapshot_locked(
     # Auto-prune. Defaults preserve historical manual /snapshot behavior; callers
     # with known high-churn safety snapshots (for example pre-update) can pass a
     # smaller keep value so large state.db copies do not accumulate indefinitely.
-    # #68805 review: skip pruning when a present DB failed to capture OR was
-    # skipped for size — either way the snapshot is incomplete and the older
-    # snapshot may contain the only recoverable database.
-    incomplete = failed_dbs or oversized_skipped
-    if not incomplete:
-        _prune_quick_snapshots(root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep)
-    else:
-        if oversized_skipped:
-            print(
-                "  ⚠ Skipping snapshot prune: DB file(s) skipped for size: "
-                + ", ".join(oversized_skipped)
-            )
-            logger.warning(
-                "Quick snapshot skipped oversized DB file(s): %s",
-                ", ".join(oversized_skipped),
-            )
+    # #68805 review: a DB missing from this snapshot makes it incomplete, and an
+    # older snapshot may hold the only recoverable copy. "Missing" is any DB an
+    # older snapshot holds that this manifest lacks, whatever the cause: gone
+    # from HERMES_HOME, copy failed or raised (ENOSPC), or skipped for size.
+    # Keep the newest older holder of each; still rotate the rest. Suppressing
+    # the whole prune let every update add a generation forever once state.db
+    # outgrew the size cap, even when no older snapshot held state.db either.
+    holders = _newest_holders_of_missing_dbs(root, manifest.keys(), exclude=snap_id)
+    protected = set(holders.values())
+    if oversized_skipped:
         logger.warning(
-            "Skipping snapshot prune because %d DB(s) failed to capture "
-            "and/or %d were oversized — preserving older snapshots as "
-            "recovery source",
-            len(failed_dbs), len(oversized_skipped),
+            "Quick snapshot skipped oversized DB file(s): %s",
+            ", ".join(oversized_skipped),
         )
+    if protected:
+        print(
+            "  ⚠ Keeping older snapshot(s) as the last copy of DB file(s) missing "
+            "from this one: " + ", ".join(sorted(protected))
+        )
+        logger.warning(
+            "Snapshot prune keeping %s: newest older copy of DB(s) missing "
+            "from %s (%s)",
+            ", ".join(sorted(protected)), snap_id, ", ".join(sorted(holders)),
+        )
+    _prune_quick_snapshots(
+        root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep, protect=protected | {snap_id}
+    )
 
     logger.info(
         "quick snapshot phase=copy status=complete id=%s files=%d bytes=%d",
@@ -1861,12 +1875,11 @@ def restore_cron_jobs_all_profiles(
     return restored
 
 
-def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:
-    """Remove oldest quick snapshots beyond the keep limit. Returns count deleted."""
+def _published_snapshot_dirs(root: Path) -> list[Path]:
+    """Published quick-snapshot dirs under ``root``, newest first."""
     if not root.exists():
-        return 0
-
-    dirs = sorted(
+        return []
+    return sorted(
         (
             d
             for d in root.iterdir()
@@ -1876,8 +1889,54 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:
         reverse=True,
     )
 
+
+def _snapshot_held_dbs(snap_dir: Path) -> set[str]:
+    """DB paths ``snap_dir`` can restore: listed in its manifest and present on disk.
+
+    The manifest is the authority, so a partial copy an older build left behind after a failed
+    write never counts. No readable manifest means nothing restorable.
+    """
+    try:
+        with open(snap_dir / "manifest.json", encoding="utf-8-sig") as f:
+            files = json.load(f).get("files")
+    except (OSError, ValueError, AttributeError):
+        return set()
+    if not isinstance(files, dict):
+        return set()
+    return {
+        rel for rel in files
+        if isinstance(rel, str) and rel.endswith(".db") and (snap_dir / rel).is_file()
+    }
+
+
+def _newest_holders_of_missing_dbs(root: Path, present: Collection[str], exclude: str) -> dict[str, str]:
+    """``{db: snapshot}``: for each DB an older snapshot holds but ``present`` lacks, its newest holder.
+
+    ``exclude`` (the snapshot just written) is never a holder. A DB retired for good (a deleted
+    board) keeps pinning its newest holder: at most one extra snapshot per distinct DB path.
+    """
+    holders: dict[str, str] = {}
+    for d in _published_snapshot_dirs(root):
+        if d.name == exclude:
+            continue
+        for rel in _snapshot_held_dbs(d):
+            if rel not in present:
+                holders.setdefault(rel, d.name)
+    return holders
+
+
+def _prune_quick_snapshots(
+    root: Path, keep: int = _QUICK_DEFAULT_KEEP, protect: frozenset[str] | set[str] = frozenset()
+) -> int:
+    """Remove oldest quick snapshots beyond the keep limit, sparing names in ``protect``.
+
+    Returns count deleted."""
+    dirs = _published_snapshot_dirs(root)
+
     deleted = 0
     for d in dirs[keep:]:
+        if d.name in protect:
+            continue
         try:
             shutil.rmtree(d)
             deleted += 1
