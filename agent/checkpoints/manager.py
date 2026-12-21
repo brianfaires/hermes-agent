@@ -60,9 +60,10 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from hermes_constants import get_hermes_home
-from hermes_cli._subprocess_compat import selected_git_env, windows_hide_flags
+from hermes_cli._subprocess_compat import kill_process_tree, selected_git_env, windows_hide_flags
+from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
 from hermes_platform.resolver.git import resolve_usable_git
-from typing import Optional
+from typing import Any, Optional
 
 from utils import env_int
 
@@ -441,12 +442,16 @@ def _run_git(
     allowed_returncodes: Optional[set[int]] = None,
     index_file: Optional[Path] = None,
     extra_env: Optional[dict[str, str]] = None,
+    kill_process_group: bool = False,
 ) -> tuple[bool, str, str]:
     """Run a git command against the shared store.  Returns (ok, stdout, stderr).
 
     ``allowed_returncodes`` suppresses error logging for known/expected non-zero
     exits while preserving the normal ``ok = (returncode == 0)`` contract.
     Example: ``git diff --cached --quiet`` returns 1 when changes exist.
+
+    ``timeout=None`` waits without a limit. ``kill_process_group`` makes a timeout, an
+    interrupt or this process's death kill git's child processes too; see ``_run_owned``.
     """
     normalized_working_dir = _normalize_path(working_dir)
     if not normalized_working_dir.exists():
@@ -470,20 +475,27 @@ def _run_git(
     try:
         # NUL-delimited git output contains literal filenames, not text lines.
         text_options = {} if "-z" in args else {"text": True, "encoding": "utf-8", "errors": "replace"}
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            **text_options,
-            timeout=timeout,
-            env=env,
-            cwd=str(normalized_working_dir),
-            stdin=subprocess.DEVNULL,
-            # Checkpoints fire several bare git calls per turn from the
-            # console-less desktop/gateway backend; suppress the per-call
-            # conhost flash on Windows (no-op on POSIX).
-            creationflags=windows_hide_flags(),
-            check=False,
-        )
+        if kill_process_group:
+            result = _run_owned(
+                cmd, capture_output=True, **text_options, timeout=timeout, env=env,
+                cwd=str(normalized_working_dir), stdin=subprocess.DEVNULL,
+                creationflags=windows_hide_flags(),
+            )
+        else:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                **text_options,
+                timeout=timeout,
+                env=env,
+                cwd=str(normalized_working_dir),
+                stdin=subprocess.DEVNULL,
+                # Checkpoints fire several bare git calls per turn from the
+                # console-less desktop/gateway backend; suppress the per-call
+                # conhost flash on Windows (no-op on POSIX).
+                creationflags=windows_hide_flags(),
+                check=False,
+            )
         ok = result.returncode == 0
         stdout = os.fsdecode(result.stdout) if "-z" in args else result.stdout.strip()
         stderr = result.stderr.decode("utf-8", errors="replace").strip() if "-z" in args else result.stderr.strip()
@@ -508,6 +520,37 @@ def _run_git(
     except Exception as exc:
         logger.error("Unexpected git error running %s: %s", " ".join(cmd), exc, exc_info=True)
         return False, "", str(exc)
+
+
+def _run_owned(cmd: list[str], *, timeout: Optional[float], **kwargs: Any) -> subprocess.CompletedProcess:
+    """``subprocess.run`` for a long git (``gc``) whose whole process tree dies with its timeout,
+    an interrupt, or this process.
+
+    ``subprocess.run`` kills only the direct child: a timed-out ``git gc`` left ``git repack`` /
+    ``pack-objects`` writing a new pack after the prune had given up and released the store lock,
+    so a prune that "timed out" grew the store. Same pattern as
+    ``hermes_cli.git_commit_graph.run_bounded_git``: an owned process group, SIGTERM first so git
+    deletes its own tmp packs, then SIGKILL.
+    """
+    check = kwargs.pop("check", False)
+    if kwargs.pop("capture_output", False):
+        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    proc = spawn_owned(cmd, purpose=f"checkpoint git {cmd[1] if len(cmd) > 1 else ''}", **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        kill_process_tree(proc, grace=5)
+        try:
+            proc.communicate(timeout=5)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            proc.stdin = proc.stdout = proc.stderr = None  # a missed descendant holds the pipes
+        raise
+    finally:
+        release_process_group_once_empty(proc.pid, proc=proc)
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    if check:
+        result.check_returncode()
+    return result
 
 
 def _git_out(args: list[str], store: Path, working_dir: str, rc: Optional[set[int]] = None) -> str:

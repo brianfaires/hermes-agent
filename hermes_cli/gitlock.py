@@ -422,6 +422,19 @@ def _migrate_earlier_maintenance_keys(repo_root: Path) -> None:
         logger.warning("Could not migrate earlier maintenance keys in %s", repo_root)
 
 
+def tmp_write_debris(repo_root: Path) -> list[Path]:
+    """Temp pack/index and commit-graph files an interrupted git write leaves behind."""
+    pack_dir = _pack_dir(repo_root)
+    graph_dir = pack_dir.parent / "info" / "commit-graphs"
+    found: list[Path] = []
+    for directory, prefixes in ((pack_dir, _TMP_PACK_PREFIXES), (graph_dir, _TMP_GRAPH_PREFIX)):
+        try:
+            found += [e for e in directory.iterdir() if e.name.startswith(prefixes)]
+        except OSError:
+            pass
+    return found
+
+
 def clear_stale_tmp_packs(repo_root: Path, *, min_age_seconds: Optional[int] = None) -> list[str]:
     """Remove aborted-transfer temp pack files and killed commit-graph writes' ``tmp_graph_*``;
     same contract as clear_stale_git_locks.
@@ -429,19 +442,8 @@ def clear_stale_tmp_packs(repo_root: Path, *, min_age_seconds: Optional[int] = N
     Resolves ``.git/objects/pack`` for a checkout and ``objects/pack`` for a bare repo such as
     the checkpoint store — a ``git gc`` killed by a timeout strands the same debris there."""
     pack_dir = _pack_dir(repo_root)
-    graph_dir = pack_dir.parent / "info" / "commit-graphs"
-
-    def _candidates():
-        found = []
-        for directory, prefixes in ((pack_dir, _TMP_PACK_PREFIXES), (graph_dir, _TMP_GRAPH_PREFIX)):
-            try:
-                found += [e for e in directory.iterdir() if e.name.startswith(prefixes)]
-            except OSError:
-                pass
-        return found
-
     return _sweep_stale(
-        pack_dir, _candidates,
+        pack_dir, lambda: tmp_write_debris(repo_root),
         min_age_seconds=min_age_seconds, default_age=STALE_TMP_PACK_MIN_AGE_SECONDS,
         skip_msg="git process running; skipping tmp-pack sweep",
         log_removed=lambda p, size: logger.info("Removed aborted-write git debris %s (%d bytes)", p, size),
