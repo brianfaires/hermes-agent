@@ -62,6 +62,17 @@ def _print_archives(archives) -> None:
         print(f"  {arch['name']:<40}  {_fmt_bytes(arch['size_bytes']):>10}")
 
 
+# A GB-scale store's gc ran past the old 90 s bound; an explicit prune can afford to wait.
+DEFAULT_GC_TIMEOUT_SECONDS = 1800
+
+
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be 0 or a positive number of seconds")
+    return number
+
+
 def cmd_prune(args: argparse.Namespace) -> int:
     from agent.checkpoints.maintenance import prune_checkpoints, store_status
 
@@ -101,19 +112,28 @@ def cmd_prune(args: argparse.Namespace) -> int:
     print("Pruning checkpoint store…")
     print(f"  retention_days:    {args.retention_days}")
     print(f"  delete_orphans:    {delete_orphans}")
+    gc_timeout = getattr(args, "gc_timeout", DEFAULT_GC_TIMEOUT_SECONDS)
     print(f"  max_total_size_mb: {args.max_size_mb}")
+    print(f"  gc_timeout:        {f'{gc_timeout}s' if gc_timeout else 'none'}")
     print()
 
     result = prune_checkpoints(
         retention_days=args.retention_days,
         delete_orphans=delete_orphans,
         max_total_size_mb=args.max_size_mb,
-        orphan_allowlist=orphan_allowlist)
+        orphan_allowlist=orphan_allowlist,
+        gc_timeout=gc_timeout)
     print(f"Scanned:         {result['scanned']}")
     print(f"Deleted orphan:  {result['deleted_orphan']}")
     print(f"Deleted stale:   {result['deleted_stale']}")
     print(f"Errors:          {result['errors']}")
     print(f"Bytes reclaimed: {_fmt_bytes(result['bytes_freed'])}")
+    if result.get("gc_pending"):
+        # Exit non-zero so an unattended run does not read a half-done prune as done.
+        print()
+        print("Git gc did not finish (see logs), so deleted checkpoints still use disk space.")
+        print("Run `hermes checkpoints prune` again to resume it; --gc-timeout raises the limit.")
+        return 1
     return 0
 
 
@@ -209,6 +229,11 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
                          help="Skip deleting projects whose workdir no longer exists")
     p_prune.add_argument("-f", "--force", action="store_true",
                          help="Skip the orphan-deletion confirmation prompt")
+    p_prune.add_argument("--gc-timeout", type=_non_negative_int, default=DEFAULT_GC_TIMEOUT_SECONDS,
+                         metavar="SECONDS",
+                         help="Stop git gc after this many seconds, 0 for no limit "
+                              f"(default {DEFAULT_GC_TIMEOUT_SECONDS}); an unfinished gc resumes "
+                              "on the next prune")
     p_prune.set_defaults(func=cmd_prune)
 
     for name, help_text, func in (

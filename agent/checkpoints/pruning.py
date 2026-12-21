@@ -5,7 +5,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
+
+from hermes_cli.gitlock import tmp_write_debris
 
 
 class PruneError(RuntimeError):
@@ -44,6 +46,8 @@ class Pruner:
     timeout: int
     dir_size: Callable[[Path], int]
     refs_prefix: str
+    # Bound on one ``git gc``: None = ``timeout * 3``; 0 = no limit (explicit prune on a big store).
+    gc_timeout: Optional[int] = None
 
     def _git(self, args: list[str], **kwargs) -> str:
         ok, output, error = self.run_git(args, self.store, self.cwd, **kwargs)
@@ -53,9 +57,27 @@ class Pruner:
 
     def reclaim(self) -> None:
         """Full ``git gc`` — tens of seconds on a GB store, so only the periodic prune calls it.
-        A ref rewrite that ran without it leaves a marker so the next prune reclaims."""
+        A ref rewrite that ran without it leaves a marker so the next prune reclaims.
+
+        The marker is set before the gc and cleared only after it, so a gc that times out or dies
+        is resumed by the next prune even when that prune deletes nothing. A gc stopped by its
+        timeout has its whole process tree killed and the temp packs it was writing removed: the
+        store stays the size it was instead of growing by a half-written pack."""
+        self.mark_gc_pending()
         self._git(["reflog", "expire", "--expire=now", "--all"])
-        self._git(["gc", "--prune=now", "--quiet"], timeout=self.timeout * 3)
+        timeout = self.timeout * 3 if self.gc_timeout is None else (self.gc_timeout or None)
+        debris_before = set(tmp_write_debris(self.store))
+        try:
+            self._git(["gc", "--prune=now", "--quiet"], timeout=timeout, kill_process_group=True)
+        except PruneError:
+            # Under the store lock no other checkpoint git writes here, so temp files that
+            # appeared during this gc are this gc's own leftovers.
+            for path in set(tmp_write_debris(self.store)) - debris_before:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise
         # Bare stores must remain usable when gc packs all refs.
         for name in ("refs/heads", "branches"):
             (self.store / name).mkdir(parents=True, exist_ok=True)
@@ -67,7 +89,7 @@ class Pruner:
     def gc_pending(self) -> bool:
         return (self.store / GC_PENDING_NAME).exists()
 
-    def _mark_gc_pending(self) -> None:
+    def mark_gc_pending(self) -> None:
         try:
             (self.store / GC_PENDING_NAME).touch()
         except OSError:
@@ -100,7 +122,7 @@ class Pruner:
         if gc:
             self.reclaim()
         else:
-            self._mark_gc_pending()
+            self.mark_gc_pending()
 
     def trim(self, ref: str, keep_count: int) -> None:
         """Snapshot-count budget on the checkpoint-take path: rewrites the ref, defers the gc."""

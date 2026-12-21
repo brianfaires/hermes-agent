@@ -140,6 +140,7 @@ def prune_checkpoints(
     checkpoint_base: Optional[Path] = None,
     max_total_size_mb: int = 0,
     orphan_allowlist: Optional[set] = None,
+    gc_timeout: Optional[int] = None,
 ) -> dict[str, int]:
     """Delete stale/orphan checkpoints and reclaim store space.
 
@@ -167,8 +168,13 @@ def prune_checkpoints(
     Legacy-archive dirs (``legacy-*``) older than ``retention_days`` are
     also deleted.
 
+    ``gc_timeout`` bounds each ``git gc`` in seconds (``0`` = no limit). ``None`` keeps the
+    short default for unattended callers; ``hermes checkpoints prune`` passes a long one, since
+    a GB store's gc outruns the default. A gc that does not finish leaves the store
+    gc-pending (``gc_pending`` in the result) and the next prune resumes it.
+
     Returns a dict with counts ``{"scanned", "deleted_orphan",
-    "deleted_stale", "errors", "bytes_freed"}``.
+    "deleted_stale", "errors", "bytes_freed", "gc_pending"}``.
 
     Never raises — maintenance must never block interactive startup.
     """
@@ -179,6 +185,7 @@ def prune_checkpoints(
         "deleted_stale": 0,
         "errors": 0,
         "bytes_freed": 0,
+        "gc_pending": 0,
     }
     if not base.exists():
         return result
@@ -187,7 +194,8 @@ def prune_checkpoints(
 
     try:
         with store_lock(base):
-            return _prune_checkpoints(base, result, retention_days, delete_orphans, max_total_size_mb, orphan_allowlist)
+            return _prune_checkpoints(base, result, retention_days, delete_orphans, max_total_size_mb,
+                                      orphan_allowlist, gc_timeout)
     except (PruneError, OSError) as exc:
         result["errors"] += 1
         logger.warning("Checkpoint maintenance stopped: %s", exc)
@@ -196,7 +204,7 @@ def prune_checkpoints(
 
 def _prune_checkpoints(
     base: Path, result: dict[str, int], retention_days: int, delete_orphans: bool,
-    max_total_size_mb: int, orphan_allowlist: Optional[set],
+    max_total_size_mb: int, orphan_allowlist: Optional[set], gc_timeout: Optional[int] = None,
 ) -> dict[str, int]:
     size_before = _dir_size_bytes(base)
 
@@ -288,6 +296,10 @@ def _prune_checkpoints(
         # itself never reclaims; sweep them even when no ref moved (a sweep is a directory
         # listing, unlike the pack-rewriting gc gated on refs below).
         clear_stale_tmp_packs(store)
+        from agent.checkpoints.pruning import Pruner, PruneError
+
+        pruner = Pruner(_run_git, store, str(base), _GIT_TIMEOUT, _dir_size_bytes, _REFS_PREFIX,
+                        gc_timeout=gc_timeout)
         for meta in _list_projects(store):
             dir_hash = meta.get("_hash") or ""
             workdir = meta.get("workdir") or ""
@@ -323,7 +335,11 @@ def _prune_checkpoints(
             ref = _ref_name(dir_hash)
             if not _delete_ref(store, ref):
                 result["errors"] += 1
+                result["gc_pending"] = int(pruner.gc_pending())
                 return result
+            # The deleted history's objects stay on disk until a gc finishes; if this prune's
+            # gc times out or dies, the marker makes the next prune reclaim them.
+            pruner.mark_gc_pending()
             # Drop per-project index and metadata.
             try:
                 idx = _index_path(store, dir_hash)
@@ -342,11 +358,8 @@ def _prune_checkpoints(
             else:
                 result["deleted_stale"] += 1
 
-        from agent.checkpoints.pruning import Pruner, PruneError
-
-        pruner = Pruner(_run_git, store, str(base), _GIT_TIMEOUT, _dir_size_bytes, _REFS_PREFIX)
         try:
-            if result["deleted_orphan"] + result["deleted_stale"] or pruner.gc_pending():
+            if pruner.gc_pending():
                 pruner.reclaim()
             if not pruner.enforce_size(max_total_size_mb * 1024 * 1024):
                 result["errors"] += 1
@@ -354,6 +367,7 @@ def _prune_checkpoints(
         except (PruneError, OSError) as exc:
             result["errors"] += 1
             logger.warning("Checkpoint pruning stopped: %s", exc)
+        result["gc_pending"] = int(pruner.gc_pending())
 
     size_after = _dir_size_bytes(base)
     delta = size_before - size_after
