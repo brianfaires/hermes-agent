@@ -24,16 +24,16 @@ from gateway.platforms.base import build_auto_tts_output_path
 from gateway.platforms.base_auto_tts import report_voice_reply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
+from gateway.voice_call import GatewayVoiceCallMixin, _send_transcript_echo, _track_echo, play_voice_event_ack
 from gateway.voice_realtime.calls import GrokVoiceCalls
 from gateway.voice_realtime.mixin import GatewayVoiceRealtimeMixin, _voice_controller_key
+from gateway.voice_reply import reply_speaker_scope
 
 logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
 
 # Adapter-side per-chat auto-TTS override sets (``/voice off`` vs explicit ``/voice on``/``tts``).
 _OFF_SET, _ON_SET = "_auto_tts_disabled_chats", "_auto_tts_enabled_chats"
 _VOICE_MODES = {"off", "voice_only", "all"}
-
-
 def _is_platform_name(segment: str) -> bool:
     try:
         Platform(segment)
@@ -64,7 +64,7 @@ def _owner_voice_config(owner_profile: Optional[str]) -> dict:
         return load_config().get("voice") or {}
 
 
-class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
+class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
     def _voice_key(self, platform: Platform, chat_id: str, profile: Optional[str] = None) -> str:
         """``<profile>:<platform>:<chat_id>`` under multiplexing (else two bots in one channel
         share a key and one ``/voice`` flips the other's); default keeps ``<platform>:<chat>``.
@@ -84,10 +84,12 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         return self._voice_key(source.platform, source.chat_id, profile=profile)
 
     def _bind_voice_input_callback(self, adapter) -> None:
-        """Route voice transcripts back through the adapter that captured them."""
+        """Route voice transcripts back through the adapter that captured them, and give its
+        receive path the profile scope its STT runs under."""
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = functools.partial(
                 self._handle_voice_channel_input, adapter=adapter)
+            adapter._voice_stt_scope = functools.partial(self._voice_capture_scope, adapter)
         # Grok Voice calls: the adapter offers its side (audio, roster, text channel) as a
         # transport; the session owner lives here in core. Bound once, so a re-bind keeps the calls.
         transport = getattr(adapter, "voice_call_transport", None)
@@ -255,16 +257,7 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         if not voice_channel:
             return t("gateway.voice.channel_not_in_voice")
         # Wire callbacks BEFORE join so voice input arriving right after connection is not lost.
-        self._bind_voice_input_callback(adapter)
-        voice_profile = self._adapter_profile_for_source(event.source)
-        if hasattr(adapter, "_on_voice_disconnect"):
-            adapter._on_voice_disconnect = functools.partial(
-                self._handle_voice_timeout_cleanup, adapter=adapter)
-        # Let the adapter's inactivity timer see the live voice-reply mode so it doesn't
-        # disconnect a deliberately text-only (/voice off) session.
-        if hasattr(adapter, "_voice_mode_getter"):
-            adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
-                self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")
+        self._wire_voice_session(adapter, event.source)
         try:
             success = await adapter.join_voice_channel(voice_channel)
         except Exception as e:
@@ -287,6 +280,7 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
             adapter._voice_sources[guild_id] = event.source.to_dict()
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "all")
+        play_voice_event_ack(self, event.source, self._voice_join_event(event.source, "join"))
         # Say which voice pipeline actually engaged: Grok Voice falls back to classic silently
         # (deps, credential, config); otherwise the only evidence is a log line.
         session_for = getattr(adapter, "voice_realtime_session", None)
@@ -488,14 +482,20 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
             logger.info("Suppressing duplicate voice transcript for guild=%s user=%s (%d chars)",
                         guild_id, user_id, len(transcript))
             return
-        # Echo the transcript into the text channel (after auth, with mention sanitization).
+        # Echo the transcript into the text channel (after auth, with mention sanitization). A spoken
+        # turn does not wait on that Discord round-trip: the reply comes seconds later, so the echo
+        # still lands first. A command reply is near-instant, so a command keeps its echo in order.
         if not consult:
             with suppress(Exception):
                 channel = adapter._client.get_channel(text_ch_id)
                 if channel:
                     safe_text = transcript[:2000].replace("@everyone", "@\u200beveryone")
                     safe_text = safe_text.replace("@here", "@\u200bhere")
-                    await channel.send(t("gateway.voice.transcript_echo", user=user_id, text=safe_text))
+                    echo = _send_transcript_echo(channel, t("gateway.voice.transcript_echo", user=user_id, text=safe_text))
+                    if transcript.lstrip().startswith("/"):
+                        await echo
+                    else:
+                        _track_echo(asyncio.get_running_loop().create_task(echo))
         # Bound text channel's channel_prompt and skills: voice input (consults included) gets the
         # same per-channel context, and a first spoken turn opens the session, the only point skills load.
         # A thread inherits its parent's bindings, as its typed messages do.
@@ -672,8 +672,9 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         play = getattr(adapter, "play_in_voice_channel", None)
         is_in_vc = getattr(adapter, "is_in_voice_channel", None)
         if guild_id and callable(play) and callable(is_in_vc) and is_in_vc(guild_id):
-            for path in audio_paths:
-                await play(guild_id, path)
+            with reply_speaker_scope(adapter, event.source):
+                for path in audio_paths:
+                    await play(guild_id, path)
             return
         if not callable(send_voice := getattr(adapter, "send_voice", None)):
             return

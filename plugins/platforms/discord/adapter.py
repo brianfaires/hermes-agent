@@ -174,11 +174,6 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
 _DISCORD_APP_COMMAND_TEXT_LIMIT = 100
 
 
-def _default_voice_ack_phrases() -> list:
-    """Spoken while the agent works (``voice_fx.ack_phrases`` in config overrides them)."""
-    return [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)]
-
-
 def _t_discord(key: str, limit: int, **kwargs: Any) -> str:
     """``t()`` cut to a Discord field cap (UTF-16 units)."""
     return _truncate_discord_component_text(t(key, **kwargs), limit)
@@ -298,6 +293,7 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
+from plugins.platforms.discord.voice import delivery as voice_delivery
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -688,10 +684,12 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.voice.grok_voice import DiscordVoiceCallTransport
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
+from plugins.platforms.discord.voice.call_speech import DiscordCallSpeechMixin
+from plugins.platforms.discord.voice_acknowledgements import load_voice_fx_config, speech_gap_seconds
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
-                     DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, BasePlatformAdapter):
+                     DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordCallSpeechMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
     MAX_MESSAGE_LENGTH = 2000
@@ -748,6 +746,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_receivers: dict[int, VoiceReceiver] = {}  # guild_id -> VoiceReceiver
         self._voice_listen_tasks: dict[int, asyncio.Task] = {}  # guild_id -> listen loop
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
+        self._voice_stt_scope: Optional[Callable] = None  # set by run.py: owner-profile STT scope
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
         # Voice-reply mode ("off"|"voice_only"|"all") per linked text-channel id (set by run.py) so
         # the inactivity timer keeps the bot in channel for /voice off, unlike /voice leave.
@@ -2902,30 +2901,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # --- Voice channel methods (join / leave / play) ---
 
     def _load_voice_fx_config(self) -> dict[str, Any]:
-        """Read ``discord.voice_fx`` from config.yaml (not .env; off by default) with safe defaults."""
-        defaults: dict[str, Any] = {
-            "enabled": False,        # master switch for the mixer subsystem
-            "ambient_enabled": True, # idle "thinking" bed while tools run
-            "ambient_path": "",      # optional custom loop file; "" = synthesised
-            "ambient_gain": 0.18,    # idle bed loudness (0..1)
-            "duck_gain": 0.06,       # ambient loudness while speech plays
-            "speech_gain": 1.0,      # TTS / ack loudness
-            "lead_silence_ms": 200,  # silence prepended to each clip so the
-                                     # voice socket's warm-up doesn't clip the first word
-            "ack_enabled": True,     # speak a short phrase before tool calls
-            "ack_phrases": None,     # None = the localized defaults (``_default_voice_ack_phrases``)
-        }
-        try:
-            from hermes_cli.config import read_raw_config
-            cfg = read_raw_config() or {}
-            fx = ((cfg.get("discord") or {}).get("voice_fx") or {})
-            if isinstance(fx, dict):
-                for k, v in fx.items():
-                    if k in defaults and v is not None:
-                        defaults[k] = v
-        except Exception as e:
-            logger.debug("Could not load discord.voice_fx config: %s", e)
-        return defaults
+        return load_voice_fx_config(self.config.extra)
 
     def _load_discord_int_config(self, key: str, default: int, *, minimum: int = 0) -> int:
         """Read a non-secret integer from the top-level ``discord`` config."""
@@ -3009,6 +2985,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             ambient_gain=float(self._voice_fx_cfg.get("ambient_gain", 0.18)),
             duck_gain=float(self._voice_fx_cfg.get("duck_gain", 0.06)),
             speech_gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
+            speech_gap_seconds=speech_gap_seconds(self._voice_fx_cfg),
         )
         # The ambient bed is a voice_fx extra. A mixer installed solely for
         # realtime supervisor speech (voice_fx disabled) stays silent-idle.
@@ -3063,48 +3040,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if receiver:
                 receiver.resume()
 
-    async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None) -> bool:
-        """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks."""
-        if not self._voice_fx_cfg.get("ack_enabled"):
-            return False
-        mixer = self._voice_mixers.get(guild_id)
-        if mixer is None:
-            return False
-        if phrase is None:
-            import random
-            phrases = self._voice_fx_cfg.get("ack_phrases") or _default_voice_ack_phrases()
-            phrase = random.choice(phrases)
-        import uuid as _uuid
-        audio_path = os.path.join(
-            tempfile.gettempdir(), "hermes_voice", f"ack_{_uuid.uuid4().hex[:12]}.mp3",
-        )
-        os.makedirs(os.path.dirname(audio_path), exist_ok=True)
-        try:
-            from tools.tts_tool import text_to_speech_tool
-            result_json = await asyncio.to_thread(
-                text_to_speech_tool, text=phrase, output_path=audio_path
-            )
-            result = json.loads(result_json)
-            actual = result.get("file_path", audio_path)
-            if not result.get("success") or not os.path.isfile(actual):
-                return False
-            decode_to_pcm = _voice_mixer_module().decode_to_pcm
-            pcm = await asyncio.to_thread(decode_to_pcm, actual)
-            if not pcm:
-                return False
-            await self._speak_on_mixer(guild_id, mixer, pcm, await self._playback_timeout_for_audio(actual))
-            self._reset_voice_timeout(guild_id)
-            return True
-        except Exception as e:
-            logger.debug("play_ack_in_voice failed: %s", e)
-            return False
-        finally:
-            for p in {audio_path, locals().get("actual")}:
-                if p and os.path.isfile(p):
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
+    _voice_log = logger
+
+    def _mixer_module(self):
+        return _voice_mixer_module()
 
     def voice_mixer_active(self, guild_id: int) -> bool:
         """True when a continuous mixer is installed for this guild."""
@@ -3116,9 +3055,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         calls = getattr(self, "_voice_live_calls", None)
         return calls.session(guild_id) if calls is not None else None
 
-    async def join_voice_channel(self, channel, *, text_channel_id: int | None = None, source: dict | None = None) -> bool:
+    async def join_voice_channel(self, channel, *, text_channel_id: int | None = None, source: dict | None = None,
+                                 only_if_disconnected: bool = False) -> bool:
         """Join a voice channel; returns True on success. ``text_channel_id`` stores the
         transcription-routing binding so programmatic joins work without ``/voice join``.
+        ``only_if_disconnected`` refuses (False) under the guild lock when the bot is already
+        connected, so an automatic join never moves or rebinds a live call.
         A receiver that cannot start leaves the channel and raises: a bot that cannot hear
         must not report that it joined and is listening."""
         if not self._client or not DISCORD_AVAILABLE:
@@ -3127,6 +3069,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
             existing = self._voice_clients.get(guild_id)
             if existing and existing.is_connected():
+                if only_if_disconnected:
+                    return False
                 if existing.channel.id != channel.id:
                     await existing.move_to(channel)
                 self._reset_voice_timeout(guild_id)
@@ -3218,6 +3162,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 task.cancel()
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
+            voice_delivery.ledger_for(self).clear(guild_id)
 
     async def play_in_voice_channel(self, guild_id: int, audio_path: str) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
@@ -3235,7 +3180,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 decode_to_pcm = _voice_mixer_module().decode_to_pcm
                 pcm = await asyncio.to_thread(decode_to_pcm, audio_path)
                 if pcm:
-                    await self._speak_on_mixer(guild_id, mixer, pcm, playback_timeout)
+                    clip = await self._speak_on_mixer(guild_id, mixer, pcm, playback_timeout)
+                    self._record_clip_delivery(guild_id, voice_delivery.REPLY, "", clip,
+                                               voice_delivery.current_reply_speaker())
+                    if getattr(mixer, "closed", False):
+                        logger.info("Mixer speech playback ended early: the mixer closed (voice left; guild=%d)", guild_id)
                     return True
                 logger.warning("Mixer decode failed for %s; falling back to legacy playback", audio_path)
             # Legacy one-shot path: pause receiver while playing (echo prevention).
@@ -3421,7 +3370,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         try:
             await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
             from speech.transcription.transcriber import transcribe_audio
-            result = await asyncio.to_thread(transcribe_audio, wav_path)
+            # No turn scope here: bind the capturing bot's profile (set by the runner) so STT
+            # credential reads resolve under multiplexing; to_thread copies it into the worker.
+            stt_scope = getattr(self, "_voice_stt_scope", None)
+            async with (stt_scope() if callable(stt_scope) else nullcontext()):
+                result = await asyncio.to_thread(transcribe_audio, wav_path)
             if not result.get("success"):
                 return
             transcript = result.get("transcript", "").strip()

@@ -601,9 +601,80 @@ When the bot is in a voice channel:
 - The text channel is the one where `/voice join` was issued
 - Running `/voice join` from another text channel moves the binding there; speech captured before the move, whether still being transcribed or not yet finished, is dropped, not posted to the new channel
 
+### Optional event acknowledgements
+
+With the voice mixer on, the bot can speak short event-specific phrases in the call. Only the
+first-tool-call phrase is on by default; the other events need `event_acks_enabled`. The settings
+live in the owning profile's `config.yaml`:
+
+```yaml
+discord:
+  voice_fx:
+    enabled: true
+    ack_enabled: true
+    event_acks_enabled: true
+    ack_phrases: ["Okay."]
+    tool_call_ack_phrases: ["Working on it."]   # the older name busy_ack_phrases still works
+    busy_join_ack_phrases: ["Still working on it."]
+    cancellation_ack_phrases: ["Stopped."]
+    join_ack_phrases: ["I'm here."]
+    model_switch_ack_phrases: ["Model switched."]
+    restart_join_ack_phrases: ["Back online."]
+    session_resume_ack_phrases: ["Picking up where we left off."]
+    session_resume_user_turn_threshold: 2
+```
+
+`platforms.discord.voice_fx` overrides matching `discord.voice_fx` keys within that profile.
+Phrase lists must be nonempty lists of nonblank strings; an invalid list falls back to
+`ack_phrases`, then to the built-in phrases.
+
+- `cancellation`: an accepted `/stop` (an idle `/stop` is silent).
+- `model_switch`: a successful `/model` change or `/model reset`. A spoken `/model` (a spoken
+  command alias) is answered by this phrase alone: the confirmation is posted as text but not read
+  aloud, unless the phrase did not play.
+- `session_resume`: a successful `/resume` of a session with strictly more user messages than the
+  threshold (an invalid threshold counts as 2).
+- `join`: `/voice join`, or a plugin autojoin. `restart_join`: a plugin's rejoin of a call that was
+  live before a restart. Any join while the bound session is mid-turn speaks `busy` instead.
+
+Failed commands stay silent, `/voice off` silences event phrases, and a phrase plays only on the
+call bound to the command's text channel, by the bot that answers it. An event phrase never plays
+over speech already playing, and a live Grok Voice session speaks for itself instead.
+
+If the profile has `<HERMES_HOME>/voice/acknowledgements.yaml` (`schema_version: 2`), it supplies
+the phrases for the events it defines (`tool_call`, `busy`, `cancellation`, `join`, `model_switch`,
+`restart_join`, `session_resume`), read once when the adapter starts (restart the gateway after
+editing it):
+
+```yaml
+schema_version: 2
+defaults:
+  weight: 1
+  models: {include: ["*"], exclude: []}
+acknowledgements:
+  model_switch:
+    groups:
+      general:
+        phrases: ["You're on [name] now."]
+      smart:
+        models: {include: ["gpt-*-sol", "claude-opus-*"]}
+        weight: 3
+        phrases:
+          - "[sarcastic] So you called in the big guns."
+          - text: "Bigger brain engaged."
+            weight: 2
+```
+
+Each phrase takes its effective `enabled`, `weight` and `models.include`/`exclude` from
+`defaults`, then its group, then the phrase itself. Model entries are case-insensitive shell globs
+matched against the active model name without its provider; an exclusion wins, and the eligible
+phrases are chosen by weight. `[name]` becomes that model name; other bracketed tags such as
+`[sarcastic]` reach the TTS provider unchanged. Events the file lacks, and a malformed file (logged),
+use the config lists above.
+
 ### Echo Prevention
 
-The bot automatically pauses its audio listener while playing TTS replies, preventing it from hearing and re-processing its own output.
+The bot automatically pauses its audio listener while playing TTS replies and acknowledgements, preventing it from hearing and re-processing its own output.
 
 ### Access Control
 

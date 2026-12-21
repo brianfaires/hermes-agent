@@ -15,7 +15,9 @@ import logging
 from typing import Any, Optional
 
 from agent.i18n import t
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.voice_call import capture_voice_event_acks, play_voice_event_ack
+from gateway.voice_reply import VoiceAckReply
 from hermes_cli.config import atomic_config_write
 from hermes_cli.runtime_provider_missing_key import switch_probe_key
 from utils import base_url_host_matches
@@ -467,6 +469,7 @@ class GatewayModelCommandsMixin:
             reply += "\n" + self._apply_reasoning_selection(
                 ctx.session_key, _platform_config_key(source.platform), ctx.reasoning_effort,
                 persist_global=ctx.persist_global and global_error is None)
+        play_voice_event_ack(self, source, "model_switch", model=result.new_model)
         return reply + ("\n" + t("gateway.model.local_next_turn") if live is not None else "")
 
     async def _send_model_picker(self, event: MessageEvent, source, adapter, session_key: str, listing_kwargs: dict, on_model_selected) -> bool:
@@ -606,7 +609,11 @@ class GatewayModelCommandsMixin:
 
     async def _handle_model_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /model command — switch model. Taken under the switch lock BEFORE the first await so
-        concurrent commands commit in issue order (see ``_model_switch_lock``)."""
+        concurrent commands commit in issue order (see ``_model_switch_lock``).
+
+        A spoken switch (voice alias → ``/model``) is acknowledged by the short ``model_switch``
+        phrase; its reply carries that ack so auto-TTS doesn't also read the provider/context/cost
+        confirmation aloud (~25 s of speech before the text posts)."""
         from hermes_cli.codex_runtime_switch import runtime_flag_args
         if (runtime_args := runtime_flag_args(event.get_command_args())) is not None:
             # The access gate admitted /model; the runtime write is its own ``model-runtime`` permission.
@@ -614,7 +621,11 @@ class GatewayModelCommandsMixin:
                 return denied
             return await self._handle_codex_runtime_command(event, args=runtime_args)
         async with self._model_switch_lock():
-            return await self._handle_model_command_locked(event)
+            with capture_voice_event_acks() as acks:
+                reply = await self._handle_model_command_locked(event)
+        if acks and type(reply) is str and event.message_type == MessageType.VOICE:
+            return VoiceAckReply(reply, acks)
+        return reply
 
     async def _handle_model_command_locked(self, event: MessageEvent) -> Optional[str]:
         from gateway.run import _hermes_home
@@ -737,6 +748,7 @@ class GatewayModelCommandsMixin:
             f"{format_model_for_display(previous.get('model') or '')} back to the default "
             f"{format_model_for_display(default_model)}. Adjust your self-identification accordingly.]")
         self._evict_cached_agent(session_key)  # next turn builds from the default route
+        play_voice_event_ack(self, source, "model_switch", model=default_model or "")
         return t("gateway.model.reset_done", model=format_model_for_display(shown))
 
     # -------------------------------------------------- usage-window limit: one-tap switch
