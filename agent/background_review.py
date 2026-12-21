@@ -532,6 +532,37 @@ _DO_NOT_CAPTURE_BLOCK = (
     "work' as a standalone constraint.\n\n"
 )
 
+# Shared routing rule of the skill and combined prompts. The failure mode this prevents: the fork
+# filed every lesson under the skill that framed the conversation (the one loaded for the opening
+# request), and widened that skill's description to make room, because "update a loaded skill"
+# came first and nothing asked which skill owns the lesson's topic.
+_SKILL_ROUTING_BLOCK = (
+    "Routing: decide WHERE each lesson goes before you write it. One session often yields "
+    "lessons for different skills; route each one on its own:\n"
+    "  a. Name the lesson's task class: the kind of work it governs, not the conversation it came "
+    "from.\n"
+    "  b. Find the skill that OWNS that class: check the skill catalog (the available-skills index "
+    "in your system prompt, or skills_list) for the skill whose description covers that task "
+    "class, then skill_view it to confirm. Do this for every lesson; do not assume the answer.\n"
+    "  c. Skills loaded this session (via /skill-name or skill_view) only break a TIE between "
+    "plausible owners. The skill loaded for the conversation's opening request does not own the "
+    "sub-tasks that came up later: a lesson about running a database migration, learned while "
+    "answering a status question, belongs to the skill that owns migrations, not the status skill.\n"
+    "  d. A lesson goes to ONE skill: its owner. Where the mistake surfaced (a status reply, a "
+    "report, a handoff) is not a second owner: do not also add the rule, a reminder of it, or a "
+    "pointer to the owner into the skill that was in play. The next agent doing that kind of work "
+    "loads the owner. Change the in-play skill only when ITS OWN instructions caused the mistake, "
+    "and then fix that instruction, not add the lesson.\n"
+    "  e. Never broaden a skill's description, triggers or scope to make a lesson fit. If no "
+    "existing skill owns the class, create a class-level skill (last option below) or save nothing.\n\n"
+)
+
+# Shared closing instruction: the routing decision must be auditable after the fact.
+_SKILL_ROUTING_SUMMARY = (
+    "End your reply with one line per skill you changed, in the form '<skill>: <lesson in a few "
+    "words> (owns it because <why>)'. "
+)
+
 _SKILL_REVIEW_PROMPT = (
     "Review the conversation above and update the skill library. Be ACTIVE — most sessions produce "
     "at least one skill update, even if small. A pass that does nothing is a missed learning "
@@ -552,20 +583,16 @@ _SKILL_REVIEW_PROMPT = (
     "that a future session would benefit from. Capture it.\n"
     "  • A skill that got loaded or consulted this session turned out to be wrong, missing a step, "
     "or outdated. Patch it NOW.\n\n"
-    "Preference order — prefer the earliest action that fits, but do pick one when a signal above "
-    "fired:\n"
-    "  1. UPDATE A CURRENTLY-LOADED SKILL. Look back through the conversation for skills the user "
-    "loaded via /skill-name or you read via skill_view. If any of them covers the territory of the "
-    "new learning, PATCH that one first (re-load it with skill_view during this review — see "
-    "Read-before-write below). It is the skill that was in play, so it's the right one to extend — "
-    "whoever wrote it: hand-written, installed, bundled, and pinned skills are all yours to "
-    "improve. The one exception is a skill the user LOCKED (`hermes curator lock`): skill_manage "
-    "refuses it — do not retry and do not recreate it under another name; put the suggested "
-    "change in your summary instead.\n"
-    "  2. UPDATE AN EXISTING UMBRELLA (via skills_list + skill_view). If no loaded skill fits but "
-    "an existing class-level skill does, patch it. Add a subsection, a pitfall, or broaden a "
-    "trigger.\n"
-    "  3. ADD A SUPPORT FILE under an existing umbrella. Skills can be packaged with three kinds "
+    + _SKILL_ROUTING_BLOCK +
+    "Action on the owner skill: prefer the earliest action that fits, but do pick one when a "
+    "signal above fired:\n"
+    "  1. PATCH THE OWNER SKILL. Add the step, pitfall or subsection where it belongs (re-load it "
+    "with skill_view during this review — see Read-before-write below), whoever wrote it: "
+    "hand-written, installed, bundled, and pinned skills are all yours to improve. The one "
+    "exception is a skill the user LOCKED (`hermes curator lock`): skill_manage refuses it — do not "
+    "retry and do not recreate it under another name; put the suggested change in your summary "
+    "instead.\n"
+    "  2. ADD A SUPPORT FILE under the owner skill. Skills can be packaged with three kinds "
     "of support files — use the right directory per kind:\n"
     "     • `references/<topic>.md` — topical depth needed only sometimes: a decision table, a "
     "reproduction recipe, provider quirks, condensed domain notes or API excerpts. Name it by "
@@ -577,13 +604,13 @@ _SKILL_REVIEW_PROMPT = (
     "(verification scripts, fixture generators, deterministic probes, anything the agent should "
     "run rather than hand-type each time).\n"
     "     Add support files via skill_manage action=write_file with file_path starting "
-    "'references/', 'templates/', or 'scripts/'. The umbrella's SKILL.md should gain a one-line "
+    "'references/', 'templates/', or 'scripts/'. The owner's SKILL.md should gain a one-line "
     "pointer to any new support file so future agents know it exists.\n"
-    "  4. CREATE A NEW CLASS-LEVEL UMBRELLA SKILL when no existing skill covers the class. The "
+    "  3. CREATE A NEW CLASS-LEVEL SKILL when no existing skill owns the class. The "
     "name MUST be at the class level. The name MUST NOT be a specific PR number, error string, "
     "feature codename, library-alone name, or 'fix-X / debug-Y / audit-Z-today' session artifact. "
-    "If the proposed name only makes sense for today's task, it's wrong — fall back to (1), (2), "
-    "or (3).\n\n"
+    "If the proposed name only makes sense for today's task, it's wrong — the lesson is a one-off; "
+    "save nothing for it.\n\n"
     "Read-before-write (ENFORCED — skill_manage refuses otherwise): before you patch or edit an "
     "existing skill's SKILL.md, call skill_view(name) for that skill during this review. Before "
     "you overwrite or remove an EXISTING supporting file, call skill_view(name, file_path=...) for "
@@ -602,7 +629,7 @@ _SKILL_REVIEW_PROMPT = (
     "Do NOT capture" + _DO_NOT_CAPTURE_BLOCK +
     "'Nothing to save.' is a real option but should NOT be the default. If the session ran "
     "smoothly with no corrections and produced no new technique, just say 'Nothing to save.' and "
-    "stop. Otherwise, act."
+    "stop. Otherwise, act.\n\n" + _SKILL_ROUTING_SUMMARY
 )
 
 _COMBINED_REVIEW_PROMPT = (
@@ -622,21 +649,20 @@ _COMBINED_REVIEW_PROMPT = (
     "  • Non-trivial technique, fix, workaround, or debugging path emerged.\n"
     "  • A skill that was loaded or consulted turned out wrong, missing, or outdated — patch it "
     "now.\n\n"
-    "Preference order for skills — pick the earliest that fits:\n"
-    "  1. UPDATE A CURRENTLY-LOADED SKILL. Check what skills were loaded via /skill-name or "
-    "skill_view in the conversation. If one of them covers the learning, PATCH it first (re-load "
-    "it with skill_view during this review — see Read-before-write below). It was in play; it's "
-    "the right place, whoever wrote it.\n"
-    "  2. UPDATE AN EXISTING UMBRELLA (skills_list + skill_view to find the right one). Patch it.\n"
-    "  3. ADD A SUPPORT FILE under an existing umbrella via skill_manage action=write_file. Three "
+    + _SKILL_ROUTING_BLOCK +
+    "Action on the owner skill — pick the earliest that fits:\n"
+    "  1. PATCH THE OWNER SKILL (re-load it with skill_view during this review — see "
+    "Read-before-write below), whoever wrote it.\n"
+    "  2. ADD A SUPPORT FILE under the owner skill via skill_manage action=write_file. Three "
     "kinds: `references/<topic>.md` for topical depth (decision tables, recipes, quirks, condensed "
     "domain notes) — extend an existing topical file before creating one, never a per-session file; "
     "`templates/<name>.<ext>` for starter files meant to be copied and modified; "
     "`scripts/<name>.<ext>` for statically re-runnable actions (verification, fixture generators, "
     "probes). Add a one-line pointer in SKILL.md so future agents find them.\n"
-    "  4. CREATE A NEW CLASS-LEVEL UMBRELLA when nothing exists. Name at the class level — NOT a "
-    "PR number, error string, codename, library-alone name, or 'fix-X / debug-Y' session artifact. "
-    "If the name only fits today's task, fall back to (1), (2), or (3).\n\n"
+    "  3. CREATE A NEW CLASS-LEVEL SKILL when no existing skill owns the class. Name at the class "
+    "level — NOT a PR number, error string, codename, library-alone name, or 'fix-X / debug-Y' "
+    "session artifact. If the name only fits today's task, the lesson is a one-off; save nothing "
+    "for it.\n\n"
     "Read-before-write (ENFORCED — skill_manage refuses otherwise): before patching or editing an "
     "existing skill's SKILL.md, call skill_view(name) during this review; before overwriting or "
     "removing an EXISTING supporting file, call skill_view(name, file_path=...) for that exact "
@@ -654,7 +680,8 @@ _COMBINED_REVIEW_PROMPT = (
     "consolidation. Never delete a skill here.\n\n"
     "Do NOT capture as skills" + _DO_NOT_CAPTURE_BLOCK +
     "Act on whichever of the two dimensions has real signal. If genuinely nothing stands out on "
-    "either, say 'Nothing to save.' and stop — but don't reach for that conclusion as a default."
+    "either, say 'Nothing to save.' and stop — but don't reach for that conclusion as a default.\n\n"
+    + _SKILL_ROUTING_SUMMARY
 )
 
 
@@ -913,6 +940,19 @@ def _classify_review_result(actions: list[str]) -> str:
     has_skill = any(line.startswith(skill_prefixes) for line in lowers)
     has_memory = any(line.startswith(memory_prefixes) for line in lowers)
     return "+".join(kind for kind, hit in (("skill", has_skill), ("memory", has_memory)) if hit) or "none"
+
+
+def _log_review_reply(review_messages: list[dict]) -> None:
+    """Log the fork's closing reply: it names each skill changed and why that skill owns the
+    lesson, the routing record an auditor of the skill commits reads next to them."""
+    reply = ""
+    for m in reversed(review_messages):  # stop at the review prompt: earlier replies are the parent's
+        if m.get("role") == "user":
+            break
+        if m.get("role") == "assistant" and (reply := _msg_text(m)):
+            break
+    if reply:
+        logger.info("Background review reply: %s", _preview(reply, 2000).replace("\n", " | "))
 
 
 def _log_review_completion(usage: dict[str, Any], result: str) -> None:
@@ -1621,6 +1661,7 @@ def _run_review_in_thread(
                 e,
             )
             actions = []
+        _log_review_reply(st.review_messages)
         _log_review_completion(st.review_usage, _classify_review_result(actions))
         if actions:
             _publish_review_summary(agent, actions)
