@@ -446,6 +446,9 @@ _CONTROL_STATE: dict[str, Any] = {
     # rebuild the tail with the correction. Drained at a role-safe boundary.
     "_pending_redirect": None,
     "_pending_redirect_lock": threading.Lock,
+    # Host-owned per-turn source of short notices (Discord voice delivery: what the person in the
+    # call heard); drained only when it can ride the newest unpersisted tool result. Rebound each turn.
+    "turn_notice_callback": None,
     # Concurrent-tool worker tids: `_set_interrupt` on `_execution_thread_id` alone doesn't
     # reach ThreadPoolExecutor workers, so interrupt()/clear_interrupt() fan out to these.
     "_tool_worker_threads": set,
