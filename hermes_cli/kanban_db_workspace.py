@@ -984,8 +984,16 @@ def set_checkout_disposition(
             raise ValueError("Checkout owner or revision drift")
         if current.state != "ready":
             raise ValueError("Checkout custody is pending or already acted upon")
-        observed = observe_checkout(Path(current.path), current.owner)
-        for field in ("common", "path", "admin", "branch", "path_identity", "admin_identity", "common_identity"):
+        observed = observe_checkout(Path(current.path), current.owner, allow_detached=True)
+        # A detached HEAD keeps its custody: the recorded branch is no longer what the checkout
+        # holds, so it can only be left alone, and reconcile requires the detached commit to
+        # survive on a ref before it trashes the tree.
+        detached = not observed.branch
+        if detached and source != "retain":
+            raise ValueError(f"Checkout HEAD is detached, so it no longer holds {current.branch}; "
+                             "source retirement is refused: request --source retain")
+        branch = () if detached else ("branch",)
+        for field in ("common", "path", "admin", *branch, "path_identity", "admin_identity", "common_identity"):
             if getattr(current, field) != getattr(observed, field):
                 raise ValueError(f"Checkout {field} drift")
         releases = dict(current.legacy_releases)

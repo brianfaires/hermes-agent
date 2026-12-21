@@ -412,7 +412,26 @@ def filesystem_identity(path: Path) -> tuple[int, int]:
     return stat.st_dev, stat.st_ino
 
 
-def observe_checkout(path: Path, owner: CheckoutOwner) -> Checkout:
+def head_branch(path: str | Path) -> str:
+    """The branch ref a checkout has checked out, or ``""`` when its HEAD is detached.
+
+    Any other ``symbolic-ref`` failure (no repository, unreadable HEAD) still raises.
+    """
+    result = _lifecycle_run(path, "symbolic-ref", "-q", "HEAD")
+    if result.returncode == 1:
+        return ""
+    if result.returncode:
+        raise OSError(f"git symbolic-ref failed ({result.returncode}): {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def observe_checkout(path: Path, owner: CheckoutOwner, *, allow_detached: bool = False) -> Checkout:
+    """What custody would record for *path* now.
+
+    A detached HEAD is refused unless *allow_detached*: adoption and respawn need the checkout
+    on a branch. Disposition and reconciliation pass it to keep judging a recorded checkout
+    whose HEAD was detached; the observation then has ``branch == ""``.
+    """
     if not path.is_absolute() or path.is_symlink():
         raise ValueError("Checkout must be an absolute non-symlink path")
     path = path.resolve(strict=True)
@@ -420,7 +439,9 @@ def observe_checkout(path: Path, owner: CheckoutOwner) -> Checkout:
     admin = Path(lifecycle_git(path, "rev-parse", "--absolute-git-dir").strip()).resolve()
     if admin.parent != common / "worktrees":
         raise ValueError("Only registered linked checkouts can be adopted")
-    branch = lifecycle_git(path, "symbolic-ref", "HEAD").strip()
+    branch = head_branch(path)
+    if not branch and not allow_detached:
+        raise OSError(f"Checkout {path} has a detached HEAD; it must be on a branch")
     tip = lifecycle_git(path, "rev-parse", "--verify", "HEAD^{commit}").strip()
     return Checkout(str(common), str(path), str(admin), branch, tip, owner,
                     f"{owner.db}#{owner.task_id}", filesystem_identity(path), filesystem_identity(admin),
