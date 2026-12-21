@@ -5,9 +5,25 @@ from __future__ import annotations
 import inspect
 from typing import Any, Callable
 
+from hermes_cli.plugins import get_plugin_commands, registered_plugin_command
+
 _KEYWORD_KINDS = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 # Named explicitly, never through ``**kwargs``: issuing it captures the whole conversation.
 SIDE_QUESTION_TOKEN = "side_question_token"
+
+
+def plugin_command_args(name: str, command: str, fallback: str) -> str:
+    """The arguments of plugin command *name* typed as *command*: for an ``argument_mode="text"``
+    command everything after the one separator following the command word, byte for byte
+    (whitespace, newlines, mentions, dashes); any other command gets *fallback*."""
+    registered = registered_plugin_command(name)
+    entry = get_plugin_commands().get(registered) if registered else None
+    if not entry or entry.get("argument_mode") != "text":
+        return fallback
+    text = command.lstrip().removeprefix("/")
+    head = text.split(maxsplit=1)[0] if text else ""
+    typed = head.lower().split("@", 1)[0]
+    return text[len(head) + 1:] if registered_plugin_command(typed) == registered else fallback
 
 
 def invoke_plugin_command(handler: Callable, raw_args: str, *, session_agent: Any = None, **context: Any) -> Any:
