@@ -391,6 +391,7 @@ discord:
   channel_prompts: {}             # Per-channel ephemeral system prompts
   dm_role_auth_guild: ""          # Optional trusted guild ID for role authorization in DMs
   voice_channel_inactivity_timeout_seconds: 300  # Set 0 to stay in VC until explicit /voice leave
+  voice_channel_inactivity_cycles: 3              # Silent intervals until leaving; a spoken check-in after each but the last
   voice_playback_timeout_seconds: 120             # Minimum playback watchdog; long clips get duration+padding
   allow_mentions:                 # What the bot is allowed to ping (safe defaults)
     everyone: false               # @everyone / @here pings (default: false)
@@ -909,7 +910,8 @@ discord:
 ```
 
 Notes:
-- Set `voice_channel_inactivity_timeout_seconds: 0` if you want the bot to remain in the voice channel until an explicit `/voice leave` or manual disconnect. The default preserves the historical 300-second idle auto-leave.
+- After `voice_channel_inactivity_timeout_seconds` of silence in the call the bot checks in out loud with a short line ("Still there?", "Anybody here?", "I feel ghosted."), never the same one twice in a row, and does it again after each further silent interval; it leaves after `voice_channel_inactivity_cycles` intervals (default 300 seconds and 3: check-ins at 5 and 10 minutes, leave at 15). Anyone speaking, or the bot replying, restarts the count; a check-in does not. A check-in is skipped, keeping the schedule, while the bot is already speaking or someone is talking, and it is never posted to the text channel. `voice_channel_inactivity_cycles: 1` leaves at the first interval with no check-in, as before. Under `/voice off` the bot neither checks in nor leaves.
+- Set `voice_channel_inactivity_timeout_seconds: 0` if you want the bot to remain in the voice channel until an explicit `/voice leave` or manual disconnect, with no check-ins.
 - `voice_playback_timeout_seconds` is a floor, not a hard cap for long TTS. Hermes probes the generated audio duration and waits for `duration + 30s` when that is longer than the configured floor.
 - The acknowledgement fires at most once per turn, only when the bot is in a voice channel and the mixer is active. It uses your configured TTS provider.
 - With the mixer active, short mid-turn commentary the agent writes while it works ("Checking the logs.") is also spoken in the call, on the same provider and voice; one line stands in for the generic acknowledgement. Lines play one at a time in the order written, never over other speech, and wait while someone in the call is talking. Lines not yet spoken are dropped when the reply starts or the turn is interrupted, and a line in progress stops on an interrupt. Commentary over 160 characters, and lines past six in one turn, stay text-only, as do all lines while Grok Voice owns the call. The text still posts to the chat as before. Set `progress_lines_enabled: false` to keep commentary text-only.
