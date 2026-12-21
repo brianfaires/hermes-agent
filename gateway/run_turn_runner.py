@@ -30,7 +30,7 @@ from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
 from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
 from gateway.turn_context import TurnContext
-from gateway.voice_progress import speak_interim_commentary
+from gateway.voice_progress import speak_interim_commentary, turn_sidecar_notes
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
 from terminal_backends.terminal_scope import bind_terminal_task
@@ -694,7 +694,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.session_surface import arm_surface_turn
         # auxiliary.voice_chat route (a voice note, or an admission committed as a voice turn) and
         # this turn's must-deliver notes; a managed worker arms its agent through the same helper.
-        arm_surface_turn(agent, runner._consume_pending_turn_sidecar_notes(ctx.session_key), voice_turn=ctx.voice_turn,
+        arm_surface_turn(agent, turn_sidecar_notes(ctx, runner, agent), voice_turn=ctx.voice_turn,
                          spoken_reply=runner._reply_will_be_spoken(ctx.source, "voice" if ctx.voice_turn else "text"))
         agent.background_review_callback, bg_release = self._make_bg_review_callbacks()
         # Register the release hook on the adapter so base.py's finally block fires it after the

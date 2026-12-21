@@ -905,6 +905,7 @@ discord:
       - "One moment."
       - "Checking on that now."
     progress_lines_enabled: true  # speak short mid-turn commentary ("Checking the logs.")
+    speech_gap_seconds: 1.0       # silence between consecutive spoken items, a cut one included; 0 = off
 ```
 
 Notes:
@@ -912,6 +913,9 @@ Notes:
 - `voice_playback_timeout_seconds` is a floor, not a hard cap for long TTS. Hermes probes the generated audio duration and waits for `duration + 30s` when that is longer than the configured floor.
 - The acknowledgement fires at most once per turn, only when the bot is in a voice channel and the mixer is active. It uses your configured TTS provider.
 - With the mixer active, short mid-turn commentary the agent writes while it works ("Checking the logs.") is also spoken in the call, on the same provider and voice; one line stands in for the generic acknowledgement. Lines play one at a time in the order written, never over other speech, and wait while someone in the call is talking. Lines not yet spoken are dropped when the reply starts or the turn is interrupted, and a line in progress stops on an interrupt. Commentary over 160 characters, and lines past six in one turn, stay text-only, as do all lines while Grok Voice owns the call. The text still posts to the chat as before. Set `progress_lines_enabled: false` to keep commentary text-only.
+- With the mixer active, consecutive spoken items (an acknowledgement, a progress line, the reply) are separated by at least `speech_gap_seconds` of silence, including after an item that was cut off. Speech that starts after a longer pause is not delayed, and Grok Voice keeps its own timing.
+- With the mixer active, the agent is told what the person in the call actually heard: each progress line, acknowledgement and spoken reply is reported as heard in full, cut off (with roughly how far it got), dropped before it was spoken, or text only. The report reaches the model once, on its next request for the same person in that call's chat (with the next tool result mid-turn, otherwise with the next message), as a labeled note apart from the conversation text; the chat display is unchanged. Unheard lines carry their text so the agent can relay what still matters.
+- Short slash commands in a spoken reply ("Say `/stop` to cut me off.") are read aloud as "slash stop". File paths, filenames, hashes and IDs stay silent.
 - With the mixer active, a spoken reply to voice input starts playing once its first sentence is synthesized instead of after the whole reply. The rest is synthesized a clip of a few sentences at a time on the same provider and voice, and the clips play back to back without gaps as one utterance (no event acknowledgement plays between them). A one-sentence reply is synthesized whole as before. This sends a few more TTS requests per reply for the same number of characters.
 - `ambient_path` accepts any file `ffmpeg` can decode; it's looped seamlessly. Leave it empty to use the built-in synthesised pad (no asset needed).
 - All settings live in `config.yaml` (not `.env`) — they're behavioral, not secrets.
