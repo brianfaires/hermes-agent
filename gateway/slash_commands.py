@@ -24,7 +24,7 @@ from agent.i18n import t
 from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, set_chat_mute
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.voice_call import play_voice_event_ack
 from gateway.session import AsyncSessionStore, is_single_principal_session
 from gateway.session_detached import chat_running_key
@@ -941,6 +941,8 @@ class GatewaySlashCommandsMixin(
             return await self._handle_voice_channel_join(event)
         if args == "leave":
             return await self._handle_voice_channel_leave(event)
+        if args == "repeat":
+            return await self._voice_repeat_last_reply(event)
         if args == "status":
             mode = self._voice_mode.get(voice_key, "off")
             label = t(f"gateway.voice.label_{mode}") if mode in ("off", "voice_only", "all") else mode
@@ -1465,10 +1467,15 @@ class GatewaySlashCommandsMixin(
         sender may answer the approvals this command selects (*choice* names its ``/approve`` or
         ``/deny`` for the chat's slash policy: the bare-word "always" lands here without dispatch's
         gate), else ``(session_key, reply, [])``.
-        A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so."""
-        from approval.gate import has_blocking_approval
+        A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so.
+        A spoken answer resolves nothing while several approvals wait: the speaker cannot see
+        which one "approve" or "deny" would hit, so they are told to answer in text."""
+        from approval.gate import has_blocking_approval, list_gateway_approval_authority
         session_key = self._session_key_for_source(event.source)
         if has_blocking_approval(session_key):
+            pending = len(list_gateway_approval_authority(session_key))
+            if event.message_type == MessageType.VOICE and pending > 1:
+                return session_key, t("gateway.voice.approval_ambiguous", count=pending), []
             from gateway.relay.admitted_authors import answer_admitted
             from gateway.approval_actor import answerable_request_ids, refusal_text
             from gateway.slash_access import policy_for_runner_source
