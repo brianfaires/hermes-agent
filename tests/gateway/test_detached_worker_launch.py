@@ -116,6 +116,20 @@ def test_scoped_worker_env_adds_only_the_bus_to_the_profile_env(system_service_g
 
 
 @pytest.mark.platforms('linux')
+def test_a_supervised_gateway_scopes_an_undetached_worker_too(system_service_gateway, monkeypatch):
+    """Its load (pytest, scripts/check, claude -p) must not be charged to the gateway's cgroup, where it
+    stalled the owner loop; it still ends with its gateway."""
+    monkeypatch.setattr(managed, '_worker_env', lambda authority: None)
+    argv, env, detachable = managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, None)
+    assert argv[0].endswith('systemd-run') and argv[-2:] == ['-m', 'agent.managed_worker']
+    assert env['DBUS_SESSION_BUS_ADDRESS'] == system_service_gateway.bus
+    assert detachable is False
+    rerun = managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, None)[0]
+    unit = argv[argv.index('--unit') + 1]
+    assert unit != rerun[rerun.index('--unit') + 1]  # a leftover of the first run may still hold its scope
+
+
+@pytest.mark.platforms('linux')
 def test_unscoped_worker_keeps_its_env(monkeypatch):
     """Without opt-in, or outside a supervised gateway (detachable by its own session), the env is ``_worker_env``'s."""
     monkeypatch.setattr(managed, '_worker_env', lambda authority: None)

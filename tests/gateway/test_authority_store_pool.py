@@ -171,7 +171,7 @@ def test_worker_persist_claims_verifies_and_writes_on_the_store_pool(monkeypatch
 
     store = _store(worker_executions=types.SimpleNamespace(persist_operation=record("persist", {"value": 1})))
     authority = types.SimpleNamespace(profile_id="p", epoch=7, retired=False, sessions={},
-                                      wake_after_worker=lambda session_id: None)
+                                      wake_after_worker=lambda session_id, owner=None: None)
     connection = types.SimpleNamespace(authority=authority, actor=types.SimpleNamespace(
         profile_id="p", subject="w", capabilities=frozenset({"worker:adopt"})))
     params = {"profile_id": "p", "session_id": "s", "execution_id": "e", "generation": 1, "pid": 4242,
@@ -192,6 +192,44 @@ def test_worker_persist_claims_verifies_and_writes_on_the_store_pool(monkeypatch
         store.executor.shutdown(wait=True)
     assert set(threads) == {"claim", "verify", "persist"}
     assert all(_on_store_pool(names) for names in threads.values()), threads
+
+
+def test_worker_finish_resolves_its_wake_owner_on_the_store_pool(monkeypatch):
+    """execution.finish wakes the parked FIFO; its logical-owner lookup reads state.db, so it must
+    not run on the owner loop either (2026-12-16/17 loop stalls under memory reclaim)."""
+    threads = {}
+    woken = []
+
+    def record(name, value=None):
+        def step(*args, **kwargs):
+            threads.setdefault(name, []).append(threading.current_thread().name)
+            return value
+        return step
+
+    store = _store(worker_executions=types.SimpleNamespace(persist_operation=record("persist", {"value": 1})))
+    authority = types.SimpleNamespace(profile_id="p", epoch=7, retired=False, sessions={},
+                                      logical_owner=record("owner", "root"),
+                                      wake_after_worker=lambda session_id, owner=None: woken.append((session_id, owner)))
+    connection = types.SimpleNamespace(authority=authority, actor=types.SimpleNamespace(
+        profile_id="p", subject="w", capabilities=frozenset({"worker:adopt"})))
+    params = {"profile_id": "p", "session_id": "s", "execution_id": "e", "generation": 1, "pid": 4242,
+              "birth": 1.0, "secret": "s" * 32, "epoch": 7, "sequence": 1, "operation": "execution.finish",
+              "payload": {}}
+    monkeypatch.setattr(session_worker, "authority_persistence", lambda authority: store)
+    monkeypatch.setattr(session_worker, "_claim", record("claim", "claim"))
+    monkeypatch.setattr(session_worker, "_verify", record("verify"))
+
+    async def scenario():
+        async with _saturated_default_pool():
+            return await asyncio.wait_for(
+                session_worker.worker_request(connection, "ref", params, operation="persist"), 10)
+
+    try:
+        assert asyncio.run(scenario()) == {"value": 1}
+    finally:
+        store.executor.shutdown(wait=True)
+    assert woken == [("s", "root")]
+    assert _on_store_pool(threads["owner"]), threads
 
 
 def test_claim_next_lists_and_claims_on_the_store_pool_while_default_is_saturated():

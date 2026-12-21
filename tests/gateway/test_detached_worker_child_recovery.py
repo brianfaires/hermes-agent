@@ -35,7 +35,7 @@ async def test_detached_child_continues_after_owner_recovery(tmp_path, worker_pr
             seed_session(db, sid, 'cli')
         epoch = db.runtime.begin_epoch(instance_id='owner')
         authority = SimpleNamespace(epoch=epoch, profile_id=str(tmp_path), persistence=db,
-                                    _require_admission_open=lambda: None, wake_after_worker=lambda sid: None,
+                                    _require_admission_open=lambda: None, wake_after_worker=lambda sid, owner=None: None,
                                     sessions={}, logical_owner=lambda sid: sid)
         actor = SimpleNamespace(subject='human', profile_id=str(tmp_path), capabilities={'worker:adopt'})
         connection = SimpleNamespace(authority=authority, actor=actor)
