@@ -293,6 +293,10 @@ they are stale; rerun the generator and commit after changing any source SVG.
 
 ### Run tests
 
+A coding agent (Claude Code, Codex) verifying its own change follows
+[Verifying a change from a coding agent](apps/docs/content/en/developer-guide/agent-verification.md):
+lint and focused tests, with each agent's sandbox quirks.
+
 Use the canonical runner on every host:
 
 ```bash
