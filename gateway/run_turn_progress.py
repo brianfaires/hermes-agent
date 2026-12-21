@@ -20,6 +20,7 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.turn_context import TurnContext
+from gateway.voice_progress import ack_context
 from hermes_cli.config import cfg_get
 from utils import is_truthy_value
 
@@ -1035,7 +1036,7 @@ class GatewayTurnProgressMixin:
             return
         try:
             self._schedule(
-                adapter.play_ack_in_voice(ctx._voice_ack_guild[0]), "voice ack scheduling error", loop=ctx._voice_ack_loop,
+                adapter.play_ack_in_voice(ctx._voice_ack_guild[0], **ack_context(ctx)), "voice ack scheduling error", loop=ctx._voice_ack_loop,
             )
         except Exception as err:
             logger.debug("voice ack schedule failed: %s", err)

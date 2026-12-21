@@ -30,6 +30,7 @@ from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
 from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
 from gateway.turn_context import TurnContext
+from gateway.voice_progress import speak_interim_commentary
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
 from terminal_backends.terminal_scope import bind_terminal_task
@@ -501,6 +502,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             nonlocal segment_has_deltas
             if not ctx._run_still_current():
                 return
+            speak_interim_commentary(self, text)  # in a mixed Discord call it is also spoken
             unseen = False
             if local_viewer_route and str(text or "").strip():
                 # Publish the in-process TUI's message.interim contract for both streamed and

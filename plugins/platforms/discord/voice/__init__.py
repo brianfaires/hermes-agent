@@ -4,6 +4,7 @@ Modules: ``receiver`` (``VoiceReceiver``: RTP capture, NaCl + DAVE decrypt, per-
 silence-delimited utterances, PCM to WAV); ``speaker`` (who an unmapped voice SSRC belongs to when
 Discord has not sent SPEAKING for it: the per-packet roster decision and how it folds into a buffer);
 ``streamed_reply`` (a call reply spoken clip by clip as it synthesizes, on one mixer speech stream);
+``progress_lines`` (the queue that speaks a turn's short mid-turn commentary in the call);
 ``delivery`` (the ledger of what the call actually heard of each spoken item, read by the next
 model request).
 """
