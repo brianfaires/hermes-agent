@@ -23,6 +23,7 @@ from pathlib import Path
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.inbound_reply_context import reply_pointer
+from gateway.new_session import run_prompted_new
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
@@ -964,6 +965,8 @@ class GatewayInboundMixin(
         # first: the person's command still ends that turn's wait for background work at once.
         from gateway.run_plugin_injection import person_input_joined_turn
         person_input_joined_turn(self, _quick_key)
+        if (prompted := await run_prompted_new(self, event)) is not None:
+            return prompted
         return await self._hm_confirm_destructive(
             event, "new", t("gateway.confirm.detail_new"),
             self._handle_reset_command,

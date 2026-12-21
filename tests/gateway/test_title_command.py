@@ -126,7 +126,7 @@ class TestHandleTitleCommand:
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# /new with title
+# /reset with title (/new <text> is a first prompt in messaging)
 # ---------------------------------------------------------------------------
 
 class TestResetCommandWithTitle:
@@ -134,7 +134,7 @@ class TestResetCommandWithTitle:
 
     @pytest.mark.asyncio
     async def test_reset_command_duplicate_title_surfaces_warning(self):
-        """/new <title> with an already-in-use title returns a warning in the reply."""
+        """/reset <title> with an already-in-use title returns a warning in the reply."""
         from datetime import datetime
 
         from gateway.session import SessionEntry, SessionSource, build_session_key
@@ -184,7 +184,7 @@ class TestResetCommandWithTitle:
         runner._is_user_authorized = lambda _source: True
         runner._format_session_info = lambda: ""
 
-        event = _make_event(text="/new Dup")
+        event = _make_event(text="/reset Dup")
         result = await runner._handle_reset_command(event)
 
         runner.persistence.aio.sessions.set_title.assert_called_once()
