@@ -18,6 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from hermes_cli.heap_page_in import page_in_heap
 logger = logging.getLogger(__name__)
 
 _DEFAULT_COOLDOWN_SECONDS = 60.0
@@ -253,8 +254,15 @@ def trim_memory_when_idle(*, reason: str) -> bool:
             _idle_collected_for, _agent_closed_since_idle_collect = quiet_since, False
     if not due or not _config_settings()[0]:
         return trim_memory(reason=reason, collect=False)
+    resident, swap_kib, page_in_ms = page_in_heap()
+    if not resident:
+        logger.info("idle full collection skipped: reason=%s quiet_s=%d swap_kib=%s page_in_ms=%.1f "
+                    "(heap did not stay resident; a collection would page it in with the GIL held)",
+                    reason, quiet_for, swap_kib, page_in_ms)
+        return trim_memory(reason=reason, collect=False)
     started = time.perf_counter()
     freed = gc.collect()
-    logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f",
-                reason, quiet_for, freed, (time.perf_counter() - started) * 1000)
+    logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d swap_kib=%s page_in_ms=%.1f "
+                "duration_ms=%.1f", reason, quiet_for, freed, swap_kib, page_in_ms,
+                (time.perf_counter() - started) * 1000)
     return trim_memory(force=True, reason=f"{reason} after idle collection", collect=False)
