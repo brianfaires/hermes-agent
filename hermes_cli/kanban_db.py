@@ -4146,12 +4146,12 @@ from hermes_cli.kanban_db_connect import (
     write_txn,
 )
 from hermes_cli.kanban_db_workspace import (
-    _cleanup_workspace,
     _is_managed_scratch_path,
     _managed_scratch_path_info,
     _scratch_workspace,
 )
 from hermes_cli.kanban_checkout import _record_checkout_transition
+from hermes_cli.kanban_lane_close import close_lane as _cleanup_workspace
 from hermes_cli.kanban_park import scheduled_park_matches
 from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
 from hermes_cli.kanban_db_dispatch import (

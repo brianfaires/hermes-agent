@@ -625,5 +625,11 @@
     "symbol": "_installed_git",
     "kind": "bare_which",
     "reason": "only asks whether the caller's bare git is on PATH; when it is not (Desktop on a Windows install whose only git is install.ps1's PM-staged copy) it defers to update_pause_record._git_executable, the updater's own resolution"
+  },
+  {
+    "path": "hermes_cli/kanban_lane_close.py",
+    "symbol": "_start_user_service",
+    "kind": "bare_which",
+    "reason": "Linux-only systemd-run lookup, like gateway/systemd_scope.py; when it is absent the lane-close pass falls back to the detached child, so no managed-runtime resolution is involved"
   }
 ]
