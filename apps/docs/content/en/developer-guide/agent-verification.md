@@ -69,8 +69,9 @@ To test hermes-extensions code, run its tests through this checkout's runner:
 ## 5. Isolated runtime smoke: not defined yet
 
 Which isolated runtime an agent should use to exercise behaviour no test reaches is still open.
-Until it is chosen, verify with tests, and don't start Hermes, a gateway or a staging runtime to
-check a change.
+On the fork's maintainer host, the proposed design is a lean staging copy of Hermes
+(`~/Documents/Hermes/staging-lean-copy-plan-2026-12-20.md`), not yet approved. Until one is
+chosen, verify with tests, and don't start Hermes, a gateway or a staging runtime to check a change.
 
 ## Never
 
