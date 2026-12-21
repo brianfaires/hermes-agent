@@ -82,6 +82,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     An early result returns with nothing admitted; ``prepared`` rides the journal record, outside
     params. ``booked``: the result a finished ledger identity already booked; such an identity is
     only observed (its existing admission) and never submitted again."""
+    from cron.gateway_connect_retry import connect_with_retry
     from gateway.session_cron import owner_for_home, operation
     from hermes_cli.gateway_client import connect_gateway
     from hermes_constants import get_hermes_home
@@ -101,6 +102,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         if record['params'] != params:
             raise CronExecutionUnknown('cron admission identity conflict')
     attempted = journal.exists()
+    gated = False  # a gate script ran here: a retried connect would run it again
     owner = owner_for_home(get_hermes_home())
 
     def write_journal():
@@ -176,6 +178,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
+        nonlocal gated
         async with connect_gateway() as client:
             async def call(op, data):
                 return await client.rpc('cron.' + op, **data)
@@ -191,6 +194,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 finally:
                     marker.unlink(missing_ok=True)
                 if probe.get('status') == 'missing' and probe.get('consumes_prepared') == nonce:
+                    gated = True
                     early = gate(await asyncio.to_thread(pregate))
                     if early is not None:
                         return tuple(early)
@@ -211,7 +215,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                     return tuple(early)
             return asyncio.run_coroutine_threadsafe(
                 observe(lambda op, data: operation(authority, op, data)), loop).result()
-        return asyncio.run(remote())
+        return asyncio.run(connect_with_retry(remote, committed=lambda: attempted or gated,
+                                              job_id=job['id'], cancel_event=cancel_event))
     except Exception as exc:
         if attempted:
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc
