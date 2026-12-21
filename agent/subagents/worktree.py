@@ -31,8 +31,15 @@ def _run_git(args, cwd: str, timeout: int = _GIT_TIMEOUT, env=None, git: str = "
     :func:`noninteractive_git_env` (GHSA-7x36-8jrh-v4pw): this runs unattended against whatever
     repo the parent sits in and ``worktree add`` runs hooks, so a malicious ``.git/config`` must
     not execute.
+
+    Fork: a ``worktree remove``/``unlock``/``prune`` or branch delete goes through the checkout
+    custody guard (W1) like every other cleaner, so a lifecycle-held checkout or branch is kept.
     """
-    return run_git(harden_git_argv(args), cwd=cwd, env=env or noninteractive_git_env(), timeout=timeout, git=git)
+    from hermes_cli.worktree_custody import legacy_mutation_guard
+    with legacy_mutation_guard(cwd, args) as why:
+        if why:
+            return subprocess.CompletedProcess(["git", *args], 1, "", why)
+        return run_git(harden_git_argv(args), cwd=cwd, env=env or noninteractive_git_env(), timeout=timeout, git=git)
 
 
 def local_backend_active() -> bool:

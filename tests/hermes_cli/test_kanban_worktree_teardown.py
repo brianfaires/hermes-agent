@@ -41,6 +41,12 @@ def _git(*args: str, cwd: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _upstream_removal(monkeypatch):
+    """The fork retains every checkout (test_kanban_checkout_retention.py)."""
+    monkeypatch.setattr(kbw, "retains_checkout", lambda *_a: False)
+
+
 @pytest.fixture
 def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / ".hermes"
