@@ -2,7 +2,9 @@
 
 Modules: ``receiver`` (``VoiceReceiver``: RTP capture, NaCl + DAVE decrypt, per-SSRC Opus decode,
 silence-delimited utterances, PCM to WAV); ``speaker`` (who an unmapped voice SSRC belongs to when
-Discord has not sent SPEAKING for it: the per-packet roster decision and how it folds into a buffer).
+Discord has not sent SPEAKING for it: the per-packet roster decision and how it folds into a buffer);
+``delivery`` (the ledger of what the call actually heard of each spoken item, read by the next
+model request).
 """
 
 from plugins.platforms.discord.voice.receiver import VoiceReceiver

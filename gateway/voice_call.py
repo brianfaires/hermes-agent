@@ -1,0 +1,186 @@
+"""Fork-owned half of a gateway voice call: spoken event acknowledgements, plugin-join adoption, the
+STT profile scope, the transcript echo and ``/voice repeat``. ``gateway/run_voice.py`` composes
+:class:`GatewayVoiceCallMixin`; ``gateway.run`` internals are imported inside bodies (import cycle)."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+from gateway.config import Platform
+from gateway.session import SessionSource
+
+logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
+
+# Startup publishes an adapter only after every primary platform's connect settles
+# (``_start_aggregate_connect_results``), so a join ack fired from inside connect() waits this long for it.
+_JOIN_ACK_PUBLISH_WAIT_SECONDS = 180.0
+
+_event_ack_tasks: set[asyncio.Task] = set()
+_captured_event_acks: ContextVar[list | None] = ContextVar("captured_voice_event_acks", default=None)
+_transcript_echo_tasks: set[asyncio.Task] = set()
+
+
+async def _send_transcript_echo(channel, text: str) -> None:
+    """Post a voice transcript echo; best effort, as the inline send was."""
+    try:
+        await channel.send(text)
+    except Exception:  # the turn already started; a lost echo only costs the channel its transcript line
+        logger.debug("voice transcript echo failed", exc_info=True)
+
+
+def _track_echo(task: asyncio.Task) -> None:
+    """Hold a strong reference until the background echo finishes (the loop keeps only weak ones)."""
+    _transcript_echo_tasks.add(task)
+    task.add_done_callback(_transcript_echo_tasks.discard)
+
+
+def play_voice_event_ack(runner, source: SessionSource, event: str, *,
+                         user_turn_count: int | None = None, model: str = "") -> asyncio.Task:
+    """Speak a voice event acknowledgement (``cancellation``, ``model_switch``, ``session_resume``,
+    ``join``, ...) on *source*'s bound Discord call, in the background so a command reply never
+    waits on TTS. The one hook every event site calls; the adapter owns the phrase catalog."""
+    task = asyncio.get_running_loop().create_task(
+        _speak_voice_event_ack(runner, source, event, user_turn_count=user_turn_count, model=model))
+    _event_ack_tasks.add(task)
+    task.add_done_callback(_event_ack_tasks.discard)
+    if (captured := _captured_event_acks.get()) is not None:
+        captured.append(task)
+    return task
+
+
+@contextmanager
+def capture_voice_event_acks():
+    """Collect the event-ack tasks scheduled inside the block (same task), so a command can hand
+    them to its reply (:class:`gateway.voice_reply.VoiceAckReply`)."""
+    tasks: list[asyncio.Task] = []
+    token = _captured_event_acks.set(tasks)
+    try:
+        yield tasks
+    finally:
+        _captured_event_acks.reset(token)
+
+
+def _ack_skipped(report: bool, event: str, reason: str, *args) -> bool:
+    """Log why an event acknowledgement did not play: WARNING when the caller asked for one (a voice
+    join must never be silently mute), DEBUG for routine events such as a model switch with no call."""
+    logger.log(logging.WARNING if report else logging.DEBUG,
+               "Voice %s acknowledgement skipped: " + reason, event, *args)
+    return False
+
+
+async def _speak_voice_event_ack(runner, source: SessionSource, event: str, *,
+                                 user_turn_count: int | None = None, model: str = "",
+                                 report_skips: bool = False) -> bool:
+    """Best-effort speech only on the source's existing, enabled voice binding, by the bot that
+    answers it (a multiplexed secondary's call lives on its own adapter), in its profile scope."""
+    if source.platform != Platform.DISCORD or source.profile_route_rejected:
+        return _ack_skipped(report_skips, event, "source is not an admitted Discord route (chat=%s)",
+                            source.chat_id)
+    try:
+        guild_id = runner._voice_ack_guild_for(source)
+        if type(guild_id) is not int:
+            return _ack_skipped(report_skips, event, "no active voice call is bound to chat %s",
+                                source.chat_id)
+        adapter = runner._delivery_adapter_for(source)
+        speak = getattr(adapter, "play_voice_event_ack", None)
+        if not callable(speak):
+            return _ack_skipped(report_skips, event, "the delivery adapter cannot speak event acks")
+        if str(source.chat_id) in getattr(adapter, "_auto_tts_disabled_chats", set()):
+            return _ack_skipped(report_skips, event, "voice mode is off for chat %s", source.chat_id)
+        # Grok Voice owns a live session's speaker, as it does for the tool-call ack (run_turn_progress).
+        session_for = getattr(adapter, "voice_realtime_session", None)
+        if callable(session_for) and session_for(guild_id) is not None:
+            return _ack_skipped(report_skips, event, "Grok Voice speaks for the call in guild %s", guild_id)
+        async with runner._async_profile_scope_for_source(source):
+            if adapter._voice_text_channels.get(guild_id) != int(source.chat_id):
+                return _ack_skipped(report_skips, event, "the voice binding of guild %s moved off chat %s",
+                                    guild_id, source.chat_id)
+            # Only a reporting caller passes the flag, so older adapters keep their signature.
+            extra = {"report_skips": True} if report_skips else {}
+            played = await speak(guild_id, event, user_turn_count=user_turn_count, model=model, **extra)
+            if played is not True:
+                return _ack_skipped(report_skips, event, "the adapter did not play it (guild=%s)", guild_id)
+            return True
+    except Exception:
+        logger.log(logging.WARNING if report_skips else logging.DEBUG,
+                   "Voice %s acknowledgement failed", event, exc_info=True)
+        return False
+
+
+class GatewayVoiceCallMixin:
+    async def _acknowledge_voice_join(self, adapter, guild_id: int, source: dict, *, restarted: bool) -> bool:
+        """Adopt a successful native plugin join (with the binding it actually admitted) as a voice
+        session, exactly as ``/voice join`` would, then speak its acknowledgement.
+
+        The plugin join only connects and binds; without the session state the bound chat keeps any
+        persisted ``/voice off`` (every ``/voice leave`` and inactivity timeout writes one), which
+        silently muted spoken replies to the call. Every skip logs a WARNING."""
+        origin = SessionSource.from_dict(source)
+        event = "restart_join" if restarted else "join"
+        if not await self._await_delivery_adapter(adapter, origin):
+            return _ack_skipped(True, event, "the joining adapter does not deliver for chat %s (guild=%s)",
+                                origin.chat_id, guild_id)
+        if self._voice_ack_guild_for(origin) != guild_id:
+            return _ack_skipped(True, event, "chat %s is not bound to an active voice call in guild %s",
+                                origin.chat_id, guild_id)
+        self._wire_voice_session(adapter, origin)
+        self._apply_voice_mode(adapter, self._voice_key_for_source(origin), origin.chat_id, "all")
+        return await self._speak_voice_join_ack(origin, guild_id, event)
+
+    async def _await_delivery_adapter(self, adapter, origin: SessionSource) -> bool:
+        """True once *adapter* is the bot that delivers for *origin*.
+
+        A startup autojoin fires from the adapter's ready event inside ``connect()``, before the
+        runner publishes the adapter (``_publish_primary_adapter``), so nothing delivers for the chat
+        yet and the restart greeting was skipped. Wait (bounded) for publication; a different bot
+        delivering fails at once."""
+        deadline = time.monotonic() + _JOIN_ACK_PUBLISH_WAIT_SECONDS
+        while (current := self._delivery_adapter_for(origin)) is not adapter:
+            if current is not None or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.25)
+        return True
+
+    async def _speak_voice_join_ack(self, origin: SessionSource, guild_id: int, event: str) -> bool:
+        """Speak the join phrase (*event*, or ``busy`` mid-turn) on the adopted call; every skip warns."""
+        return await _speak_voice_event_ack(self, origin, self._voice_join_event(origin, event), report_skips=True)
+
+    def _voice_join_event(self, source: SessionSource, event: str) -> str:
+        """Joining while the bound session is mid-turn speaks ``busy`` instead of *event*."""
+        running, key_for = getattr(self, "_is_session_running", None), getattr(self, "_session_key_for_source", None)
+        return "busy" if running and key_for and running(key_for(source)) else event
+
+    def _wire_voice_session(self, adapter, source: SessionSource) -> None:
+        """Runner callbacks a voice call needs, shared by ``/voice join`` and plugin joins: transcript
+        routing (``/voice leave`` clears it), disconnect cleanup back to ``off``, and the live mode the
+        inactivity timer reads so it doesn't disconnect a deliberately text-only (/voice off) session."""
+        self._bind_voice_input_callback(adapter)
+        voice_profile = self._adapter_profile_for_source(source)
+        if hasattr(adapter, "_on_voice_disconnect"):
+            adapter._on_voice_disconnect = functools.partial(
+                self._handle_voice_timeout_cleanup, adapter=adapter, source=source)
+        if hasattr(adapter, "_voice_mode_getter"):
+            adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
+                self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")
+
+    def _voice_capture_scope(self, adapter):
+        """``async with`` scope for STT on *adapter*'s voice receive path: its OWNER profile's.
+
+        The listen loop runs outside any turn, and a plugin listener or timer task can spawn it from a
+        context with no profile scope, so under multiplexing an unscoped ``get_secret`` in the STT
+        provider fails closed and every utterance is dropped. The bot that captured the audio is the
+        one whose STT config and credentials apply, as its voice config already is
+        (``_owner_voice_config``). A secondary whose profile no longer resolves binds nothing: its
+        reads keep failing closed rather than borrowing the launch profile's."""
+        from gateway.run import _async_profile_runtime_scope
+        # Static helpers called on their class: this mixin is also used without the adapter mixin.
+        from gateway.run_adapters import GatewayAdapterLifecycleMixin as lifecycle
+        owner = getattr(adapter, "_owner_profile", None)
+        home = lifecycle._routed_profile_home(owner) if isinstance(owner, str) and owner else None
+        return lifecycle._async_scope_or_null(_async_profile_runtime_scope, home)
+

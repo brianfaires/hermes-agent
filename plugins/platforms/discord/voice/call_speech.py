@@ -1,0 +1,135 @@
+"""What a Hermes voice call can say, on the Discord adapter: event acknowledgements
+and the ledger of what the call heard.
+
+Fork-owned mixin of ``DiscordAdapter``; the pieces live in the sibling modules it calls. The adapter
+module can be loaded under two names (``plugins.`` and ``hermes_plugins.``), so nothing here imports it
+back: the mixer module and the logger come from the adapter itself (``_mixer_module``, ``_voice_log``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import tempfile
+from typing import TYPE_CHECKING, Any, Callable, Optional
+
+from agent.i18n import t
+from plugins.platforms.discord.voice import delivery as voice_delivery
+from plugins.platforms.discord.voice_acknowledgements import select_phrase
+
+
+class DiscordCallSpeechMixin:
+    if TYPE_CHECKING:  # the adapter's
+        _voice_mixers: dict[int, Any]
+        _voice_text_channels: dict[int, int]
+        _voice_fx_cfg: dict[str, Any]
+        is_in_voice_channel: Callable[[int], bool]
+        _mixer_module: Callable[[], Any]
+        _voice_log: logging.Logger
+        _speak_on_mixer: Callable[..., Any]
+        _playback_timeout_for_audio: Callable[[str], Any]
+        _reset_voice_timeout: Callable[[int], None]
+
+
+    async def _text_to_speech(self, phrase: str, audio_path: str) -> dict[str, Any]:
+        from tools.tts_tool import text_to_speech_tool
+        return json.loads(await asyncio.to_thread(text_to_speech_tool, text=phrase, output_path=audio_path))
+
+    def _record_clip_delivery(self, guild_id: int, kind: str, text: str, clip: Any, speaker) -> None:
+        """How much of a played clip the call heard, for the person it answered (``voice/delivery.py``;
+        an event ack or audio outside a turn's reply answers nobody)."""
+        if clip is not None and speaker is not None:
+            voice_delivery.record_spoken(self, guild_id, kind, text, *clip.delivery(),
+                                         reason="stopped or interrupted", speaker=speaker)
+
+    def record_voice_delivery(self, guild_id: int, kind: str, status: str, text: str = "", *,
+                              speaker=None, **detail) -> None:
+        """Note what the call heard of one spoken item (``voice/delivery.py``), for the call's bound
+        text channel and the person it answered."""
+        voice_delivery.record(self, guild_id, kind, status, text, speaker=speaker, **detail)
+
+    def take_voice_delivery_notice(self, guild_id: Optional[int], chat_id, speaker=None) -> Optional[str]:
+        """This chat's and speaker's pending delivery notice on the call, once (safe from the agent
+        thread)."""
+        return voice_delivery.ledger_for(self).take(guild_id, chat_id, speaker)
+
+    def voice_reply_speaker(self, source: Any):
+        """Context for playing a reply to ``source``: its delivery outcome is kept for that person."""
+        return voice_delivery.reply_speaker(getattr(source, "user_id", None))
+
+    async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
+                                event: str = "tool_call", user_turn_count: int | None = None, model: str = "",
+                                report_skips: bool = False, speaker=None) -> bool:
+        """Speak a short ack over the ambient bed: the first tool call of a turn, or a catalog *event*
+        (``voice_acknowledgements``); no-op without mixer/acks. ``report_skips`` logs every reason it
+        did not play at WARNING (voice joins); otherwise DEBUG. ``speaker`` is the person whose turn
+        it acknowledges: what the call heard of it goes to their delivery ledger (event acks have
+        none and are not kept)."""
+        level = logging.WARNING if report_skips else logging.DEBUG
+
+        def skip(reason: str, *args) -> bool:
+            self._voice_log.log(level, "Voice %s ack not played (guild=%s): " + reason, event, guild_id, *args)
+            return False
+
+        if not self._voice_fx_cfg.get("ack_enabled"):
+            return skip("discord.voice_fx.ack_enabled is off")
+        mixer = self._voice_mixers.get(guild_id)
+        if mixer is None:
+            return skip("no voice mixer is installed")
+        if phrase is None:
+            phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count,
+                                   [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)], model=model)
+            if phrase is None:
+                return skip("no phrase is configured or enabled for this event")
+        # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
+        if event != "tool_call" and mixer.speech_active:
+            return skip("speech is already playing")
+        binding = self._voice_text_channels.get(guild_id)
+        import uuid as _uuid
+        audio_path = os.path.join(
+            tempfile.gettempdir(), "hermes_voice", f"ack_{_uuid.uuid4().hex[:12]}.mp3",
+        )
+        os.makedirs(os.path.dirname(audio_path), exist_ok=True)
+        try:
+            result = await self._text_to_speech(phrase, audio_path)
+            actual = result.get("file_path", audio_path)
+            if not result.get("success") or not os.path.isfile(actual):  # health: allow ASYNC240 -- moved as it was: another await here would reorder the ack
+                return skip("text-to-speech failed: %s", result.get("error") or "no audio file")
+            decode_to_pcm = self._mixer_module().decode_to_pcm
+            pcm = await asyncio.to_thread(decode_to_pcm, actual)
+            if not pcm:
+                return skip("the synthesized audio did not decode")
+            if self._voice_mixers.get(guild_id) is not mixer or self._voice_text_channels.get(guild_id) != binding:
+                return skip("the voice call changed during synthesis")
+            if event != "tool_call" and mixer.speech_active:
+                return skip("speech started during synthesis")
+            clip = await self._speak_on_mixer(guild_id, mixer, pcm, await self._playback_timeout_for_audio(actual))
+            self._record_clip_delivery(guild_id, voice_delivery.ACK, phrase, clip, speaker)
+            self._reset_voice_timeout(guild_id)
+            return True
+        except Exception:  # health: allow BLE001 -- moved as it was: any failure to speak an ack is logged and never ends the turn
+            self._voice_log.log(level, "Voice %s ack failed (guild=%s)", event, guild_id, exc_info=True)
+            return False
+        finally:
+            for p in {audio_path, locals().get("actual")}:
+                if p and os.path.isfile(p):  # health: allow ASYNC240 -- moved as it was; also runs while the ack is cancelled
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+
+    async def acknowledge_voice_join(self, guild_id: int, *, source: dict, restarted: bool = False) -> bool:
+        """Hand a successful plugin join, with the binding it admitted, to the gateway runner."""
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            self._voice_log.warning("Voice join ack not played (guild=%s): no gateway runner is attached", guild_id)
+            return False
+        return await runner._acknowledge_voice_join(self, guild_id, source, restarted=restarted)
+
+    async def play_voice_event_ack(self, guild_id: int, event: str, *, user_turn_count: int | None = None,
+                                   model: str = "", report_skips: bool = False) -> bool:
+        """Speak a catalog event through the current mixer; the caller binds the owning profile scope."""
+        return await self.play_ack_in_voice(guild_id, event=event, user_turn_count=user_turn_count, model=model,
+                                            report_skips=report_skips)
