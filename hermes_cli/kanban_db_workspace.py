@@ -21,7 +21,8 @@ import json
 from dataclasses import asdict, replace
 
 from hermes_cli.worktree_registry import (
-    SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation, lifecycle_git,
+    SHIPPED_DEFAULT_REASON, Checkout, CheckoutOwner, checkout_records, explicit_preservation, filesystem_identity,
+    lifecycle_git, _lifecycle_run,
     lifecycle_common, lifecycle_lock, observe_checkout, save_checkout_records, protect_checkout_registration,
     legacy_hold_fingerprint, source_landed, unrecoverable_content,
 )
@@ -1077,6 +1078,46 @@ def _record_checkout_transition(conn: sqlite3.Connection, task_id: str, transiti
     )
 
 
+def _reattach_detached_checkout(record: Checkout) -> dict | None:
+    """Put a recorded checkout whose HEAD a worker detached back on its custody branch.
+
+    Workers have run ``git checkout --detach`` in their dispatcher worktree to free the branch
+    for a second checkout; the next respawn then died on ``symbolic-ref HEAD``. Only the exact
+    recorded checkout is touched, and never so that work moves or is lost: a missing branch is
+    recreated at HEAD, an existing one is switched to when it points at HEAD or the tree has no
+    tracked changes. A branch checked out in another worktree stays refused (git's own check):
+    two checkouts must never share one branch. Returns the repair made, or None when HEAD is
+    already on a branch.
+    """
+    path = Path(record.path)
+    probe = _lifecycle_run(path, "symbolic-ref", "-q", "HEAD")
+    if probe.returncode != 1:  # attached (0), or an error observe_checkout reports as before
+        return None
+    branch = record.branch.removeprefix("refs/heads/")
+    with lifecycle_lock(Path(record.common)):
+        admin = Path(lifecycle_git(path, "rev-parse", "--absolute-git-dir").strip())
+        if (filesystem_identity(path) != record.path_identity or str(admin.resolve()) != record.admin
+                or filesystem_identity(admin) != record.admin_identity):
+            raise ValueError("Recorded checkout identity drift; refusing to re-attach its HEAD")
+        head = lifecycle_git(path, "rev-parse", "--verify", "HEAD^{commit}").strip()
+        tip = _lifecycle_run(path, "rev-parse", "--verify", "-q", record.branch + "^{commit}")
+        if tip.returncode:
+            args, how = ("switch", "--no-track", "-c", branch), "recreated at HEAD"
+        elif tip.stdout.strip() == head:
+            args, how = ("switch", branch), "re-attached at HEAD"
+        elif not lifecycle_git(path, "status", "--porcelain", "--untracked-files=no").strip():
+            args, how = ("switch", branch), "switched to the branch tip"
+        else:
+            raise ValueError(
+                f"Checkout {path} has a detached HEAD {head[:12]} with uncommitted changes and "
+                f"{branch} points elsewhere; commit or stash them, then `git switch {branch}` there")
+        result = _lifecycle_run(path, *args)
+        if result.returncode:
+            raise ValueError(f"Checkout {path} has a detached HEAD and could not return to "
+                             f"{branch}: {result.stderr.strip()}")
+    return {"path": record.path, "branch": record.branch, "detached_head": head, "repair": how}
+
+
 def resolve_task_checkout(conn: sqlite3.Connection, task: Task, *, board: str | None = None
                           ) -> tuple[Path, str]:
     """Native materialization captures custody before a dispatcher can launch its worker."""
@@ -1085,6 +1126,10 @@ def resolve_task_checkout(conn: sqlite3.Connection, task: Task, *, board: str | 
         owner = _checkout_owner(conn, task.id)
         if owner != record.owner and owner not in record.holders:
             raise ValueError("Checkout was transferred; this task no longer owns it")
+        if record.state == "ready" and (repair := _reattach_detached_checkout(record)):
+            _kb._log.warning("Task %s checkout %s: detached HEAD %s", task.id, record.path, repair["repair"])
+            with _kb.write_txn(conn):
+                _kb._append_event(conn, task.id, "checkout_reattached", repair, run_id=task.current_run_id)
         actual = observe_checkout(Path(record.path), owner)
         if (record.state != "ready" or actual.branch != record.branch
                 or actual.path_identity != record.path_identity or actual.admin_identity != record.admin_identity
