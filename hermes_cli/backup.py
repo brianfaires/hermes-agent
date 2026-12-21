@@ -1351,28 +1351,32 @@ def _create_quick_snapshot_locked(
     # Auto-prune. Defaults preserve historical manual /snapshot behavior; callers
     # with known high-churn safety snapshots (for example pre-update) can pass a
     # smaller keep value so large state.db copies do not accumulate indefinitely.
-    # #68805 review: skip pruning when a present DB failed to capture OR was
-    # skipped for size — either way the snapshot is incomplete and the older
-    # snapshot may contain the only recoverable database.
-    incomplete = failed_dbs or oversized_skipped
-    if not incomplete:
-        _prune_quick_snapshots(root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep)
-    else:
-        if oversized_skipped:
-            print(
-                "  ⚠ Skipping snapshot prune: DB file(s) skipped for size: "
-                + ", ".join(oversized_skipped)
-            )
-            logger.warning(
-                "Quick snapshot skipped oversized DB file(s): %s",
-                ", ".join(oversized_skipped),
-            )
+    # #68805 review: a DB that failed to capture or was skipped for size makes
+    # this snapshot incomplete, and an older snapshot may hold the only
+    # recoverable copy. Keep the newest older snapshot that actually holds each
+    # missing DB; still rotate the rest. Suppressing the whole prune let every
+    # update add a generation forever once state.db outgrew the size cap, even
+    # when no older snapshot held state.db either.
+    missing_dbs = [*failed_dbs, *oversized_skipped]
+    protected = _newest_snapshots_holding(root, missing_dbs, exclude=snap_id)
+    if oversized_skipped:
         logger.warning(
-            "Skipping snapshot prune because %d DB(s) failed to capture "
-            "and/or %d were oversized — preserving older snapshots as "
-            "recovery source",
-            len(failed_dbs), len(oversized_skipped),
+            "Quick snapshot skipped oversized DB file(s): %s",
+            ", ".join(oversized_skipped),
         )
+    if protected:
+        print(
+            "  ⚠ Keeping older snapshot(s) as the last copy of DB file(s) missing "
+            "from this one: " + ", ".join(sorted(protected))
+        )
+        logger.warning(
+            "Snapshot prune keeping %s: newest older copy of DB(s) missing "
+            "from %s (%s)",
+            ", ".join(sorted(protected)), snap_id, ", ".join(missing_dbs),
+        )
+    _prune_quick_snapshots(
+        root, keep=_QUICK_DEFAULT_KEEP if keep is None else keep, protect=protected | {snap_id}
+    )
 
     logger.info(
         "quick snapshot phase=copy status=complete id=%s files=%d bytes=%d",
@@ -1861,12 +1865,11 @@ def restore_cron_jobs_all_profiles(
     return restored
 
 
-def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:
-    """Remove oldest quick snapshots beyond the keep limit. Returns count deleted."""
+def _published_snapshot_dirs(root: Path) -> list[Path]:
+    """Published quick-snapshot dirs under ``root``, newest first."""
     if not root.exists():
-        return 0
-
-    dirs = sorted(
+        return []
+    return sorted(
         (
             d
             for d in root.iterdir()
@@ -1876,8 +1879,33 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:
         reverse=True,
     )
 
+
+def _newest_snapshots_holding(root: Path, rels: list[str], exclude: str) -> set[str]:
+    """Names of the newest snapshot (other than ``exclude``) holding each of ``rels`` on disk."""
+    protected: set[str] = set()
+    if not rels:
+        return protected
+    snapshots = [d for d in _published_snapshot_dirs(root) if d.name != exclude]
+    for rel in rels:
+        for d in snapshots:
+            if (d / rel).is_file():
+                protected.add(d.name)
+                break
+    return protected
+
+
+def _prune_quick_snapshots(
+    root: Path, keep: int = _QUICK_DEFAULT_KEEP, protect: frozenset[str] | set[str] = frozenset()
+) -> int:
+    """Remove oldest quick snapshots beyond the keep limit, sparing names in ``protect``.
+
+    Returns count deleted."""
+    dirs = _published_snapshot_dirs(root)
+
     deleted = 0
     for d in dirs[keep:]:
+        if d.name in protect:
+            continue
         try:
             shutil.rmtree(d)
             deleted += 1
