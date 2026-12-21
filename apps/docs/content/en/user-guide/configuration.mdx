@@ -2332,12 +2332,13 @@ A custom `base_url` (`http://localhost:11434/v1`, a vLLM, SGLang or router endpo
 
 **Resolution priority:**
 
-1. Session-scoped `/reasoning --session` override (gateway only)
+1. Session-scoped `/reasoning --session` override (gateway only), or a cron job's / Kanban card's own `reasoning_effort`
 2. Per-model override from `agent.reasoning_overrides` (spelling-tolerant)
-3. Global `agent.reasoning_effort`
-4. Provider default
+3. For cron jobs and Kanban workers, `platform_agent_overrides.<cron|kanban>.reasoning_effort` (see [Cron and Kanban workers](#cron-and-kanban-workers-platform_agent_overrides))
+4. Global `agent.reasoning_effort`
+5. Provider default
 
-The override applies automatically everywhere: CLI startup, `hermes -p` one-shots, messaging gateway, Desktop/TUI, ACP sessions, cron jobs, `/model` mid-session switches (including a switch issued before the first message), session resume (`--resume`, `/resume`), `/new`, and fallback model activation.
+The override applies automatically everywhere: CLI startup, `hermes -p` one-shots, messaging gateway, Desktop/TUI, ACP sessions, cron jobs, `/model` mid-session switches (including a switch issued before the first message), session resume (`--resume`, `/resume`), `/new`, and fallback model activation. A fallback model re-resolves its effort from the profile's `agent.*` settings, so a cron job's, a Kanban card's or a `platform_agent_overrides` effort does not carry over to it.
 
 ## Fast Mode
 
@@ -2381,6 +2382,22 @@ providers:
 ```
 
 Differences from `agent.service_tier`: the tier is always on for that provider (no `auto`/`cold` window), `/fast` does not toggle it, and Hermes does not validate the value — the gateway decides what it accepts and what it bills.
+
+### Cron and Kanban workers (`platform_agent_overrides`)
+
+Automated sessions can run with their own fast mode and reasoning effort. Each row of `platform_agent_overrides` is keyed by a session type and replaces `agent.service_tier` and/or `agent.reasoning_effort` for that type:
+
+```yaml
+platform_agent_overrides:
+  cron:   {service_tier: normal}                          # shipped default
+  kanban: {service_tier: normal, reasoning_effort: medium} # shipped default is service_tier: normal only
+```
+
+- **Session types:** `cron` (scheduled job runs) and `kanban` (Kanban workers). Interactive chat (CLI, TUI, Desktop, ACP and every messaging platform) always uses `agent.*` directly.
+- **Keys:** only `service_tier` and `reasoning_effort`, with the same values `agent.service_tier` and `agent.reasoning_effort` accept. A row overrides only the keys it sets; the rest come from `agent.*`.
+- **Defaults:** `cron` and `kanban` both ship with `service_tier: normal`, so turning fast mode on for chat does not make automated sessions pay for it. **Kanban workers no longer inherit a profile's fast mode**: set `platform_agent_overrides.kanban.service_tier: fast` to opt them in (likewise `cron`). Your row is layered over the shipped one per key, so `kanban: {reasoning_effort: low}` keeps the `normal` speed default.
+- **Precedence:** an explicit pick still wins (a cron job's own `reasoning_effort`, a Kanban card's reasoning effort, a session `/fast` or `/reasoning`), and a matching `agent.reasoning_overrides` entry still beats the row's `reasoning_effort`.
+- **Validation:** an unsupported session type, any other key, a row that is not a mapping, or a value that does not parse is ignored at runtime (that key falls back to the shipped row's value, else to `agent.<key>`) and reported as a warning by `hermes config check` and `hermes doctor`.
 
 ## Tool-Use Enforcement
 

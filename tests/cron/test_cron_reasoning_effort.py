@@ -194,3 +194,110 @@ class TestCronjobToolReasoningEffort:
         )
         assert out["success"] is True
         assert load_jobs()[0].get("reasoning_effort") is None
+
+
+class TestCronSessionTypeOverrides:
+    """``platform_agent_overrides.cron``: a fire runs normal speed by default even when the profile
+    runs fast; its row sets tier and effort under a per-job pin (cron/scheduler.py)."""
+
+    ROUTE = {"provider": "openai", "base_url": "https://api.openai.com/v1", "api_mode": "chat_completions"}
+
+    def _agent_kwargs(self, cfg, runtime=None, job=None):
+        return self._build(cfg, runtime, job)[0]
+
+    def _build(self, cfg, runtime=None, job=None):
+        """``(kwargs, agent)`` that ``_construct_cron_agent`` builds for *job* under *cfg*."""
+        from types import SimpleNamespace
+
+        from cron.scheduler import _CronAgentSetup, _construct_cron_agent, _resolve_job_reasoning_config
+
+        built = {}
+
+        def agent_class(**kw):
+            built.update(kw)
+            return SimpleNamespace(model=kw["model"], reasoning_config=kw["reasoning_config"])
+
+        setup = _CronAgentSetup(model="gpt-5.5", runtime=dict(runtime or self.ROUTE))
+        setup.reasoning_config = _resolve_job_reasoning_config(job or {"id": "j"}, cfg, "gpt-5.5")
+        agent = _construct_cron_agent(agent_class, job or {"id": "j"}, cfg, setup,
+                                      workdir=None, session_id="s", session_db=None)
+        return built, agent
+
+    def test_fire_runs_normal_speed_when_the_profile_runs_fast(self):
+        built = self._agent_kwargs({"agent": {"service_tier": "fast"}})
+        assert built["service_tier"] is None
+        assert built["request_overrides"] is None
+
+    def test_fire_runs_fast_when_its_row_opts_in(self):
+        built = self._agent_kwargs({"agent": {"service_tier": ""},
+                                    "platform_agent_overrides": {"cron": {"service_tier": "fast"}}})
+        assert built["service_tier"] == "priority"
+        assert built["request_overrides"] == {"service_tier": "priority"}
+
+    def test_fast_overrides_layer_over_the_routes_own(self):
+        runtime = {**self.ROUTE, "request_overrides": {"extra_body": {"x": 1}}}
+        built = self._agent_kwargs({"platform_agent_overrides": {"cron": {"service_tier": "fast"}}}, runtime)
+        assert built["request_overrides"] == {"extra_body": {"x": 1}, "service_tier": "priority"}
+        assert self._agent_kwargs({}, runtime)["request_overrides"] == {"extra_body": {"x": 1}}
+
+    def test_job_pin_beats_the_row_which_beats_the_global_effort(self):
+        from cron.scheduler import _resolve_job_reasoning_config
+
+        cfg = {"agent": {"reasoning_effort": "high"}, "platform_agent_overrides": {"cron": {"reasoning_effort": "low"}}}
+        assert _resolve_job_reasoning_config({}, cfg, "gpt-5.5") == {"enabled": True, "effort": "low"}
+        assert _resolve_job_reasoning_config({"reasoning_effort": "xhigh"}, cfg, "gpt-5.5") == {
+            "enabled": True, "effort": "xhigh"}
+        per_model = {**cfg, "agent": {**cfg["agent"], "reasoning_overrides": {"gpt-5.5": "medium"}}}
+        assert _resolve_job_reasoning_config({}, per_model, "gpt-5.5") == {"enabled": True, "effort": "medium"}
+
+    @staticmethod
+    def _take_over(agent, model, monkeypatch, profile):
+        """A fallback-model takeover's effort step, with *profile* as the profile's bare config."""
+        from agent.chat_completion_helpers import _reresolve_fallback_reasoning_config
+
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda: profile)
+        agent.model = model
+        _reresolve_fallback_reasoning_config(agent)
+        return agent.reasoning_config
+
+    PROFILE = {"agent": {"reasoning_effort": "high"}}
+
+    def test_fallback_takeover_keeps_the_jobs_pinned_effort(self, monkeypatch):
+        _, agent = self._build(self.PROFILE, job={"id": "j", "reasoning_effort": "xhigh"})
+        assert agent.reasoning_config == {"enabled": True, "effort": "xhigh"}
+        assert self._take_over(agent, "claude-sonnet-5", monkeypatch, self.PROFILE) == {
+            "enabled": True, "effort": "xhigh"}
+
+    def test_fallback_takeover_keeps_the_cron_rows_effort(self, monkeypatch):
+        cfg = {**self.PROFILE, "platform_agent_overrides": {"cron": {"reasoning_effort": "low"}}}
+        _, agent = self._build(cfg)
+        assert agent.reasoning_config == {"enabled": True, "effort": "low"}
+        assert self._take_over(agent, "claude-sonnet-5", monkeypatch, cfg) == {"enabled": True, "effort": "low"}
+
+    def test_fallback_takeover_still_honours_the_fallback_models_own_override(self, monkeypatch):
+        """Unpinned, the fallback model resolves like the primary did: its per-model entry beats the row."""
+        cfg = {"agent": {"reasoning_effort": "high", "reasoning_overrides": {"claude-sonnet-5": "minimal"}},
+               "platform_agent_overrides": {"cron": {"reasoning_effort": "low"}}}
+        _, agent = self._build(cfg)
+        assert self._take_over(agent, "claude-sonnet-5", monkeypatch, cfg) == {"enabled": True, "effort": "minimal"}
+
+    def test_fire_gets_every_provider_routing_key_chat_gets(self):
+        routing = {"only": ["Anthropic"], "ignore": ["DeepInfra"], "order": ["Anthropic"], "sort": "price",
+                   "require_parameters": True, "data_collection": "deny"}
+        built = self._agent_kwargs({"provider_routing": routing, "openrouter": {"min_coding_score": 0.8}})
+        assert {k: built.get(k) for k in ("providers_allowed", "providers_ignored", "providers_order", "provider_sort",
+                                          "provider_require_parameters", "provider_data_collection",
+                                          "openrouter_min_coding_score")} == {
+            "providers_allowed": ["Anthropic"], "providers_ignored": ["DeepInfra"], "providers_order": ["Anthropic"],
+            "provider_sort": "price", "provider_require_parameters": True, "provider_data_collection": "deny",
+            "openrouter_min_coding_score": 0.8}
+
+    def test_fire_routing_matches_the_managed_worker_helper(self):
+        """One helper for both surfaces: a key added for chat/Kanban reaches cron too."""
+        from gateway.session_worker_construct import provider_routing_kwargs
+
+        cfg = {"provider_routing": {"only": ["A"], "require_parameters": True}, "openrouter": {"min_coding_score": 7}}
+        built = self._agent_kwargs(cfg)
+        expected = provider_routing_kwargs(cfg)
+        assert expected["openrouter_min_coding_score"] is None  # out of range = unset, as for chat
+        assert {k: built[k] for k in expected} == expected

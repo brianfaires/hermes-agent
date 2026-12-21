@@ -330,7 +330,7 @@ class LocalSessionPolicy:
         from gateway.session_authorities import active_authority
         from hermes_constants import resolve_reasoning_config
         config, model = self.effective(active_authority(runner), secrets=False)
-        return resolve_reasoning_config(config, model or '')
+        return resolve_reasoning_config(self.session_type_config(config), model or '')
 
     def current_service_tier(self, runner, session_key):
         """The next turn's tier: a typed session /fast, else the policy's (frozen, or the profile's when following)."""
@@ -340,8 +340,18 @@ class LocalSessionPolicy:
         state = runner._peek_session_state(session_key) if session_key else None
         if state is not None and state.conversation.service_tier_override is not SERVICE_TIER_UNSET:
             return state.conversation.service_tier_override
-        config = self.config(active_authority(runner), secrets=False)
+        config = self.session_type_config(self.config(active_authority(runner), secrets=False))
         return parse_service_tier((config.get('agent') or {}).get('service_tier'))
+
+    def session_type_config(self, config):
+        """*config* (this policy's resolved config) with its session type's ``platform_agent_overrides`` row
+        over ``agent`` (cron, Kanban; chat is unchanged). A launch pick (a card's ``reasoning_effort``, a
+        speed pick) or a session ``/reasoning`` is the session's own and keeps its value."""
+        from agent.session_type_overrides import apply_session_type_overrides
+        request = json.loads(self.request_json)
+        keep = {'reasoning_effort'} if session_pinned(config, 'reasoning', 'reasoning' in request) else set()
+        keep |= {'service_tier'} if 'service_tier' in request else set()
+        return apply_session_type_overrides(config, self.source, keep=keep)
 
     def current_model(self, authority):
         """The model this session's next turn runs: the profile's current default when following."""
@@ -396,8 +406,14 @@ class LocalSessionPolicy:
 
     @property
     def reasoning_config(self):
+        return self.reasoning_config_for(self.model)
+
+    def reasoning_config_for(self, model):
+        """The effort this session runs *model* at: its own pick (a card's ``reasoning_effort``, a
+        ``/reasoning``), else per-model, then its session type's row, then the profile. The worker's
+        agent re-resolves through this on a fallback-model takeover."""
         from hermes_constants import resolve_reasoning_config
-        return resolve_reasoning_config(self.config(), self.model or '')
+        return resolve_reasoning_config(self.session_type_config(self.config()), model or '')
 
 
 def profile_target(config):
