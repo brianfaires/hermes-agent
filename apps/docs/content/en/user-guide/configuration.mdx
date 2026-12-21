@@ -2804,6 +2804,8 @@ Signal is listed as a valid platform key because the setting can be saved per pl
 
 `show_commentary` (default `true`) controls Codex Responses models' commentary channel — the polished progress narration these models produce alongside their private reasoning. When enabled, each completed commentary message is delivered as a visible mid-turn update (on the gateway this also requires `interim_assistant_messages`). Set it to `false` if the extra narration annoys you: commentary then falls back to the reasoning channel and is only shown when `show_reasoning` is enabled.
 
+The same switch covers Claude models that return their notes between tool calls as progress-update thinking blocks (Claude Opus 5.5, Sonnet 5.5, Fable 5.x, Mythos 5.1/5.2) on the native Anthropic API. On a gateway turn that shows mid-turn updates, Hermes requests `thinking.display: "updates"`, so each progress update arrives as its own message and the model's reasoning text is not returned (a `show_reasoning` block on those turns stays empty). With `show_commentary: false`, or in a TUI/desktop session that streams reasoning, Hermes keeps `display: "summarized"`, where those notes appear as reasoning.
+
 ## Privacy
 
 ```yaml

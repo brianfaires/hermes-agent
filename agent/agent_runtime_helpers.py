@@ -1032,9 +1032,9 @@ def extract_reasoning(agent, assistant_message) -> Optional[str]:
             parts.append(text)
     _add(getattr(assistant_message, "reasoning", None))
     _add(getattr(assistant_message, "reasoning_content", None))
-    # reasoning_details: [{"type": "reasoning.summary", "summary": "...", ...}, ...]
-    for detail in getattr(assistant_message, "reasoning_details", None) or []:
-        if isinstance(detail, dict):
+    updates = getattr(assistant_message, "progress_updates", None) or ()  # Anthropic notes for the user, not reasoning
+    for detail in getattr(assistant_message, "reasoning_details", None) or []:  # [{"type": ..., "summary": ...}]
+        if isinstance(detail, dict) and detail.get('thinking') not in updates:
             _add(detail.get('summary') or detail.get('thinking') or detail.get('content') or detail.get('text'))
     # Fall back to reasoning embedded in content only when no structured field was found.
     content = getattr(assistant_message, "content", None)
