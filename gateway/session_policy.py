@@ -402,8 +402,14 @@ class LocalSessionPolicy:
 
     @property
     def reasoning_config(self):
+        return self.reasoning_config_for(self.model)
+
+    def reasoning_config_for(self, model):
+        """The effort this session runs *model* at: its own pick (a card's ``reasoning_effort``, a
+        ``/reasoning``), else per-model, then its session type's row, then the profile. The worker's
+        agent re-resolves through this on a fallback-model takeover."""
         from hermes_constants import resolve_reasoning_config
-        return resolve_reasoning_config(self.session_type_config(self.config()), self.model or '')
+        return resolve_reasoning_config(self.session_type_config(self.config()), model or '')
 
 
 def profile_target(config):
