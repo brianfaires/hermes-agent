@@ -47,7 +47,7 @@ Do not use it for a separate downstream review card. A downstream card is ordina
 - A Kanban worker context with the current task and run identifiers.
 - Native Kanban tools: `kanban_show`, `kanban_comment`, `kanban_complete`, `kanban_request_changes`, and `kanban_block`.
 - Workspace access through `read_file`, `search_files`, and `terminal` when the deliverable is code.
-- The task's original specification, acceptance criteria, handoff summary, and prior run history must be available through `kanban_show`.
+- The task's original specification, acceptance criteria, handoff summary, and prior run history must be available through your opening worker context and `kanban_show`.
 
 ## How to Run
 
@@ -72,7 +72,7 @@ A requested-changes transition returns the task to its original implementer. Whe
 
 Vary how you look at the work on each round instead of repeating the same inspection. Decorrelated lenses catch different defect classes: a cold read of the artifact surfaces design and correctness problems that the implementer's narrative would have framed away, execution surfaces claims that do not reproduce, and a strict contract audit surfaces quiet scope drift. Repeating the round-1 lens on round 3 mostly re-finds what round 1 already found.
 
-Determine the current round from the history the task record already gives you: count the `changes_requested` entries in the "Prior attempts on this task" section of your worker context (also visible as prior runs in `kanban_show`). The current review round is that count plus one. Round 1 therefore shows zero `changes_requested` attempts; round 2 shows one; and so on.
+Determine the current round from the history the task record already gives you: count the `changes_requested` entries in the "Prior attempts on this task" section of your worker context (also visible as run outcomes in `kanban_show`'s `runs`). The current review round is that count plus one. Round 1 therefore shows zero `changes_requested` attempts; round 2 shows one; and so on.
 
 | Round | Lens | How to apply it |
 |---|---|---|
@@ -90,7 +90,7 @@ The same principle applies outside the Kanban review lane. When spawning multipl
 
 ### 1. Orient from the durable task record
 
-Call `kanban_show` and identify:
+Read your opening worker context (prior attempts with their summaries, the comment thread, parent handoffs), then call `kanban_show` for the card's current state. Its `latest_handoff` is the newest summary any attempt left, normally the `review_requested` handoff; for earlier rounds' summaries, events or older comments, call `kanban_show(full_history=true)`. Identify:
 
 - the original task body and acceptance criteria;
 - the latest implementation summary and structured metadata;

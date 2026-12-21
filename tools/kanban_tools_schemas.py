@@ -50,16 +50,23 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
 KANBAN_SHOW_SCHEMA = _schema(
     "kanban_show",
     (
-        "Read a task's full state: body, assignee, parent handoffs, attempts, comments. "
-        "It also carries the title and recent events. Use this to (re)orient yourself before "
-        "starting work, especially on retries. The response includes a "
-        "pre-formatted ``worker_context`` string suitable for inclusion "
-        "verbatim in your reasoning. Outside a dispatcher-spawned worker "
-        "there is no default task: a bare call returns a pointer to "
-        "``kanban_list`` instead of task state."
+        "Read a task's current state: body, status, handoffs and recent comments. "
+        "It also carries the title, the newest runs' outcomes, the latest handoff summary, "
+        "any open block reason and older approval comments. ``omitted`` counts what was left "
+        "out (older comments, "
+        "events, runs, parent handoffs); pass full_history=true for all of it plus the "
+        "pre-formatted ``worker_context``. "
+        "Use this to (re)orient yourself before starting work. Outside a dispatcher-spawned "
+        "worker there is no default task: a bare call returns a pointer to ``kanban_list`` "
+        "instead of task state."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "full_history": {**_prop("boolean", (
+            "Return the whole history: every comment uncapped, the last 50 events, every run "
+            "in full and the pre-formatted worker_context. Costs several times the default; "
+            "use it only when the default result's omitted counts show you need it.")),
+            "default": False},
     },
     [],
 )
