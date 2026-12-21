@@ -1,11 +1,13 @@
 """Quick-snapshot rotation when a DB is missing from the new snapshot (#68805).
 
-A DB that failed to capture or was too big to copy leaves the new snapshot
-incomplete. Rotation must keep the newest older snapshot that holds that DB
-(the only recovery copy) and still prune everything else, so an oversized
-state.db never stops rotation for good.
+Any DB an older snapshot holds but the new one lacks (gone from HERMES_HOME,
+failed to capture, copy raised OSError such as ENOSPC, or too big to copy)
+leaves the new snapshot incomplete. Rotation must keep the newest older
+snapshot that holds that DB (the only recovery copy) and still prune
+everything else, so an oversized state.db never stops rotation for good.
 """
 
+import errno
 import json
 import sqlite3
 from unittest.mock import patch
@@ -86,3 +88,75 @@ def test_failed_db_keeps_newest_older_copy_and_rotates_rest(hermes_home):
 
     assert _ids(hermes_home) == [failed, holder]
     assert lacking not in _ids(hermes_home)
+
+
+def _snap_dir(home, snap_id):
+    return home / "state-snapshots" / snap_id
+
+
+def test_absent_db_keeps_newest_older_copy_and_rotates_rest(hermes_home):
+    """state.db gone from HERMES_HOME: the newest older holder survives keep=1,
+    older holders and generations lacking it rotate out."""
+    old_holder = _snapshot(hermes_home, "old")
+    new_holder = _snapshot(hermes_home, "new")
+    (hermes_home / "state.db").unlink()
+    gone = [_snapshot(hermes_home, f"gone{i}", keep=1) for i in range(3)]
+
+    assert not (_snap_dir(hermes_home, gone[-1]) / "state.db").exists()
+    assert _ids(hermes_home) == [gone[-1], new_holder]
+    assert old_holder not in _ids(hermes_home)
+
+
+def test_absent_board_db_keeps_newest_older_copy(hermes_home):
+    """A DB under a directory entry (a Kanban board) is covered too."""
+    board = hermes_home / "kanban" / "boards" / "work"
+    board.mkdir(parents=True)
+    conn = sqlite3.connect(str(board / "kanban.db"))
+    conn.execute("CREATE TABLE tasks (id TEXT)")
+    conn.commit()
+    conn.close()
+    holder = _snapshot(hermes_home, "holder")
+    (board / "kanban.db").unlink()
+    gone = _snapshot(hermes_home, "gone", keep=1)
+
+    assert _ids(hermes_home) == [gone, holder]
+
+
+def test_copy_oserror_keeps_newest_older_copy_and_drops_partial(hermes_home):
+    """A DB copy that raises (ENOSPC mid-write) is a failed DB: its truncated
+    file is not published, and the newest older holder survives keep=1."""
+    holder = _snapshot(hermes_home, "holder")
+    lacking = _snapshot(hermes_home, "lacking", max_file_size=1024, keep=5)
+
+    def _disk_full(src, dst):
+        dst.write_bytes(b"SQLite format 3\x00 truncated")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with patch("hermes_cli.backup._snapshot_db", side_effect=_disk_full):
+        failed = _snapshot(hermes_home, "enospc", keep=1)
+
+    failed_dir = _snap_dir(hermes_home, failed)
+    assert not (failed_dir / "state.db").exists()
+    meta = json.loads((failed_dir / "manifest.json").read_text())
+    assert meta["failed_dbs"] == ["state.db"]
+    assert "state.db" not in meta["files"]
+    assert _ids(hermes_home) == [failed, holder]
+    assert lacking not in _ids(hermes_home)
+
+
+def test_unlisted_db_file_in_older_snapshot_is_not_a_holder(hermes_home):
+    """Only DBs a snapshot's manifest lists count as recoverable copies; a stray
+    truncated file an older build left behind protects nothing."""
+    stray = _snapshot(hermes_home, "stray", max_file_size=1024)
+    (_snap_dir(hermes_home, stray) / "state.db").write_bytes(b"truncated")
+    (hermes_home / "state.db").unlink()
+    newest = _snapshot(hermes_home, "newest", keep=1)
+
+    assert _ids(hermes_home) == [newest]
+
+
+def test_complete_snapshot_rotates_normally(hermes_home):
+    """Nothing missing: keep=1 leaves only the new snapshot."""
+    for i in range(3):
+        last = _snapshot(hermes_home, f"full{i}", keep=1)
+    assert _ids(hermes_home) == [last]
