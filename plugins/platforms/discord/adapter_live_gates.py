@@ -20,6 +20,7 @@ _PASTED_USER_ENTRY = re.compile(r"<@!?([0-9]+)>|[Uu][Ss][Ee][Rr]:([0-9]+)")
 _LIVE_GATE_EXTRA_KEYS = (
     "allow_from", "allowed_users", "allowed_roles", "allowed_channels", "ignored_channels",
     "no_thread_channels", "free_response_channels", "allow_all_users", "allow_bots",
+    "mention_repair",  # not a gate: send() reads it through _live_extra
 )
 
 
@@ -80,6 +81,11 @@ class DiscordLiveGatesMixin:
     def _refresh_live_gates(self) -> None:
         """Re-derive the gate when the owning profile's config.yaml changed (a stat otherwise)."""
         refresh_live_gate_extra(self, _LIVE_GATE_EXTRA_KEYS, on_reload=self._rederive_live_gates)
+
+    def _live_extra(self, key: str) -> Any:
+        """``config.extra[key]`` as of the owning profile's current config.yaml (keys listed above)."""
+        self._refresh_live_gates()
+        return (getattr(getattr(self, "config", None), "extra", None) or {}).get(key)
 
     def _rederive_live_gates(self) -> None:
         """Runs inside the owning profile's scope, so the env snapshot is the owner's."""

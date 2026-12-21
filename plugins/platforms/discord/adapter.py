@@ -678,6 +678,7 @@ from plugins.platforms.discord.standalone_rest import (
     ERROR_BODY_LIMIT_BYTES as _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES, api_url as _rest_url,
     attachment_warnings, forum_result, multipart as _multipart, post_paced as _post_paced,
     read_bytes_limited as _standalone_read_response_bytes_limited)
+from plugins.platforms.discord.mention_repair import channel_origin_lookup, repair_mentions, rest_origin_lookup
 from plugins.platforms.discord.adapter_opus import load_opus_codec
 from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
@@ -2589,8 +2590,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if self._is_forum_parent(channel):
                 result = await self._send_to_forum(channel, content)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
-            formatted = self.format_message(content)
-            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
+            formatted = await repair_mentions(self.format_message(content), lambda: self._live_extra("mention_repair"),
+                                              getattr(channel, "id", None) or thread_id or chat_id,
+                                              channel_origin_lookup(channel, self._client), label=self.name)
+            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)  # repair first: a token is never split
             message_ids = []
             reference = self._reply_reference_for_send(reply_to, channel)
             for i, chunk in enumerate(chunks):
@@ -6380,6 +6383,11 @@ async def _standalone_send(
     try:
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
         auth_headers = {"Authorization": f"Bot {token}"}
+        # Text arrives already split by gateway/outbound: refuse a repair that would overflow a chunk.
+        message = await repair_mentions(message, lambda: (getattr(pconfig, "extra", None) or {}).get("mention_repair"),
+                                        thread_id or chat_id,
+                                        rest_origin_lookup(aiohttp, auth_headers, _sess_kw, _req_kw, _rest_url),
+                                        max_len=2000)
         json_headers = {**auth_headers, "Content-Type": "application/json"}
         media_files = media_files or []
         warnings = []
@@ -6494,6 +6502,13 @@ _YAML_WEBSOCKET_LIVENESS_KEYS = (
 )
 
 
+def _seed_mention_repair(discord_cfg: dict, seeded_extra: dict) -> None:
+    """``discord.mention_repair`` reaches ``extra`` as-is (no env bridge); see mention_repair.py."""
+    value = discord_cfg.get("mention_repair")
+    if isinstance(value, (list, dict)):
+        seeded_extra["mention_repair"] = type(value)(value)
+
+
 def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     """Translate ``config.yaml`` ``discord:`` keys into env vars (``apply_yaml_config_fn``).
     The adapter reads ``DISCORD_*`` via ``os.getenv()`` at ~50 sites, so this hook owns YAML→env;
@@ -6555,6 +6570,7 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     backfill_cfg = discord_cfg.get("missed_message_backfill")
     if isinstance(backfill_cfg, dict):
         seeded_extra["missed_message_backfill"] = dict(backfill_cfg)
+    _seed_mention_repair(discord_cfg, seeded_extra)
     _gate("ignored_channels", "DISCORD_IGNORED_CHANNELS", from_platform_extra=False)
     _gate("allowed_channels", "DISCORD_ALLOWED_CHANNELS", from_platform_extra=False)
     _gate("no_thread_channels", "DISCORD_NO_THREAD_CHANNELS", from_platform_extra=False)

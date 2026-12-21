@@ -667,6 +667,29 @@ display:
       reasoning_style: subtext   # code | blockquote | subtext
 ```
 
+#### `discord.mention_repair`
+
+**Type:** list of rules — **Default:** none (off)
+
+Turns a plain-text `@Alias` that this bot sends into a real `<@USER_ID>` mention, in threads the rule names. A model sometimes types `@Sunny` instead of the mention token; Discord delivers that as plain text, and a bot that only starts a handoff on a literal mention (see [Bot-to-bot handoffs](#bot-to-bot-handoffs-tag-once-collect-the-burst)) never sees it. Set this on the **sending** profile.
+
+```yaml
+discord:
+  mention_repair:
+    - alias: Sunny                          # matches "@Sunny", any case
+      user_id: "222222222222222222"         # the token it becomes: <@222222222222222222>
+      parent_channels: ["333333333333333333"]   # thread must live in one of these channels
+      thread_starters: ["222222222222222222"]   # thread's starter message must be by one of these users
+```
+
+A message is rewritten only when all of these hold:
+
+- it has no `<@USER_ID>` / `<@!USER_ID>` for that user yet;
+- `@Alias` stands alone (`@Sunny`, `@Sunny's` and `@Sunny,` match; `@Sunnyside`, `@sunny-bot`, `a@sunny`, URLs and an escaped `\@Sunny` don't) and sits outside code blocks, inline code, `>` quote lines and a `>>>` block quote;
+- the destination is a thread in a text channel whose parent is in `parent_channels` and whose starter message (the channel message the thread was opened from) was posted by one of `thread_starters`. Forum posts are out of scope. Hermes reads the thread and its starter once and caches the answer; if Discord can't be asked, the text goes out unchanged and the next send asks again.
+
+For the bot's own replies, every matching tag is rewritten before the reply is split into 2,000-character chunks. `send_message`, cron delivery and `hermes send` split first and repair each chunk on its own: a chunk that already carries the token is left alone, a repair that would push a chunk past 2,000 characters is skipped, and media captions and replies sent as a file are not repaired. Edits are not rewritten. Each repair logs one INFO line with the thread id and the tag count, never the message text; a lookup that rules a thread out logs why. Edits to this key apply to the next message without a restart, so removing the key turns the feature off.
+
 ## Slash Command Access Control
 
 By default, every allowed user can run every slash command. To split your allowlist into **admins** (full slash command access) and **regular users** (only commands you explicitly enable), add `allow_admin_from` and `user_allowed_commands` to the Discord platform's `extra` block:
