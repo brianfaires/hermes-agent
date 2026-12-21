@@ -81,6 +81,8 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if is_retry_run(job):
         # A re-run of an occurrence that already counted: must not spend another repeat slot.
         mark_kwargs["ladder_rung"] = True
+    from cron.provider_outage import clear_run_flags
+    clear_run_flags(job)
     _hold_s = job.pop("_quota_hold_seconds", None)
     if not d.success and _hold_s:
         # Provider window closed for a known duration: park past it (cron/quota_hold.py, #89376).
