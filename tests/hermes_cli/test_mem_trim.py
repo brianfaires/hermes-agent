@@ -189,7 +189,7 @@ def test_force_floor_coalesces_burst_closes(monkeypatch):
 
 def test_allocator_only_trim_does_not_suppress_a_forced_collection(monkeypatch):
     """An allocator-only housekeeping trim must not make a forced full collection right after it
-    (agent-cache pressure eviction) return early inside the 5 s force floor."""
+    (slash worker command completion) return early inside the 5 s force floor."""
     calls = []
     monkeypatch.setattr(mem_trim.gc, "collect", lambda: calls.append("gc"))
     monkeypatch.setattr(mem_trim, "_malloc_trim", lambda pad: 1)
@@ -197,5 +197,5 @@ def test_allocator_only_trim_does_not_suppress_a_forced_collection(monkeypatch):
     monkeypatch.setattr(mem_trim, "_config_settings", lambda: (True, 60.0, 1, 0.0))
 
     assert mem_trim.trim_memory(reason="housekeeping", collect=False) is True
-    assert mem_trim.trim_memory(force=True, reason="agent_cache_pressure") is True
+    assert mem_trim.trim_memory(force=True, reason="slash worker command completion") is True
     assert calls == ["gc"]

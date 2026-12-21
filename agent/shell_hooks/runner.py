@@ -7,10 +7,13 @@ import logging
 from dataclasses import replace
 from typing import Any, Callable, Optional
 
+from agent.shell_hooks.detached import run_detached
 from agent.shell_hooks.rewake import WAKE_EXIT_CODE, start, wake_output
 from agent.shell_hooks.spawn import spawn_hook
 from agent.shell_hooks.spec import _BLOCKING_EVENTS, _TOOL_EVENTS, MAX_TIMEOUT_SECONDS, ShellHookSpec
-from agent.shell_hooks.wire import _DEFAULT_BLOCK_MESSAGE, _is_json_object, _parse_response, _serialize_payload
+from agent.shell_hooks.wire import (
+    _DEFAULT_BLOCK_MESSAGE, _RESPONSE_PARSERS, _is_json_object, _parse_response, _serialize_payload)
+from hermes_cli.hook_loop import on_event_loop_thread
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +38,12 @@ def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]
         if spec.async_rewake:  # never waits, never directs: the event goes on at once
             start(spec, getattr(_callback, "shell_hook_key", None), kwargs, _serialize_payload(spec.event, kwargs))
             return None
-        return _evaluate_result(spec, spawn_hook(spec, _serialize_payload(spec.event, kwargs)))
+        stdin_json = _serialize_payload(spec.event, kwargs)  # on the firing thread: its cwd and profile
+        # Directive events wait for their answer; they fire inside agent turns, never on the loop.
+        if spec.event not in _RESPONSE_PARSERS and on_event_loop_thread():
+            run_detached(spec, lambda: _evaluate_result(spec, spawn_hook(spec, stdin_json)))
+            return None
+        return _evaluate_result(spec, spawn_hook(spec, stdin_json))
 
     _callback.__name__ = _callback.__qualname__ = f"shell_hook[{spec.event}:{spec.command}]"
     return _callback

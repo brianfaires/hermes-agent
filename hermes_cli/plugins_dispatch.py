@@ -20,6 +20,7 @@ import types
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Union
 
+from hermes_cli.hook_loop import mark_firing_thread
 from hermes_cli.middleware import OBSERVER_SCHEMA_VERSION
 
 logger = logging.getLogger("hermes_cli.plugins")
@@ -456,6 +457,7 @@ class PluginDispatchMixin:
             self._hook_running_callbacks[gate_key] = token
 
         context = contextvars.copy_context()
+        mark_firing_thread(context)
         done = threading.Event()
         outcome: dict[str, Any] = {}
         failure: dict[str, BaseException] = {}
