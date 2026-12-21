@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,11 @@ from scripts.ci.lint_diff_context import (
 from scripts.code_health import bounded, gitio
 from scripts.code_health.ruff_runner import pinned_version
 
+try:
+    import fcntl
+except ImportError:  # Windows: no orphan sweep, temp dirs are only removed by their own run
+    fcntl = None
+
 KEY_SCHEMA_VERSION = "v2"
 # Shared ty gate policy used by both .github/workflows/lint.yml and scripts/check so they cannot drift.
 # Both CI and local runs pin an explicit isolated stdlib+first-party analysis environment by default
@@ -56,6 +62,14 @@ _SAFE_OUTPUT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _TY_LOCK = threading.Lock()
 # Commands that scan the repo; run locally, they go inside the host's bounded scope.
 _HEAVY_COMMANDS = frozenset({"generate", "diff", "ty-gate"})
+# Temp dirs a run owns: the base worktree is a full checkout (~0.4 GB). A run killed mid-scan
+# (scripts/check's timeout, a bounded scope's teardown) cannot remove them itself, so each holds
+# an flock on OWNER_LOCK for its lifetime and the next run removes any whose lock is free.
+_BASE_PREFIX = "hermes-lint-base-"
+_TY_ENV_PREFIX = "hermes-ty-env-"
+_OWNER_LOCK = ".owner.lock"
+# This run's live temp dirs, each with the repo its worktree is registered in (or None).
+_LIVE_TEMPDIRS: dict[Path, Path | None] = {}
 
 
 def _git(
@@ -263,8 +277,8 @@ def _ty_analysis_python(ty_python: Path | None) -> Generator[Path]:
             raise RuntimeError(f"--ty-python path does not exist: {resolved}")
         yield resolved
         return
-    with tempfile.TemporaryDirectory(prefix="hermes-ty-env-") as tmp:
-        env_dir = Path(tmp) / "empty-venv"
+    with _owned_tempdir(_TY_ENV_PREFIX) as tmp:
+        env_dir = tmp / "empty-venv"
         for sp in ("lib/python3.13/site-packages", "lib/python3.14/site-packages", "Lib/site-packages"):
             (env_dir / sp).mkdir(parents=True, exist_ok=True)
         (env_dir / "pyvenv.cfg").write_text(
@@ -361,6 +375,100 @@ def _diff_python_changes(
     return sorted(base_py), existing_head, renames, changes
 
 
+def _worktree_env() -> dict[str, str]:
+    # Strip snapshot GIT_WORK_TREE/GIT_INDEX_FILE (set by scripts/check --staged/--commit) so
+    # `git worktree` operates on the temporary worktree instead of refusing GIT_WORK_TREE.
+    return {k: v for k, v in os.environ.items() if k not in ("GIT_WORK_TREE", "GIT_INDEX_FILE")}
+
+
+@contextmanager
+def _owned_tempdir(prefix: str, worktree_of: Path | None = None) -> Generator[Path]:
+    """A temp dir removed on exit, locked for its lifetime so a later run can tell it was orphaned.
+
+    The lock is taken on a temporary name and renamed into place, so ``_sweep_orphaned_tempdirs``
+    never sees an ``_OWNER_LOCK`` that is not held yet. ``worktree_of`` names the repo a worktree
+    inside it is registered in, for ``_exit_on_termination`` to unregister.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    _LIVE_TEMPDIRS[tmp] = worktree_of
+    fd = None
+    try:
+        if fcntl is not None:
+            pending = tmp / f"{_OWNER_LOCK}.pending"
+            fd = os.open(pending, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.replace(pending, tmp / _OWNER_LOCK)
+        yield tmp
+    finally:
+        # Removed while still locked, so a concurrent sweep never takes it for an orphan.
+        shutil.rmtree(tmp, ignore_errors=True)
+        _LIVE_TEMPDIRS.pop(tmp, None)
+        if fd is not None:
+            os.close(fd)
+
+
+def _sweep_orphaned_tempdirs(repo: Path) -> list[Path]:
+    """Remove the temp dirs of earlier runs that were killed (their owner lock is free).
+
+    A dir without a lock (still being created, or left by a version without one) is skipped, as
+    is one owned by another user. A swept base worktree is also unregistered from ``repo``.
+    """
+    if fcntl is None:
+        return []
+    swept: list[Path] = []
+    root = Path(tempfile.gettempdir())
+    uid = os.getuid()  # windows-footgun: ok — fcntl is None on Windows (returned above)
+    for prefix in (_BASE_PREFIX, _TY_ENV_PREFIX):
+        for entry in sorted(root.glob(f"{prefix}*")):
+            try:
+                st = entry.lstat()
+                fd = os.open(entry / _OWNER_LOCK, os.O_RDWR | os.O_NOFOLLOW)
+            except OSError:
+                continue
+            try:
+                if not entry.is_dir() or entry.is_symlink() or st.st_uid != uid:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue  # its owner is still running
+                if prefix == _BASE_PREFIX:
+                    # --force twice: a run killed inside `git worktree add` leaves it locked.
+                    _git(repo, "worktree", "remove", "--force", "--force", str(entry / "base"),
+                         check=False, env=_worktree_env())
+                shutil.rmtree(entry, ignore_errors=True)
+                swept.append(entry)
+            finally:
+                os.close(fd)
+    if any(path.name.startswith(_BASE_PREFIX) for path in swept):
+        _git(repo, "worktree", "prune", check=False, env=_worktree_env())
+    return swept
+
+
+def _exit_on_termination() -> None:
+    """On SIGTERM/SIGHUP, remove this run's temp dirs and exit at once.
+
+    Python's default SIGTERM action exits without running ``finally`` blocks, which is how a
+    timed-out ``scripts/check`` left full base checkouts behind. Unwinding instead would wait in
+    the scan pool for ty runs still queued behind ``_TY_LOCK``, so the handler removes the dirs
+    itself and leaves the scans to the group stop that sent the signal.
+    """
+    if sys.platform == "win32":
+        return
+
+    def _handler(signum: int, _frame: object) -> None:
+        for tmp, repo in list(_LIVE_TEMPDIRS.items()):
+            shutil.rmtree(tmp, ignore_errors=True)
+            if repo is not None:
+                _git(repo, "worktree", "prune", check=False, env=_worktree_env())
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # windows-footgun: ok — POSIX only (returned above)
+        signal.signal(sig, _handler)
+
+
 @contextmanager
 def _base_worktree(repo: Path, base_sha: str) -> Generator[Path]:
     """Check out ``base_sha`` in a detached temporary worktree, removed on exit.
@@ -369,11 +477,9 @@ def _base_worktree(repo: Path, base_sha: str) -> Generator[Path]:
     and ruff merges the configs above each file, so a sparse copy beside the HEAD tree would
     type-check base code against HEAD modules.
     """
-    # Strip snapshot GIT_WORK_TREE/GIT_INDEX_FILE (set by scripts/check --staged/--commit) so
-    # `git worktree add` operates on the temporary worktree instead of refusing GIT_WORK_TREE.
-    wt_env = {k: v for k, v in os.environ.items() if k not in ("GIT_WORK_TREE", "GIT_INDEX_FILE")}
-    with tempfile.TemporaryDirectory(prefix="hermes-lint-base-") as tmp:
-        wt = Path(tmp) / "base"
+    wt_env = _worktree_env()
+    with _owned_tempdir(_BASE_PREFIX, worktree_of=repo) as tmp:
+        wt = tmp / "base"
         _git(repo, "worktree", "add", "--detach", str(wt), base_sha, env=wt_env)
         try:
             yield wt
@@ -784,6 +890,8 @@ def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     args = parser.parse_args(argv)
     if bound and args.command in _HEAVY_COMMANDS:
         bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], timeout_s=3600)
+        _exit_on_termination()
+        _sweep_orphaned_tempdirs(args.repo.resolve())
     return args.func(args)
 
 
