@@ -26,7 +26,9 @@ def build_config_parser(subparsers, *, cmd_config: Callable) -> None:
 
     config_set = config_subparsers.add_parser("set", help="Set a configuration value")
     config_set.add_argument(
-        "key", nargs="?", help="Configuration key (e.g., model, terminal.backend)")
+        "key", nargs="?",
+        help="Configuration key (e.g., model, terminal.backend, or a JSON Pointer such as /model/aliases/fast; "
+        "a trailing /- appends to a list)")
     config_set.add_argument("value", nargs="?", help="Value to set")
     config_set.add_argument(
         "--force", action="store_true",
@@ -34,7 +36,7 @@ def build_config_parser(subparsers, *, cmd_config: Callable) -> None:
         "section is otherwise refused, and an unknown top-level key is written with a notice.")
 
     config_unset = config_subparsers.add_parser("unset", help="Remove a configuration value")
-    config_unset.add_argument("key", nargs="?", help="Configuration key to remove")
+    config_unset.add_argument("key", nargs="?", help="Configuration key to remove (dotted, or a JSON Pointer)")
 
     config_subparsers.add_parser("path", help="Print config file path")
     config_subparsers.add_parser("env-path", help="Print .env file path")
