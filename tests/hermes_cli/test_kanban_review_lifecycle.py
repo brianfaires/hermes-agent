@@ -535,6 +535,104 @@ def test_active_pr_guard_lifts_for_profile_handed_the_card_after_the_pr(
         assert kbd.check_respawn_guard(conn, closer_id) == "active_pr"
 
 
+@pytest.mark.parametrize("states, expected", [
+    ({"44": "closed"}, None),                      # merged or closed: nothing to duplicate
+    ({"44": "open"}, "active_pr"),                 # still open: duplicate-PR risk
+    ({"44": None}, "active_pr"),                   # lookup failed: fail closed
+    ({"44": "closed", "45": "open"}, "active_pr"),  # any open PR keeps the guard
+])
+def test_active_pr_guard_lifts_only_when_every_linked_pr_is_closed(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, states, expected,
+) -> None:
+    """2026-11-28, t_7ef30c0b: the card's PR had merged, yet ``active_pr`` refused
+    its continuation every tick. Only the dispatch path fetches; a cache-only read
+    (``pr_lookup=False``) fails closed until a fetch has populated the cache."""
+    from hermes_cli import kanban_pr_continuation as kbg
+
+    calls = []
+
+    def fake_fetch(repo, number, assignee):
+        calls.append((repo, number, assignee))
+        return states[number]
+
+    monkeypatch.setattr(kbg, "_fetch_pr_state", fake_fetch)
+    monkeypatch.setattr(kbg, "_pr_state_cache", {})
+    body = " ".join(f"https://github.com/example/repo/pull/{n}" for n in states)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="after merge", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=f"PRs: {body}")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"          # cache-only: no fetch
+        assert calls == []
+        assert kbd.check_respawn_guard(conn, tid, pr_lookup=True) == expected
+        assert {c[2] for c in calls} == {"dev"}                           # fetched as the assignee
+        fetched = len(calls)
+        assert kbd.check_respawn_guard(conn, tid) == expected             # cache now answers
+        assert kbd.check_respawn_guard(conn, tid, pr_lookup=True) == expected
+        assert len(calls) == fetched                                      # within TTL: no refetch
+        monkeypatch.setattr(kbg, "_pr_state_cache", {
+            key: (at - kbg._PR_STATE_TTL, state) for key, (at, state) in kbg._pr_state_cache.items()})
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"          # expired: cache-only fails closed
+        assert kbd.check_respawn_guard(conn, tid, pr_lookup=True) == expected
+        assert len(calls) == 2 * fetched                                  # expired: refetched
+
+
+def test_active_pr_lookup_runs_gh_with_the_assignee_profile_login(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The PR-state lookup uses the card's assignee's gh login (its profile's
+    GH_CONFIG_DIR), not whichever login the dispatching process has."""
+    import subprocess
+
+    from hermes_cli import kanban_pr_continuation as kbg
+
+    profile = kanban_home / "profiles" / "dev"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("{}\n")
+    gh_dir = kanban_home.parent / "dev-gh"
+    (profile / ".env").write_text(f"GH_CONFIG_DIR={gh_dir}\n")
+    monkeypatch.delenv("GH_CONFIG_DIR", raising=False)
+    seen = []
+
+    def fake_run(command, **kwargs):
+        seen.append((command, kwargs.get("env")))
+        return subprocess.CompletedProcess(command, 0, stdout="closed\n", stderr="")
+
+    monkeypatch.setattr(kbg.subprocess, "run", fake_run)
+    monkeypatch.setattr(kbg, "_pr_state_cache", {})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="merged", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body="https://github.com/example/repo/pull/7")
+        assert kbd.check_respawn_guard(conn, tid, pr_lookup=True) is None
+    [(command, env)] = seen
+    assert command[:3] == ["gh", "api", "repos/example/repo/pulls/7"]
+    assert env["GH_CONFIG_DIR"] == str(gh_dir)
+
+
+def test_dispatch_tick_fetches_pr_state_but_a_dry_run_does_not(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hermes_cli.profiles as profmod
+    from hermes_cli import kanban_pr_continuation as kbg
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    calls, spawned = [], []
+    monkeypatch.setattr(kbg, "_fetch_pr_state", lambda repo, number, assignee: calls.append(number) or "closed")
+    monkeypatch.setattr(kbg, "_pr_state_cache", {})
+
+    def fake_spawn(task, workspace, board=None):
+        spawned.append(task.id)
+        return 42
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="merged", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body="https://github.com/example/repo/pull/8")
+        assert dict(kbd.dispatch_once(conn, dry_run=True).respawn_guarded).get(tid) == "active_pr"
+        assert calls == []
+        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
+        assert calls == ["8"]
+        assert spawned == [tid]
+
+
 def test_active_pr_guard_holds_through_same_profile_reassign_and_unassign(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
