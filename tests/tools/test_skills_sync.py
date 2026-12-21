@@ -787,6 +787,41 @@ class TestNoBundledSkillsOptOut:
         assert "new-skill" in seeded["copied"]
         assert (skills_dir / "category" / "new-skill" / "SKILL.md").exists()
 
+    def test_opt_out_does_not_seed_category_of_essential_deferred_to_external(self, tmp_path):
+        """An opted-out profile whose external_dirs provide the essential skill gets no local
+        copy, so it must not get that category's DESCRIPTION.md either (an orphan dir that
+        returned after every sync). Without the external copy the category is still described."""
+        bundled = tmp_path / "bundled"
+        category = bundled / "autonomous-ai-agents"
+        (category / "hermes-agent").mkdir(parents=True)
+        (category / "hermes-agent" / "SKILL.md").write_text("---\nname: hermes-agent\n---\nbody\n")
+        (category / "DESCRIPTION.md").write_text("Category desc")
+        external = tmp_path / "core_pool"
+        (external / "hermes-agent").mkdir(parents=True)
+        (external / "hermes-agent" / "SKILL.md").write_text("---\nname: hermes-agent\n---\ncore\n")
+        hermes_home = tmp_path / "home"
+        hermes_home.mkdir()
+        (hermes_home / ".no-bundled-skills").write_text("opted out\n")
+
+        def _sync(skills_dir, external_dirs):
+            with patch("tools.skills_sync._get_bundled_dir", return_value=bundled), \
+                 patch("tools.skills_sync._get_optional_dir", return_value=tmp_path / "optional-skills"), \
+                 patch("tools.skills_sync.SKILLS_DIR", skills_dir), \
+                 patch("tools.skills_sync.MANIFEST_FILE", skills_dir / ".bundled_manifest"), \
+                 patch("tools.skills_sync.HERMES_HOME", hermes_home), \
+                 patch("agent.skill_utils.get_external_skills_dirs", return_value=external_dirs):
+                return sync_skills(quiet=True)
+
+        shadowed_dir = tmp_path / "shadowed_skills"
+        result = _sync(shadowed_dir, [external])
+        assert result["shadowed_by_external"] == ["hermes-agent"]
+        assert not (shadowed_dir / "autonomous-ai-agents").exists()
+
+        local_dir = tmp_path / "local_skills"
+        _sync(local_dir, [])
+        assert (local_dir / "autonomous-ai-agents" / "hermes-agent" / "SKILL.md").exists()
+        assert (local_dir / "autonomous-ai-agents" / "DESCRIPTION.md").exists()
+
 
 class TestOptOutToggleAndRemove:
     """`hermes skills opt-out/opt-in` core: marker toggle + safe removal."""
