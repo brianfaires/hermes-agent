@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM
+from cron.evidence_retention import pinned_execution_ids
 from hermes_cli.observability.shared_metrics_gateway import record_cron_finish
 
 logger = logging.getLogger(__name__)
@@ -247,8 +248,8 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
              WHERE status IN ('completed','failed','unknown','cancelled','missed')
              ORDER BY julianday(finished_at) DESC, finished_at DESC,
                       julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
-           )""",
-        (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
+           ) AND id NOT IN (SELECT value FROM json_each(?))""",
+        (max(0, int(MAX_TERMINAL_EXECUTIONS)), pinned_execution_ids(conn)),
     )
 
 
