@@ -50,6 +50,18 @@ _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
 
 
+def _linked_git_dir() -> str | None:
+    """This checkout's own git admin dir when it is a linked worktree. It sits in the main
+    clone's ``.git``, under the real home when that clone is the default install."""
+    dot_git = Path(__file__).resolve().parent.parent / ".git"
+    if not dot_git.is_file():
+        return None
+    return _normcase(os.path.realpath(dot_git.read_text(encoding="utf-8").removeprefix("gitdir:").strip()))
+
+
+_LINKED_GIT_DIR = _linked_git_dir()
+
+
 def _within(path: str, prefix: str) -> bool:
     """``Path(path).is_relative_to(prefix)`` for two normalized, case-folded absolute strings."""
     if path == prefix:
@@ -62,6 +74,17 @@ def _contains(path: str, prefix: str) -> bool:
     if path == prefix:
         return True
     return prefix.startswith(path) if path == os.sep else prefix.startswith(path + os.sep)
+
+
+def _outside_hermes_state(absolute: str, metadata: bool) -> bool:
+    """The interpreter's own installation (a PM-managed python under ~/.hermes/tools): stdlib source
+    reads (linecache, traceback) are not Hermes state, nor is realpath() walking up through its
+    ancestors. Nor are stats in this linked worktree's git dir, where ``import cli`` looks for the
+    checkout's interrupted-pull marker."""
+    if metadata and _LINKED_GIT_DIR and _within(absolute, _LINKED_GIT_DIR):
+        return True
+    return any(_within(absolute, prefix) or (metadata and _contains(absolute, prefix))
+               for prefix in _INTERPRETER_PREFIX_STRS)
 
 
 class HomeIOGuard:
@@ -114,12 +137,8 @@ class HomeIOGuard:
                 entries = self._path_entries(path, cwd)
                 if os.path.dirname(absolute) in entries or any(_contains(absolute, entry) for entry in entries):
                     return
-            # The interpreter's own installation (a PM-managed python under ~/.hermes/tools):
-            # stdlib source reads (linecache, traceback) are not Hermes state either, nor is
-            # realpath() walking up through its ancestors.
-            for prefix in _INTERPRETER_PREFIX_STRS:
-                if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
-                    return
+            if _outside_hermes_state(absolute, metadata):
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:

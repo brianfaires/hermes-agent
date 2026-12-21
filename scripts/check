@@ -38,7 +38,7 @@ if sys.version_info < (3, 11):
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from scripts.code_health import gitio  # noqa: E402
+from scripts.code_health import bounded, gitio  # noqa: E402
 from scripts.code_health.guard_runner import IN_PROCESS_GUARDS, run_guards  # noqa: E402
 from scripts.code_health.ruff_runner import resolve_ruff  # noqa: E402
 
@@ -136,6 +136,14 @@ _DIFF_GUARDS = {
     "ty": ["scripts/ci/lint_baseline.py", "ty-gate"],
 }
 _CHECKS = (*_GUARDS, *_DIFF_GUARDS, "ruff", "health")
+# At most this many checker processes at once, across the forked guard pool and the subprocess
+# pool. An unbounded fan-out (~20 checkers plus two ty scans) swapped an 8-core, 16 GB host out;
+# a forked guard worker alone grows past 1 GB.
+_PARALLEL = 4
+# Any of these, or more than one check, makes a run a suite that goes into the host's bounded scope.
+_HEAVY = frozenset({"ty", "health", "ruff"})
+# A full run inside the host's bounded scope is stopped after this long (and its scope with it).
+_BOUNDED_TIMEOUT_S = 2400
 
 
 @dataclass
@@ -147,10 +155,12 @@ class _Job:
 
 
 def _run(job: _Job) -> tuple[int, str]:
-    proc = subprocess.run(
-        job.argv, cwd=job.cwd, env=job.env, capture_output=True, text=True, encoding="utf-8",
-        errors="replace", stdin=subprocess.DEVNULL, timeout=900, check=False,
-    )
+    # Its own process group, killed whole on timeout or signal: a timed-out lint_baseline must
+    # take its ty scans with it instead of leaving them to the user manager.
+    try:
+        proc = bounded.run_owned(job.argv, cwd=job.cwd, env=job.env, timeout=900)
+    except subprocess.TimeoutExpired:
+        return 1, f"timed out after 900s: {' '.join(job.argv)}"
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
@@ -219,13 +229,17 @@ def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, 
     if "ty" in external:
         ext_results["ty"] = _run(external.pop("ty"))
 
+    # The two pools run side by side and split the budget; either one alone gets all of it.
+    guard_workers = _PARALLEL // 2 if external else _PARALLEL
+    ext_workers = _PARALLEL - guard_workers if in_proc else _PARALLEL
+
     def _run_external() -> None:
         if not external:
             return
-        with ThreadPoolExecutor(max_workers=len(external)) as pool:
+        with ThreadPoolExecutor(max_workers=min(len(external), ext_workers)) as pool:
             ext_results.update(dict(zip(external, pool.map(_run, external.values()), strict=True)))
 
-    guard_results = run_guards(in_proc, root, on_started=_run_external) if in_proc else {}
+    guard_results = run_guards(in_proc, root, on_started=_run_external, max_workers=guard_workers) if in_proc else {}
     if not in_proc:
         _run_external()
     combined = {**guard_results, **ext_results}
@@ -307,7 +321,12 @@ def _print_results(results: dict[str, tuple[int, str]]) -> None:
             print(f"\n=== {name} ({label}) ===\n{output.rstrip()}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _needs_bounded_scope(args: argparse.Namespace) -> bool:
+    """Every run but a single light check (lefthook's pre-commit `--only shims`) is a suite."""
+    return len(args.only) > 1 or not _HEAVY.isdisjoint(args.only)
+
+
+def main(argv: list[str] | None = None, *, bound: bool = False) -> int:
     parser = argparse.ArgumentParser(prog="scripts/check", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", help=f"comma list of: {', '.join(_CHECKS)}")
@@ -319,12 +338,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--install-hook", nargs="?", const="pre-commit", choices=sorted(_HOOKS),
                         help="run on every commit (default) or every push")
     parser.add_argument("--uninstall-hook", action="store_true", help="remove our git hooks")
+    parser.add_argument("--unbounded", action="store_true",
+                        help="run here even on a host with run-bounded-check (pre-push's guards:"
+                             " a push must not queue on the host lock behind a suite)")
     args = parser.parse_args(argv)
     args.only = _selected(parser, args.only)
     if args.install_hook:
         return install_hook(args.install_hook)
     if args.uninstall_hook:
         return uninstall_hooks()
+    if bound:  # the process that owns the run (not a caller of main())
+        if _needs_bounded_scope(args) and not args.unbounded:
+            bounded.reexec_bounded([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                                   timeout_s=_BOUNDED_TIMEOUT_S)
+        bounded.kill_owned_groups_on_signals()
     try:
         results = _run_all(args)
     except RuntimeError as exc:
@@ -338,4 +365,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(bound=True))

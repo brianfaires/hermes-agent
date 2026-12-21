@@ -301,6 +301,10 @@ resvg-py are core dependencies. Do not commit generated PNG/ICO/ICNS outputs.
 
 ### Run tests
 
+A coding agent (Claude Code, Codex) verifying its own change follows
+[Verifying a change from a coding agent](agent-verification.md): lint and focused tests, each
+agent's sandbox quirks, and how checks stay bounded on a shared host.
+
 Use the canonical runner on every host:
 
 ```bash

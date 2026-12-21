@@ -55,8 +55,13 @@ def main() -> int:
     # git ls-files still names tracked files deleted from the working tree.
     files = [p for p in plain_sources(read_paths(sys.stdin.buffer.read())) if os.path.isfile(p)]
     compile_quietly = functools.partial(compileall.compile_file, quiet=2)
-    with ProcessPoolExecutor() as pool:
-        results = list(pool.map(compile_quietly, files, chunksize=64))
+    try:
+        with ProcessPoolExecutor() as pool:
+            results = list(pool.map(compile_quietly, files, chunksize=64))
+    except OSError as error:
+        # The pool's forkserver binds an AF_UNIX socket, which agent sandboxes (Codex) deny.
+        print(f"  no process pool here ({error}); test processes compile on import", flush=True)
+        return 1
     failed = [f for f, ok in zip(files, results) if not ok]
     elapsed = time.monotonic() - started
     print(f"  precompiled {len(files) - len(failed)}/{len(files)} files in {elapsed:.1f}s", flush=True)

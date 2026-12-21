@@ -334,8 +334,12 @@ def run_guards(
     root: Path,
     *,
     on_started: Callable[[], None] | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, tuple[int, str]]:
-    """Run ``names`` (all in ``IN_PROCESS_GUARDS``) with a shared index, across CPUs when safe."""
+    """Run ``names`` (all in ``IN_PROCESS_GUARDS``) with a shared index, across CPUs when safe.
+
+    ``max_workers`` caps the forked workers below the CPU count.
+    """
     root = root.resolve()
     ordered = sorted(names, key=lambda n: _COST_RANK.get(n, len(_COST_ORDER)))
     # Forked workers share preloaded text, but each would retain its own private
@@ -358,7 +362,7 @@ def run_guards(
                 index = RepoIndex(root, cache_asts=False)
             global _FORK_ROOT, _FORK_INDEX
             _FORK_ROOT, _FORK_INDEX = root, index
-            workers = min(len(ordered), _available_cpus())
+            workers = min(len(ordered), _available_cpus(), max_workers or len(ordered))
             ctx = multiprocessing.get_context("fork")
             try:
                 with ctx.Pool(processes=workers) as pool:
