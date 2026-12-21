@@ -1898,8 +1898,10 @@ def _snapshot_held_dbs(snap_dir: Path) -> set[str]:
     """
     try:
         with open(snap_dir / "manifest.json", encoding="utf-8-sig") as f:
-            files = json.load(f).get("files") or {}
+            files = json.load(f).get("files")
     except (OSError, ValueError, AttributeError):
+        return set()
+    if not isinstance(files, dict):
         return set()
     return {
         rel for rel in files
@@ -1910,7 +1912,8 @@ def _snapshot_held_dbs(snap_dir: Path) -> set[str]:
 def _newest_holders_of_missing_dbs(root: Path, present: Collection[str], exclude: str) -> dict[str, str]:
     """``{db: snapshot}``: for each DB an older snapshot holds but ``present`` lacks, its newest holder.
 
-    ``exclude`` (the snapshot just written) is never a holder.
+    ``exclude`` (the snapshot just written) is never a holder. A DB retired for good (a deleted
+    board) keeps pinning its newest holder: at most one extra snapshot per distinct DB path.
     """
     holders: dict[str, str] = {}
     for d in _published_snapshot_dirs(root):

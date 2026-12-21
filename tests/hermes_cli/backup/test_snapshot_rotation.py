@@ -160,3 +160,15 @@ def test_complete_snapshot_rotates_normally(hermes_home):
     for i in range(3):
         last = _snapshot(hermes_home, f"full{i}", keep=1)
     assert _ids(hermes_home) == [last]
+
+
+def test_malformed_older_manifest_holds_nothing(hermes_home):
+    """An older manifest whose ``files`` is not a mapping is not restorable and
+    must not break the new snapshot's rotation."""
+    bad = _snapshot(hermes_home, "bad")
+    manifest = _snap_dir(hermes_home, bad) / "manifest.json"
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "files": 5}))
+    (hermes_home / "state.db").unlink()
+    newest = _snapshot(hermes_home, "newest", keep=1)
+
+    assert _ids(hermes_home) == [newest]
