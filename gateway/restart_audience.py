@@ -5,7 +5,8 @@ platform, so one host restart posted a pair of notices per profile and platform.
 
 - the Telegram home channel of the profile that initiated the stop: the profile that sent ``/restart``,
   or the one ``hermes gateway restart`` recorded (``--initiator``, else the invoking profile). An
-  unknown initiator (crash, supervisor, host) counts as the launch profile;
+  unknown initiator (crash, supervisor, host) falls back to the launch profile's Telegram home, and
+  only when no active chat below was told;
 - every chat, on any served profile and platform, where a person took a turn in the last
   ``HUMAN_TURN_WINDOW_SECONDS``. Bot authors, internal events (kanban pings, wakes, background-process
   notices) and machine ingress (webhooks, API server) are not human turns.
@@ -232,7 +233,8 @@ class GatewayRestartAudienceMixin:
         active = list(self._active_human_targets())
         # The next boot's human-turn memory, the /restart chat included (it is answered elsewhere).
         self._restart_human_turns = [payload for payload, _source in active]
-        self._restart_targets = []
+        told: list[dict] = []
+        self._restart_targets = told
         skip_reason = self._home_shutdown_broadcast_skip_reason()
         # A takeover is no outage and a restart loop must go quiet: nobody is told, so nobody is owed.
         if self._planned_takeover_shutdown or self._home_shutdown_notice == HOME_NOTICE_MUTED:
@@ -241,25 +243,31 @@ class GatewayRestartAudienceMixin:
         excluded = set()
         if restart_source is not None:
             excluded.add(self._payload_chat(target_payload(restart_source)))
-        targets: list[tuple[dict, Any]] = active
-        home = None if skip_reason is not None else self._initiator_home_payload()
-        if skip_reason is not None:
-            logger.info("Initiator home-channel shutdown notice suppressed: %s", skip_reason)
-        elif home is not None:
-            targets.append((home, None))
         chats = set()
-        for payload, source in targets:
+
+        async def _tell(payload: dict, source: Any) -> None:
             chat = self._payload_chat(payload)
             if chat in excluded or chat in chats:
-                continue
+                return
             chats.add(chat)
             # Only a chat told "going down" is owed "back online": an opted-out, unreachable or
             # suppressed chat would otherwise keep the next boot's marker alive.
             if await self._send_audience_shutdown_notice(payload, source, msg):
-                self._restart_targets.append(payload)
-        if self._restart_targets:
+                told.append(payload)
+
+        for payload, source in active:
+            await _tell(payload, source)
+        if skip_reason is not None:
+            logger.info("Initiator home-channel shutdown notice suppressed: %s", skip_reason)
+        elif self._restart_initiator is not None or not told:
+            # An unknown initiator (supervisor, host stop) has no Telegram of its own: the launch
+            # profile's home hears only when no active chat was told, so nobody is pinged twice.
+            home = self._initiator_home_payload()
+            if home is not None:
+                await _tell(home, None)
+        if told:
             self._home_shutdown_notice = HOME_NOTICE_SENT
-        logger.info("Shutdown notice audience: %d chat(s), %d delivered", len(chats), len(self._restart_targets))
+        logger.info("Shutdown notice audience: %d chat(s), %d delivered", len(chats), len(told))
 
     async def _send_audience_shutdown_notice(self, payload: dict, source: Any, msg: str) -> bool:
         """One shutdown notice through the chat's own profile bot; True when delivered."""

@@ -1289,6 +1289,7 @@ async def test_restart_home_channel_notification_not_deduped_across_threads():
         chat_id="999",
         name="Ops Home",
     )
+    runner._resolve_restart_initiator = lambda restart_source: "default"  # known: its home is told too
 
     await runner._notify_active_sessions_of_shutdown()
 

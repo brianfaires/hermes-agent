@@ -36,6 +36,7 @@ async def test_shutdown_notice_to_active_chats_and_home_channel_honors_policy(tm
     runner._note_human_turn(source)  # a person is in this chat
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM, chat_id="home-chat", name="Telegram Home")
+    runner._resolve_restart_initiator = lambda restart_source: "default"  # known: its home is told too
 
     await runner._notify_active_sessions_of_shutdown()
 
