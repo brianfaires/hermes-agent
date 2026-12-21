@@ -15,6 +15,7 @@ import logging
 import time
 from pathlib import Path
 
+from gateway.restart_audience import recorded_recipients
 from hermes_constants import get_process_hermes_home
 from utils import atomic_json_write
 
@@ -27,7 +28,8 @@ def planned_restart_marker_path(home: Path | None = None) -> Path:
     return (home or get_process_hermes_home()) / PLANNED_RESTART_MARKER_FILENAME
 
 
-def write_planned_restart_marker(*, via_service: bool = False, detached: bool = False) -> None:
+def write_planned_restart_marker(*, via_service: bool = False, detached: bool = False,
+                                 recipients: dict | None = None) -> None:
     """Record that the running gateway is going down FOR A RESTART; never blocks the restart.
 
     One writer for both restart kinds: the gateway's own in-band shutdown (``via_service`` /
@@ -44,6 +46,7 @@ def write_planned_restart_marker(*, via_service: bool = False, detached: bool = 
                 "requested_at": time.time(),
                 "via_service": bool(via_service),
                 "detached": bool(detached),
+                **(recorded_recipients(planned_restart_marker_path()) if recipients is None else recipients),
             },
             indent=None,
         )

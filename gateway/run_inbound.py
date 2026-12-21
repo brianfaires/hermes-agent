@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seam: one-line hooks into fork-owned modules; split belongs upstream
 """Inbound message pipeline (_handle_message, text/media preparation, durable-turn markers, plugin injection) for GatewayRunner.
 
 Split out of ``gateway/run.py``; bound onto ``GatewayRunner`` via the MRO.
@@ -253,8 +254,7 @@ class GatewayInboundMixin(
                     logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
                 return None
             # The busy path charged this event on arrival; a drained follow-up must not pay twice.
-            if not getattr(event, "_bot_loop_admitted", False) and not (
-                    self._admit_bot_message_for_source(source) and self._admit_bot_chain(event)):
+            if not getattr(event, "_bot_loop_admitted", False) and not self._admit_inbound_turn(event):
                 return None
             return event, source, False
 

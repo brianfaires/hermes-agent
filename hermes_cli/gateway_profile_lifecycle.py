@@ -157,8 +157,27 @@ def host_scope_for_all_verb(owner):
     return _home_env(owner.home if owner is not None else get_default_hermes_root())
 
 
+def record_restart_initiator_here(initiator: str) -> None:
+    """Name *initiator* to the gateway of the process home, whose restart notices go to its Telegram home
+    (``gateway/restart_audience.py``). Never in another account's service home."""
+    from gateway.restart_audience import record_restart_initiator
+    if not gateway_service_writes.skips_write(
+            "the restart initiator record", "{account}'s gateway attributes this restart to no profile."):
+        record_restart_initiator(initiator, get_hermes_home())
+
+
+def take_restart_initiator(args) -> str:
+    """The profile ``gateway restart`` is attributed to: ``--initiator``, else the invoking one. Recorded
+    here for this home's gateway; ``--all`` records it in the host's home (``restart_all_verb_scope``)."""
+    from hermes_cli.gateway import _current_profile_name
+    initiator = getattr(args, "initiator", None) or _current_profile_name()
+    if not getattr(args, "all", False):
+        record_restart_initiator_here(initiator)
+    return initiator
+
+
 @contextmanager
-def restart_all_verb_scope(owner):
+def restart_all_verb_scope(owner, initiator: str | None = None):
     """``host_scope_for_all_verb`` plus the owed online notice: ``restart --all`` restarts the host.
 
     The verb stops the host with a service call or a SIGTERM, so the old process never runs the
@@ -166,9 +185,12 @@ def restart_all_verb_scope(owner):
     plain stop and every home channel stays silent — #142515's gap, on every OS. Yields the stamp
     for the caller to run once the old host is gone and before the start: a marker written while the
     old host still drains can be replayed and unlinked by it, and the new host then boots silent.
+    The *initiator* is recorded in the host's home first, while the old host can still read it.
     """
     from gateway.restart_notice import write_planned_restart_marker
     with host_scope_for_all_verb(owner):
+        if initiator:
+            record_restart_initiator_here(initiator)
         yield lambda: gateway_service_writes.skips_write(
             "the restart notice marker", "There is no safe manual equivalent: {account}'s gateway starts "
             "without its online notice to home channels.") or write_planned_restart_marker()

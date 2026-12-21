@@ -1203,7 +1203,7 @@ class GatewayBusySessionMixin:
             )
             return True  # handled (silently dropped); do not fall through
         # A steered or queued follow-up never reaches _hm_admit_event, so the budget is charged here.
-        if not (self._admit_bot_message_for_source(event.source) and self._admit_bot_chain(event)):
+        if not self._admit_inbound_turn(event):
             return True
         event._bot_loop_admitted = True
         if self._mute_drops(event):  # never steers, interrupts or queues; a bare yes/no still answers

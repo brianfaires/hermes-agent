@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import run as gateway_run
+from gateway.restart_audience import read_restart_initiator
 
 
 @pytest.fixture
@@ -45,7 +46,8 @@ def test_restart_all_stamps_the_marker_after_the_host_is_stopped(hermes_home, mo
     monkeypatch.setattr(gw, "_host_multiplexer_is_ours", lambda o: True)
 
     # The verb itself, exactly as the CLI dispatches it.
-    gw._restart_all(system=False)
+    gw._restart_all(system=False, initiator="ang")
 
     assert seen["marker_at_stop"] is False, "the still-draining old host must not see the marker"
     assert seen["marker_at_start"] is True, "the restarted host's boot pass reads this marker"
+    assert read_restart_initiator(hermes_home) == "ang", "the initiator is recorded in the host's home"
