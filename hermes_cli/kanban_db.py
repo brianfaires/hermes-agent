@@ -3441,6 +3441,8 @@ def promote_task(
         return False, (
             f"task {task_id} is {cur_status!r}; promote only applies to "
             f"'todo' or 'blocked'"
+            + (f" (release a triage task as-is with `hermes kanban unblock --reason "
+               f"\"...\" {task_id}` or the kanban_unblock tool)" if cur_status == "triage" else "")
         )
 
     # No override: claim_task demotes ready -> todo on an undone parent whichever

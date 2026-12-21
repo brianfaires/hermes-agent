@@ -535,12 +535,16 @@ KANBAN_UNBLOCK_SCHEMA = _schema(
     "kanban_unblock",
     (
         "Unblock a Kanban task. It moves to ready when all parents are done, "
-        "or todo while any parent remains open. Orchestrator-only — only "
+        "or todo while any parent remains open. A triage task (e.g. routed there "
+        "by block-loop detection) is released as-is — title, body and assignee "
+        "unchanged — and requires a reason. Orchestrator-only — only "
         "profiles with the kanban toolset can unblock routed work; "
         "dispatcher-spawned task workers never see this tool."
     ),
     {
-        "task_id": _prop("string", "Blocked task id to move to ready or parent-gated todo."),
+        "task_id": _prop("string", "Blocked, scheduled or triage task id to move to ready or parent-gated todo."),
+        "reason": _prop("string", (
+            "Why it is being released, recorded as a comment. Required for a triage task.")),
     },
     ["task_id"],
 )
