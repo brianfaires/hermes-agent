@@ -1,4 +1,4 @@
-"""What a Hermes voice call can say, on the Discord adapter: event acknowledgements
+"""What a Hermes voice call can say, on the Discord adapter: event acknowledgements, streamed replies
 and the ledger of what the call heard.
 
 Fork-owned mixin of ``DiscordAdapter``; the pieces live in the sibling modules it calls. The adapter
@@ -13,10 +13,12 @@ import json
 import logging
 import os
 import tempfile
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional
 
 from agent.i18n import t
+from gateway.platforms.base import SendResult
 from plugins.platforms.discord.voice import delivery as voice_delivery
+from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 from plugins.platforms.discord.voice_acknowledgements import select_phrase
 
 
@@ -32,6 +34,33 @@ class DiscordCallSpeechMixin:
         _playback_timeout_for_audio: Callable[[str], Any]
         _reset_voice_timeout: Callable[[int], None]
 
+    # How long a started reply may sit silent on a stalled clip synthesis before it ends there.
+    STREAMED_TTS_STALL_SECONDS = 12.0
+
+    def _streaming_voice_guild(self, chat_id: str) -> Optional[int]:
+        """Guild whose connected call is bound to ``chat_id`` and plays through a mixer, else None."""
+        for gid, text_ch_id in self._voice_text_channels.items():
+            if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid) and self._voice_mixers.get(gid) is not None:
+                return gid
+        return None
+
+    def streams_tts_for_chat(self, chat_id: str) -> bool:
+        """True when a reply for ``chat_id`` can start speaking on its first clip
+        (:meth:`play_tts_clips`): the chat's call is connected and mixed."""
+        return self._streaming_voice_guild(chat_id) is not None
+
+    async def play_tts_clips(self, chat_id: str, clips: AsyncIterator[str], *,
+                             complete: Optional[Callable[[], bool]] = None) -> SendResult:
+        """Speak a reply whose audio arrives as ordered clip files: the first plays as soon as it
+        decodes, each later one gaplessly behind it (``voice/streamed_reply.py``). Leaving the call,
+        ``stop_speech`` or a stalled clip ends it early. ``success`` means a clip played;
+        ``complete`` is the producer's word that every clip arrived (for the delivery ledger)."""
+        gid = self._streaming_voice_guild(chat_id)
+        mixer = self._voice_mixers.get(gid) if gid is not None else None
+        if mixer is None:
+            await close_clip_source(clips)
+            return SendResult(success=False, error="not in a mixed voice call")
+        return SendResult(success=await play_clips(self, self._mixer_module(), gid, mixer, clips, complete))
 
     async def _text_to_speech(self, phrase: str, audio_path: str) -> dict[str, Any]:
         from tools.tts_tool import text_to_speech_tool
