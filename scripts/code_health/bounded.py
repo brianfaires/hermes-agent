@@ -71,8 +71,10 @@ def _user_manager_reachable() -> bool:
     if not (shutil.which("systemd-run") and shutil.which("systemctl")):
         return False
     env = dict(os.environ)
-    runtime = env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")  # windows-footgun: ok — POSIX only
-    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
+    # `or`, not setdefault: an empty value means unset, as in the wrapper's ${VAR:-default}.
+    runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"  # windows-footgun: ok — POSIX only
+    env["XDG_RUNTIME_DIR"] = runtime
+    env["DBUS_SESSION_BUS_ADDRESS"] = env.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path={runtime}/bus"
     try:
         probe = subprocess.run(
             ["systemctl", "--user", "show-environment"], env=env, stdin=subprocess.DEVNULL,

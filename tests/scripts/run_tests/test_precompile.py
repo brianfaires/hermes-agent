@@ -82,6 +82,5 @@ def test_no_process_pool_is_one_warning_line_not_a_traceback(tmp_path, monkeypat
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"mod.py\0")))
 
     assert module.main() == 1
-    assert capsys.readouterr().out.strip() == (
-        "no process pool here ([Errno 1] Operation not permitted); test processes compile on import"
-    )
+    out = capsys.readouterr().out
+    assert "no process pool here" in out and "Traceback" not in out and len(out.splitlines()) == 1

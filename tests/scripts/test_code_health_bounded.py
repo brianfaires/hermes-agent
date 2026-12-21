@@ -146,6 +146,23 @@ def test_the_wrapper_is_used_only_where_a_user_manager_answers(
 
 
 @pytest.mark.platforms("linux")
+def test_an_empty_runtime_dir_gets_the_wrappers_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # run-bounded-check reads ${XDG_RUNTIME_DIR:-/run/user/<uid>}: empty means unset, and the
+    # probe must agree, or a normal host's checks would run unbounded.
+    bin_dir = _fake_host(tmp_path, manager_answers=True)
+    (bin_dir / "systemctl").write_text(
+        '#!/bin/sh\n[ "$XDG_RUNTIME_DIR" = "/run/user/$(id -u)" ] && '
+        '[ "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=$XDG_RUNTIME_DIR/bus" ]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "")
+    monkeypatch.setattr(bounded, "inside_bounded_scope", lambda: False)
+    assert bounded.wrapper_for_this_run() == str(bin_dir / "run-bounded-check")
+
+
+@pytest.mark.platforms("linux")
 def test_the_shell_twin_runs_directly_where_no_user_manager_answers(tmp_path: Path) -> None:
     bin_dir = _fake_host(tmp_path, manager_answers=False)
     cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")

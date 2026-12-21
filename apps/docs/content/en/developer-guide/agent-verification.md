@@ -109,4 +109,8 @@ read-only), so leave the change uncommitted for the session owner.
 **Claude Code.** An interactive session has no OS sandbox by default: commands run as you, with the
 live Hermes home in reach, so the rules above are what keep it safe. Under Hermes's `claude-worker`
 harness, the guard hook refuses `systemctl` and writes outside the worktree, the task directory and
-the temp dir; the checks still run bounded, because the entry points start the wrapper themselves.
+the temp dir; the checks still run bounded where the user systemd manager answers, because the
+entry points start the wrapper themselves.
+
+Running unbounded in a sandbox also skips the wrapper's host-wide lock, so a sandboxed check can
+overlap a bounded suite: prefer one focused test file over a directory there.
