@@ -126,11 +126,12 @@ async def edit_preview_to_final(adapter: Any, chat_id: str, message_id: str, con
 
 
 async def edit_streamed_message(consumer: Any, source: Any, response: dict, content: str, *, sk: str,
-                                ok: tuple, fail_result: str, fail_exc: str) -> None:
+                                ok: tuple, fail_result: str, fail_exc: str, spoken: Any = None) -> None:
     """Edit the consumer's message in place with ``content``; on success mark
     ``response["already_sent"]`` and log ``ok``. A returned failure logs ``fail_result`` as
     ``(session, error)`` and an exception logs ``fail_exc`` as ``(session, exc)``; either way
-    ``already_sent`` stays unset so the normal final send delivers the content."""
+    ``already_sent`` stays unset so the normal final send delivers the content. ``spoken`` (a
+    turn's spoken summary, ``gateway/voice_summary.py``) runs only on a positive edit receipt."""
     try:
         result = await edit_preview_to_final(
             consumer.adapter, source.chat_id, consumer.message_id, content, getattr(consumer, "metadata", None),
@@ -145,3 +146,5 @@ async def edit_streamed_message(consumer: Any, source: Any, response: dict, cont
         return
     response["already_sent"] = True
     logger.info(*ok)
+    if spoken is not None and getattr(result, "success", False) is True:
+        await spoken(consumer.adapter, content, getattr(consumer, "metadata", None))
