@@ -295,6 +295,9 @@ worktrees:
   install_state_retention_days: 14  # dependency state of a missing checkout outside .worktrees/ and
                                # the data root, unused this long, is reclaimed; 0 keeps it forever.
                                # Read from the root profile's config: its profiles share installs/
+  install_state_keep_recent: 2 # dependency state of checkouts that still exist: besides the live
+                               # install, the 2 most recently used idle ones are kept and older idle
+                               # ones reclaimed (rebuilt on next use); 0 = off. Also root config.
 ```
 
 There is no limit on how many trees may exist: hundreds of parallel subagents
