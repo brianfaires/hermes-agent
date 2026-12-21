@@ -174,6 +174,7 @@ async def play_clips(adapter: Any, voice_mixer: Any, guild_id: int, mixer: Any,
     if receiver:
         receiver.pause()
     try:
+        await adapter.voice_progress_lines.yield_to_reply(guild_id)
         while (path := await _next_clip(adapter, clips, speech, ended)) is not None:
             pcm = await asyncio.to_thread(voice_mixer.decode_to_pcm, path)
             if not pcm:

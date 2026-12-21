@@ -294,6 +294,7 @@ except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
 from plugins.platforms.discord.voice import delivery as voice_delivery
+from plugins.platforms.discord.voice.progress_lines import VoiceProgressLines
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -754,6 +755,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_mode_getter: Optional[Callable] = None  # set by run.py
         # Continuous voice mixer per guild (ambient bed + ducked speech) so acks/TTS/thinking overlap.
         self._voice_mixers: dict[int, Any] = {}  # guild_id -> VoiceMixer
+        self.voice_progress_lines = VoiceProgressLines(self, _voice_mixer_module)  # spoken mid-turn commentary
         self._ambient_pcm_cache: Optional[bytes] = None  # decoded ambient bed
         self._voice_fx_cfg: dict[str, Any] = self._load_voice_fx_config()
         # Grok Voice in voice channels (voice.grok_live.discord): per-guild sessions. The gateway
@@ -3157,6 +3159,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 task.cancel()
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
+            self.voice_progress_lines.forget(guild_id)
             voice_delivery.ledger_for(self).clear(guild_id)
 
     async def play_in_voice_channel(self, guild_id: int, audio_path: str) -> bool:
@@ -3175,6 +3178,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 decode_to_pcm = _voice_mixer_module().decode_to_pcm
                 pcm = await asyncio.to_thread(decode_to_pcm, audio_path)
                 if pcm:
+                    await self.voice_progress_lines.yield_to_reply(guild_id)
                     clip = await self._speak_on_mixer(guild_id, mixer, pcm, playback_timeout)
                     self._record_clip_delivery(guild_id, voice_delivery.REPLY, "", clip,
                                                voice_delivery.current_reply_speaker())

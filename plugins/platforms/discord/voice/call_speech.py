@@ -24,6 +24,7 @@ from plugins.platforms.discord.voice_acknowledgements import select_phrase
 
 class DiscordCallSpeechMixin:
     if TYPE_CHECKING:  # the adapter's
+        voice_progress_lines: Any
         _voice_mixers: dict[int, Any]
         _voice_text_channels: dict[int, int]
         _voice_fx_cfg: dict[str, Any]
@@ -115,6 +116,9 @@ class DiscordCallSpeechMixin:
         # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
         if event != "tool_call" and mixer.speech_active:
             return skip("speech is already playing")
+        # The tool-call ack never layers over a progress line, which already said what is happening.
+        if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
+            return skip("a progress line is playing")
         binding = self._voice_text_channels.get(guild_id)
         import uuid as _uuid
         audio_path = os.path.join(
@@ -134,6 +138,8 @@ class DiscordCallSpeechMixin:
                 return skip("the voice call changed during synthesis")
             if event != "tool_call" and mixer.speech_active:
                 return skip("speech started during synthesis")
+            if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
+                return skip("a progress line started during synthesis")
             clip = await self._speak_on_mixer(guild_id, mixer, pcm, await self._playback_timeout_for_audio(actual))
             self._record_clip_delivery(guild_id, voice_delivery.ACK, phrase, clip, speaker)
             self._reset_voice_timeout(guild_id)
