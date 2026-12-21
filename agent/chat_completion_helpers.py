@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork seam: fallback_activated emit on turn fallback (G3, +2 lines); split belongs upstream
 """API-call helpers extracted from :class:`AIAgent`: non-streaming and streaming
 request drivers, request kwargs builder, assistant-message materializer,
 provider-fallback activator, max-iterations handler, per-turn resource cleanup.
@@ -47,6 +48,7 @@ from agent.audio_eviction_policy import prepare_audio_for_route
 from agent.process_transport import waits_like_local
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
+from agent.fallback_hook import emit_fallback_activated
 from agent.message_sanitization import (
     _sanitize_messages_surrogates, _sanitize_surrogates, _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, strip_images_for_rejecting_model,
@@ -2017,6 +2019,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             from agent.native_compaction import resolve_native_compaction_capabilities
             agent.runtime_capabilities = resolve_native_compaction_capabilities(
                 model=agent.model, base_url=agent.base_url, provider=fb_provider, is_codex_backend=fb_provider == "openai-codex")
+            emit_fallback_activated(old_provider=old_provider, old_model=old_model, new_provider=agent.provider, new_model=agent.model, stage="agent_turn",
+                                    reason=reason, session_id=getattr(agent, "session_id", ""), platform=getattr(agent, "platform", ""), api_mode=agent.api_mode)
             return True
         except Exception as e:
             if fb_provider == "nous":

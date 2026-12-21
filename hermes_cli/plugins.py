@@ -123,6 +123,9 @@ VALID_HOOKS: set[str] = {
     # {"action": "continue", "message"} (or Claude-Code Stop {"decision": "block", "reason"}) to keep
     # going; anything else finishes. Bounded by agent.max_verify_nudges.
     "pre_verify", "pre_api_request", "post_api_request", "api_request_error",
+    # fallback_activated: a fallback provider/model took effect (turn-time switch, init-time chain,
+    # or an auth-resolution walk before the agent exists). Observer; route identifiers only.
+    "fallback_activated",
     # pre/post_auxiliary_call: once per physical provider attempt of an auxiliary LLM call
     # (agent/auxiliary_hooks.py — titling, compression, MoA, vision, approval, ...). Same payload
     # shape as pre/post_api_request plus ``aux_task``; distinct events so turn-scoped
@@ -212,7 +215,7 @@ VALID_HOOKS: set[str] = {
     # hatches. Kwargs: surface, command (canonical), alias_used, args_raw, session_key, platform.
     # Observer-first (#64204, #64182 rule 3); a directive-shaped return gets a debug log so future
     # block/rewrite adopters are discoverable once the middleware variant ships (#64231 taxonomy).
-    "pre_command",
+    "pre_command", "post_cron_run",  # post_cron_run: observer after a cron run's delivery (hooks.md)
     "post_compaction",  # once per committed compaction on every path; observer (hooks.md, #118382)
     # post_curator_run: after a curator pass wrote logs/curator/<run>/ (run.json + REPORT.md). Kwargs:
     # run_dir, run_json_path, report_md_path, dry_run. Observer; returns ignored.

@@ -448,6 +448,28 @@ other environment data must not silently mutate a session's cached prompt.
 Such a hook needs a concrete consumer and the same frozen/resume-safe semantics
 before it can be added.
 
+### `post_cron_run`
+
+Fires once per completed cron run, after the output is saved and the result delivered (or the delivery decision made), so a plugin can record or mirror the outcome.
+
+```python
+def my_callback(job_id: str, execution_id: str, success: bool, error: str | None,
+                final_response: str, output_file, **kwargs):
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `job_id` | `str` | The cron job that ran. |
+| `execution_id` | `str` | This run's execution id. |
+| `success` | `bool` | Final verdict, after the `[CRON_FAILURE]` marker, interruption and empty-response checks. |
+| `error` | `str \| None` | Failure reason when `success` is false. |
+| `final_response` | `str` | The agent's final answer (empty on failure). |
+| `output_file` | `Path \| None` | The saved output file; `None` when the job removed itself. |
+
+**Fires:** on the run's own thread inside the job's owning profile scope, so `get_hermes_home()` is that profile's home. When the gateway hands the run to a restart-safe external worker, the hook fires in that worker, which loads the owning profile's plugins first. Runs that lose fire-claim ownership, are cancelled, or are interrupted by shutdown do not fire it.
+
+**Return value:** Ignored. A callback that raises is logged and skipped; the run is recorded as usual. Callbacks are bounded by `plugins.hook_callback_timeout`; a hung callback is abandoned and never stalls the scheduler beyond that bound.
+
 ### Shipped plugin-hook catalog
 
 Payload fields below are the exact event-specific fields supplied by each call site. For backward compatibility, `PluginManager` also adds `telemetry_schema_version="hermes.observer.v1"` to every plugin-hook callback. That legacy envelope marker does not mean all hook payloads share one semantic schema; new versioned contracts belong to their concrete event or capability family.
@@ -467,6 +489,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `pre_api_request` | Observer | Per provider attempt, immediately before the request; return ignored. | `task_id`, `turn_id`, `api_request_id`, `session_id`, `user_message`, `conversation_history`, `platform`, `model`, `provider`, `base_url`, `api_mode`, `api_call_count`, `retry_count`, `request_messages`, `message_count`, `tool_count`, `approx_input_tokens`, `request_char_count`, `max_tokens`, `started_at`, `middleware_trace`, `request` | High sensitivity: legacy `user_message`, `conversation_history`, and `request_messages` are intentionally raw; prefer sanitized `request`. |
 | `post_api_request` | Observer | After normalized provider success; return ignored. | `task_id`, `turn_id`, `api_request_id`, `session_id`, `platform`, `model`, `provider`, `base_url`, `api_mode`, `api_call_count`, `api_duration`, `started_at`, `ended_at`, `finish_reason`, `message_count`, `response_model`, `response`, `usage`, `assistant_message`, `assistant_content_chars`, `assistant_tool_call_count` | Sanitized `response` is available, but raw normalized `assistant_message` may contain model/user content; `usage` is accounting data. |
 | `api_request_error` | Observer | On each failed provider attempt; return ignored. | `task_id`, `turn_id`, `api_request_id`, `session_id`, `platform`, `model`, `provider`, `base_url`, `api_mode`, `api_call_count`, `api_duration`, `started_at`, `ended_at`, `status_code`, `retry_count`, `max_retries`, `retryable`, `reason`, `error`, `request` | Error text may contain provider/user data; `request` is intended to be sanitized. |
+| `fallback_activated` | Observer | After a usable fallback route is selected; return ignored. | `session_id`, `old_provider`, `old_model`, `provider`, `model`, `fallback_provider`, `fallback_model`, `stage`, `reason`, `profile_name`, `platform`, `api_mode` | Route identifiers and owner/session metadata; no transcript, raw error, endpoint or credential. |
 | `pre_auxiliary_call` | Observer | Per provider attempt of an auxiliary LLM call (titling, compression, MoA, vision, approval, ...), immediately before the request; return ignored. | `aux_task`, `task_id`, `turn_id`, `session_id`, `platform` (the parent turn's, empty outside a turn), `api_request_id`, `api_call_count`, `retry_count`, `streaming`, `model`, `provider`, `base_url`, `api_mode`, `request_messages`, `system_prompt`, `message_count`, `tool_count`, `approx_input_tokens`, `request_char_count`, `max_tokens`, `started_at`, `request` | `request_messages` is raw (compression sees the whole transcript); prefer sanitized `request`. |
 | `post_auxiliary_call` | Observer | After the same attempt returns or raises; return ignored. | `pre_auxiliary_call` identity fields plus `api_duration`, `ended_at`, `finish_reason`, `response_model`, `usage`, `response`, `assistant_content_chars`, `assistant_tool_call_count`, `error`, `error_type` (`None` on success; `usage`/`response` are `None` on error and for `streaming=True`) | Sanitized `response`; `usage` is accounting data; `error` may contain provider text. |
 | `on_stream_start` | Observer | Dispatched when a streaming LLM response begins; delivered off the token path via a host-owned bounded queue with one worker per callback; return ignored. | `turn_id`, `iteration`, `session_id`, `model`, `provider`, `surface` | Identifiers and routing metadata only. |
@@ -482,6 +505,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `on_session_delete` | Observer | After a session delete or deliberate archive commits (CLI, TUI, Desktop/dashboard, gateway API, sweeps, prune); return ignored. | `session_id`, `reason`, `profile`, optional `deleted_ids` (full set when more than one row went), `sessions_dir` | Session identifiers only; no message content. |
 | `post_compaction` | Observer | Once per committed compaction, on every path: automatic and manual compaction in the agent loop (CLI, TUI, Desktop, gateway hygiene, overflow recovery), the gateway's `/compress` (`session.mutate compress`), Codex app-server compactions, micro-compaction and proactive tool-result pruning. Not fired for attempts that changed nothing (aborted, blocked, refused). Timeout-bounded; return ignored. | `session_id`, `old_session_id`, `kind`, `reason`, `before_tokens`, `after_tokens`, `messages_removed` | Identifiers and counts only. |
 | `post_curator_run` | Observer | After a curator pass wrote its per-run report (`logs/curator/<run>/run.json` + `REPORT.md`), in the process that ran the pass. Return ignored. | `run_dir`, `run_json_path`, `report_md_path`, `dry_run` | Local filesystem paths; the report names skills. |
+| `post_cron_run` | Observer | Once per completed cron run, after save and delivery; return ignored. | `job_id`, `execution_id`, `success`, `error`, `final_response`, `output_file` | Full final response and output path. |
 | `pre_background_review` | Directive/control | Once per automatic memory/skill review (never `/refine`), after the review fork is built and before its first request. Python plugins only; fail-open. | `model`, `provider`, `routed`, `parent_model`, `parent_provider`, `review_memory`, `session_id`, `platform` | Model routing identifiers only; no conversation content, base URL or credentials. |
 | `agent_loop_stopped` | Observer | Immediately after a real running agent is interrupted — gateway `_interrupt_and_clear_session` or TUI/desktop `session.interrupt`; return ignored. | `session_key`, `platform`, `reason`, `invalidation_reason` | Session/routing identifiers and interruption reasons; no message body. |
 | `on_skill_lifecycle` | Observer | After an authoritative skill-usage state change; return ignored. | `action`, `skill_name`, `provenance`, `task_id`, `session_id`, `use_count`, `reused`, `reuse_after_patch` | Exposes the local skill name and provenance. |
@@ -2031,6 +2055,12 @@ Fires after a provider response has been normalized successfully. This is observ
 #### `api_request_error`
 
 Fires for a failed provider attempt with status/retry timing, an `error` object, and sanitized `request`. This is observer-only. Error messages may still contain provider or user data.
+
+#### `fallback_activated`
+
+Emitted after a fallback route is selected during agent construction, within a turn, or CLI/TUI/shared runtime resolution. Construction emits only after it succeeds and has a session ID. Runtime resolution may precede session creation, so `session_id` and `platform` can be empty. `stage` distinguishes `agent_init`, `agent_turn`, `cli_runtime`, `tui_runtime` and `runtime_resolution`; `reason` is a structured label (a `FailoverReason` value such as `rate_limit` for a turn, `provider_resolution` or `auth_resolution` otherwise).
+
+A fact means a usable provider/model was selected, not that an inference or delivery succeeded. Failed candidates, ordinary API errors and successful manual model switches do not emit it. Auxiliary calls use their existing observer hooks. This observer does not alter routing, schemas or conversation history; callback failures do not block fallback. The provider's own (redacted) error stays in the in-chat fallback notice and is not part of this payload.
 
 ### Auxiliary-call observer hooks
 
