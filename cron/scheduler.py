@@ -2350,9 +2350,9 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None):
     from agent.fast_mode import tier_agent_kwargs
     from agent.session_type_overrides import apply_session_type_overrides
+    from gateway.session_worker_construct import provider_routing_kwargs
     runtime = setup.runtime
-    pr = _cfg.get("provider_routing") or {}
-    return AIAgent(
+    agent = AIAgent(
         model=setup.model,
         api_key=runtime.get("api_key"),
         base_url=runtime.get("base_url"),
@@ -2369,11 +2369,9 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         prefill_messages=setup.prefill_messages,
         fallback_model=setup.fallback_model,
         credential_pool=setup.credential_pool,
-        providers_allowed=pr.get("only"),
-        providers_ignored=pr.get("ignore"),
-        providers_order=pr.get("order"),
-        provider_sort=pr.get("sort"),
-        openrouter_min_coding_score=(_cfg.get("openrouter") or {}).get("min_coding_score"),
+        # The same provider_routing keys (require_parameters, data_collection included) and
+        # min_coding_score validation as the chat and Kanban surfaces.
+        **provider_routing_kwargs(_cfg),
         enabled_toolsets=_resolve_cron_enabled_toolsets(job, _cfg),
         disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
         quiet_mode=True,
@@ -2386,6 +2384,11 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         session_id=session_id,
         session_db=session_db, persistence=persistence,
     )
+    # A fallback takeover re-resolves effort for the new model through the job's own rule (job pin,
+    # then per-model, then the platform_agent_overrides.cron row), not the profile's bare config.
+    cfg = _cfg if isinstance(_cfg, dict) else {}
+    agent.reasoning_config_resolver = lambda model: _resolve_job_reasoning_config(job, cfg, str(model or ""))
+    return agent
 
 
 class _FireAudit:

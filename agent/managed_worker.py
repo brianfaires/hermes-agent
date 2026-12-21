@@ -465,6 +465,8 @@ def execute(frame, channel, controls_in=None):
                 tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
                                                                                          **tool_frame(call_id, name, args, result)))
             controls.agent = agent
+            # A fallback-model takeover keeps the session's own effort (card pin, session-type row).
+            agent.reasoning_config_resolver = policy.reasoning_config_for
             interval = activity_frame_interval(frame)
             if interval is not None:
                 from agent.memory_provider import spawn_context_thread

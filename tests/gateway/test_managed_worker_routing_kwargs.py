@@ -13,9 +13,10 @@ ROUTING = {'only': ['Anthropic'], 'ignore': ['DeepInfra'], 'order': ['Anthropic'
            'require_parameters': True, 'data_collection': 'deny'}
 
 
-def _built_agent_kwargs(tmp_path, monkeypatch, *, source='cli', **sections):
+def _built_agent_kwargs(tmp_path, monkeypatch, *, source='cli', request=None, **sections):
     """The ``AIAgent`` kwargs a managed worker builds for a session of *source* whose frozen config
-    carries *sections* over an OpenAI route."""
+    carries *sections* over an OpenAI route (*request* over its creation request); the built agent
+    rides under ``'_agent'``."""
     from agent import managed_worker as worker
     frame, _ = assignment(tmp_path, monkeypatch)
     config = json.loads(frame['policy']['config_json'])
@@ -23,13 +24,16 @@ def _built_agent_kwargs(tmp_path, monkeypatch, *, source='cli', **sections):
     config.update(sections)
     config['model'] = {**config.get('model', {}), 'default': 'gpt-5.5', 'provider': 'openai',
                        'base_url': 'https://api.openai.com/v1'}
-    frame = {**frame, 'policy': {**frame['policy'], 'source': source, 'model': 'gpt-5.5',
-                                 'config_json': json.dumps(config)}}
+    policy = {**frame['policy'], 'source': source, 'model': 'gpt-5.5', 'config_json': json.dumps(config)}
+    if request:
+        policy['request_json'] = json.dumps({**json.loads(policy['request_json']), **request})
+    frame = {**frame, 'policy': policy}
     built = {}
 
     class Agent:
         def __init__(self, **kwargs):
-            built.update(kwargs)
+            built.update(kwargs, _agent=self)
+            self.model, self.reasoning_config = kwargs['model'], kwargs['reasoning_config']
             self.session_prompt_tokens = self.session_completion_tokens = 0
         def run_conversation(self, text, **kwargs):
             return {'final_response': 'ok', 'completed': True}
@@ -114,3 +118,50 @@ def test_routing_kwargs_take_the_session_types_tier(tmp_path, source, agent, row
     built = routing_agent_kwargs(policy.session_type_config(policy.config()), 'gpt-5.5', 'openai',
                                  'https://api.openai.com/v1')
     assert (built['service_tier'], built['request_overrides']) == (tier, overrides)
+
+
+def _take_over(agent, model, monkeypatch, profile):
+    """A fallback-model takeover's effort step, with *profile* as what a bare config read returns."""
+    from agent.chat_completion_helpers import _reresolve_fallback_reasoning_config
+    monkeypatch.setattr('hermes_cli.config.load_config', lambda: profile)
+    agent.model = model
+    _reresolve_fallback_reasoning_config(agent)
+    return agent.reasoning_config
+
+
+ROW = {'platform_agent_overrides': {'kanban': {'reasoning_effort': 'low'}}}
+
+
+def test_fallback_takeover_keeps_the_kanban_rows_effort(tmp_path, monkeypatch):
+    built = _built_agent_kwargs(tmp_path, monkeypatch, source='kanban', agent={'reasoning_effort': 'high'}, **ROW)
+    assert _take_over(built['_agent'], 'claude-sonnet-5', monkeypatch, {'agent': {'reasoning_effort': 'high'}}) == {
+        'enabled': True, 'effort': 'low'}
+
+
+def test_fallback_takeover_keeps_the_cards_effort(tmp_path, monkeypatch):
+    """A card's ``reasoning_effort`` (``--reasoning``, pinned into the frozen config at creation) beats the
+    row on the primary and keeps beating it, and the profile, on the fallback model."""
+    built = _built_agent_kwargs(tmp_path, monkeypatch, source='kanban', request={'reasoning': 'xhigh'},
+                                agent={'reasoning_effort': 'xhigh'}, **ROW)
+    assert built['reasoning_config'] == {'enabled': True, 'effort': 'xhigh'}
+    assert _take_over(built['_agent'], 'claude-sonnet-5', monkeypatch, {'agent': {'reasoning_effort': 'high'}}) == {
+        'enabled': True, 'effort': 'xhigh'}
+
+
+def test_agent_without_a_resolver_keeps_the_profile_resolution(monkeypatch):
+    """Surfaces that install no resolver (interactive chat) re-resolve from config as before."""
+    from types import SimpleNamespace
+    agent = SimpleNamespace(model='gpt-5.5', reasoning_config=None)
+    profile = {'agent': {'reasoning_effort': 'high', 'reasoning_overrides': {'claude-sonnet-5': 'minimal'}}}
+    assert _take_over(agent, 'claude-sonnet-5', monkeypatch, profile) == {'enabled': True, 'effort': 'minimal'}
+    assert _take_over(agent, 'gpt-5.4', monkeypatch, profile) == {'enabled': True, 'effort': 'high'}
+
+
+def test_a_failing_resolver_keeps_the_current_effort(monkeypatch):
+    from types import SimpleNamespace
+
+    def broken(model):
+        raise RuntimeError('config unreadable')
+    agent = SimpleNamespace(model='gpt-5.5', reasoning_config={'enabled': True, 'effort': 'low'},
+                            reasoning_config_resolver=broken)
+    assert _take_over(agent, 'claude-sonnet-5', monkeypatch, {}) == {'enabled': True, 'effort': 'low'}
