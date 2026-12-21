@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
+from hermes_cli.worktree_custody import legacy_mutation_guard, lifecycle_blocker
 from utils.git import run_git
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,10 @@ def _git(args: list, cwd: str, timeout: int = 15) -> subprocess.CompletedProcess
         return subprocess.CompletedProcess(args=["git", *args], returncode=1, stdout="",
                                            stderr=FILTER_DISCOVERY_FAILED)
     try:
-        return run_git(args, cwd=cwd, env=guarded[1], timeout=timeout, git=guarded[0])
+        with legacy_mutation_guard(cwd, args) as why:
+            if why:
+                return subprocess.CompletedProcess(args, 1, "", why)
+            return run_git(args, cwd=cwd, env=guarded[1], timeout=timeout, git=guarded[0])
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args=["git", *args], returncode=124, stdout="",
                                            stderr=f"timeout after {timeout}s")
@@ -135,6 +139,9 @@ def _archive_untracked(tree: Path, untracked: list[str]) -> Optional[Path]:
 def _classify_tree(_ops, repo_root: str, entry: Path, merge_cache, remote_heads) -> tuple[str, str, list[str]]:
     """Return (verdict, reason, untracked) for one tree under ``.worktrees/``."""
     path = str(entry)
+    blocked = lifecycle_blocker(repo_root, path=path)
+    if blocked:
+        return "keep", blocked, []
     if _KANBAN_RE.match(entry.name):
         return "keep", "kanban task tree (owned by kanban gc)", []
     if _ops._worktree_lock_is_live(repo_root, path, timeout=5) == "live":
@@ -338,6 +345,10 @@ def reclaim_worktrees(
     for record in records:
         if record.verdict not in _REAP_VERDICTS:
             continue
+        blocked = lifecycle_blocker(repo_root, path=record.path)
+        if blocked:
+            actions.append(f"kept {record.name} ({blocked})")
+            continue
         if dry_run:
             actions.append(f"would remove {record.name} ({record.reason})")
             continue
@@ -448,6 +459,10 @@ def reclaim_branches(
     actions: list[str] = []
     for record in records:
         if record.verdict != "delete":
+            continue
+        blocked = lifecycle_blocker(repo_root, branch=record.name)
+        if blocked:
+            actions.append(f"kept branch {record.name} ({blocked})")
             continue
         if dry_run:
             actions.append(f"would delete branch {record.name} ({record.reason})")

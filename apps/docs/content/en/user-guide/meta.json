@@ -24,6 +24,7 @@
     "multi-profile-gateways",
     "multi-connection-desktop",
     "git-worktrees",
+    "worktree-custody",
     "docker",
     "security",
     "checkpoints-and-rollback"

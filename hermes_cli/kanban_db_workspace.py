@@ -59,11 +59,15 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     :func:`noninteractive_repo_git_env` (GHSA-7x36-8jrh-v4pw): the dispatcher runs ``worktree add``
     unattended, which executes the repo's hooks, ``core.fsmonitor`` and smudge filters.
     """
+    from hermes_cli.worktree_custody import legacy_mutation_guard
     from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, workspace_git
     guarded = workspace_git(repo_root, worktree_add=args[:2] == ("worktree", "add"))
     if guarded is None:
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
-    return run_git(["-C", str(repo_root), *args], cwd=None, env=guarded[1], timeout=timeout, git=guarded[0])
+    with legacy_mutation_guard(repo_root, args) as why:
+        if why:
+            return subprocess.CompletedProcess(args, 1, "", why)
+        return run_git(["-C", str(repo_root), *args], cwd=None, env=guarded[1], timeout=timeout, git=guarded[0])
 
 
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -96,6 +100,8 @@ _ANY_LIVE_PATHS_SQL = (
 def _conn_uses_path(
     conn: sqlite3.Connection, task_id: str, key: str, *, exclude_task_id: bool = True
 ) -> bool:
+    if custody_under(conn, key):
+        return True
     if exclude_task_id:
         rows = conn.execute(_OTHER_LIVE_PATHS_SQL, (task_id,)).fetchall()
     else:
@@ -180,7 +186,7 @@ def _workspace_in_use_by_other(
     try:
         if _conn_uses_path(conn, task_id, key):
             return "shared"
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
         _kb._log.warning("Cannot read live workspaces for task %s: %s", task_id, exc)
         return "unknown"
     try:
@@ -192,7 +198,7 @@ def _workspace_in_use_by_other(
         try:
             if _other_board_uses_path(db_file, task_id, key):
                 return "shared"
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
             _kb._log.warning(
                 "Cannot read board db %s for task %s: %s", db_file, task_id, exc,
             )
@@ -425,6 +431,8 @@ def _cleanup_worktree_workspace(
     ref; any doubt (dirty, unpushed, unresolvable repo, failing git) preserves
     it. The auto-generated ``wt/<task-id>`` branch is deleted with it; custom
     branches are kept. Best-effort."""
+    if retains_checkout(task_id, path, branch_name):
+        return
     try:
         from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty
     except Exception:
@@ -759,9 +767,11 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
             if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
                 _ensure_git_worktree(fallback_root, fallback, branch_name)
                 return fallback.resolve(strict=False), branch_name
-        # No repo to anchor a fallback on (or the occupied path IS this task's
-        # own canonical worktree): keep the legacy reuse rather than fail dispatch.
-        return requested_resolved, actual_branch or branch_name
+        raise ValueError(
+            f"task {task.id}: branch ownership conflict at {requested_resolved}: "
+            f"expected {branch_name!r}, found {actual_branch!r}; explicitly adopt "
+            "the checkout or choose an unoccupied path"
+        )
 
     repo_root = _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
@@ -834,3 +844,8 @@ def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) ->
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb
+from hermes_cli.kanban_checkout import (
+    adopt_checkout, adopt_task_checkout, custody_under, default_shipped_disposition, get_checkout,
+    preflight_worktree_path, recover_checkout, resolve_task_checkout, retains_checkout,
+    set_checkout_disposition, transfer_checkout,
+)

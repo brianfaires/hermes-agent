@@ -93,6 +93,7 @@ def _linked_worktree(project: Path, tmp_path: Path) -> Path:
 # Production removal paths; each returns (root that goes away, sibling root that stays, remove()).
 def _kanban_worktree(project, tmp_path, monkeypatch):
     from hermes_cli import kanban_db_workspace as kbw
+    monkeypatch.setattr(kbw, "retains_checkout", lambda *_a: False)  # the fork keeps it: see below
     wt = _linked_worktree(project, tmp_path)
     return wt, project, lambda: kbw._cleanup_worktree_workspace("t1", str(wt), "wt/t1")
 
@@ -169,6 +170,25 @@ def test_workspace_removal_releases_only_its_language_servers(entry, mock_pyrigh
             assert client.workspace_folders == [kept_s] and client.is_running
         assert svc.release_workspace(gone_s) == 0
         assert check_edit(svc, kept / "x.py").diagnostics
+    finally:
+        svc.shutdown()
+
+
+@pytest.mark.parametrize("mock_pyright", [False, True], ids=["single-root", "multi-root"], indirect=True)
+def test_retained_kanban_checkout_keeps_its_language_servers(mock_pyright, project, tmp_path, monkeypatch):
+    """Native closeout retains custody; a retained live checkout must not lose its servers."""
+    from hermes_cli import kanban_db_workspace as kbw
+    checkout = _linked_worktree(project, tmp_path)
+    svc = _service()
+    monkeypatch.setattr(agent.lsp, "_service", svc)
+    try:
+        assert check_edit(svc, checkout / "x.py").diagnostics
+        assert check_edit(svc, project / "x.py").diagnostics
+        clients = dict(svc._clients)
+        kbw._cleanup_worktree_workspace("t1", str(checkout), "wt/t1")
+        assert checkout.is_dir()
+        assert dict(svc._clients) == clients
+        assert all(c._proc is not None and c._proc.returncode is None for c in clients.values())
     finally:
         svc.shutdown()
 

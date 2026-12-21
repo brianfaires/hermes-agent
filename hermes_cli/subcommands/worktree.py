@@ -52,6 +52,9 @@ def build_worktree_parser(subparsers) -> None:
     worktree_restore.add_argument("--path", help="Restore here instead of the original path")
     worktree_restore.add_argument("--repo", help="Repo root (default: current repo)")
 
+    from hermes_cli.worktree_custody_cmd import add_custody_parsers
+    add_custody_parsers(worktree_subparsers)
+
     def _dispatch_worktree(_args):
         from hermes_cli.worktree_cmd import cmd_worktree
 

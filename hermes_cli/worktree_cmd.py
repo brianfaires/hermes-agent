@@ -209,6 +209,9 @@ _ACTIONS = {"list": _list, "prune": _prune, "restore": _restore}
 
 def cmd_worktree(args) -> int:
     from hermes_cli import worktree_gc
+    from hermes_cli.worktree_custody_cmd import run_custody_command
+    if (custody := run_custody_command(args)) is not None:
+        return custody
     repo_root = getattr(args, "repo", None)
     if not repo_root:
         import cli as _cli
