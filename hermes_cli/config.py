@@ -46,6 +46,7 @@ from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_on
 from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _legacy_boolean_word, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
+from hermes_cli.config_json_pointer import cli_key, list_index, resolve_list_append
 from hermes_cli.config_env_refs import _env_ref_lookup, env_snapshot_current, one_override_scope_per_read, process_env_key
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials)
@@ -680,7 +681,7 @@ def _phantom_sibling(container: dict, part: str) -> Optional[str]:
 
 def _set_nested(config, dotted_key: str, value):
     """Set a value at a dotted key path, creating intermediate dicts on demand.
-    Numeric segments index lists; the index must already exist (lists are never grown).
+    Numeric segments index lists: an existing index is replaced, the next one appends (``list_index``).
 
     Guards against #17876: before this fix the code unconditionally replaced any non-dict value (including
     lists) with ``{}``, silently destroying list-typed config like ``custom_providers`` whenever a caller
@@ -698,16 +699,11 @@ def _set_nested(config, dotted_key: str, value):
         remaining = parts[i:]
         at_leaf = len(remaining) == 1
         if isinstance(current, list):
-            part = remaining[0]
+            index = list_index(current, remaining[0], dotted_key, allow_append=at_leaf)
             if at_leaf:
-                current[int(part)] = value
+                current[index:index + 1] = [value]  # replaces, or appends when index == len
                 return
-            try:
-                current = current[int(part)]
-            except (TypeError, ValueError):
-                raise TypeError(
-                    f"Cannot navigate into list at key {dotted_key!r}: "
-                    f"segment {part!r} is not a numeric index")
+            current = current[index]
             i += 1
         elif isinstance(current, dict):
             match = _greedy_literal_match(current, remaining)
@@ -3033,6 +3029,7 @@ def set_config_value(key: str, value: str, force: bool = False):
 def _set_user_key(config_path: Path, user_config: dict, key: str, value: str,
                   legacy_key: str | None, force: bool) -> tuple[str, Any, str]:
     value = _coerce_config_set_value(key, value)
+    key, value = resolve_list_append(key, value, user_config)  # ``<list>.-``: guards below see a real index
     # A scalar ``model`` shorthand must become a dict before writing sub-keys, or _set_nested
     # replaces it with an empty dict and the model id is lost.
     _model_val = user_config.get("model")
@@ -3209,23 +3206,23 @@ _USAGE_GET = ("Usage: hermes config get <key> [--json] [--raw]", [
     "hermes config get skills.config --json"], None)
 _USAGE_SET = ("Usage: hermes config set [--force] <key> <value>", [
     "hermes config set model anthropic/claude-sonnet-4", "hermes config set terminal.backend docker",
-    "hermes config set OPENROUTER_API_KEY sk-or-..."], [
+    "hermes config set OPENROUTER_API_KEY sk-or-...", "hermes config set /plugins/enabled/- my-plugin"], [
     "", "  --force: skip the unknown-key notice for unrecognized keys,",
     "           and allow a scalar to replace a whole mapping section"])
 _USAGE_UNSET = ("Usage: hermes config unset <key>", [
     "hermes config unset model", "hermes config unset terminal.backend",
-    "hermes config unset OPENROUTER_API_KEY"], None)
+    "hermes config unset OPENROUTER_API_KEY", "hermes config unset /fallback_providers/0"], None)
 
 
 def _cmd_config_get(args):
-    key = getattr(args, 'key', None)
+    key = cli_key(args)
     if not key:
         _usage_exit(*_USAGE_GET)
     get_config_value(key, as_json=getattr(args, 'json', False), raw=bool(getattr(args, 'raw', False)))
 
 
 def _cmd_config_set(args):
-    key, value = getattr(args, 'key', None), getattr(args, 'value', None)
+    key, value = cli_key(args), getattr(args, 'value', None)
     if not key or value is None:
         _usage_exit(*_USAGE_SET)
     from hermes_cli.gateway_platform_live import set_config_value_live  # a running gateway applies it now
@@ -3233,7 +3230,7 @@ def _cmd_config_set(args):
 
 
 def _cmd_config_unset(args):
-    key = getattr(args, 'key', None)
+    key = cli_key(args)
     if not key:
         _usage_exit(*_USAGE_UNSET)
     _run_write_command(unset_config_value, key)

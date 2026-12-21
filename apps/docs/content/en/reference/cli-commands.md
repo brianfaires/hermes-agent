@@ -1529,6 +1529,26 @@ dotted sibling (e.g. creating `grok-4` next to an existing `grok-4.6`), the
 command fails with an error instead of silently writing a phantom entry the
 runtime would never read.
 
+### JSON Pointer keys and list appends
+
+A key that starts with `/` is a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901)
+(`get`, `set` and `unset`). Each `/`-separated segment is one key or list index,
+so dots need no escaping; write a literal `/` as `~1` and `~` as `~0`. A pointer
+write goes through the same checks and the same locked, atomic write as a dotted key.
+
+```bash
+hermes config set /model/aliases/fast openai/gpt-5           # add or change a map entry
+hermes config set /fallback_providers/- '{provider: openrouter, model: x}'  # append to a list
+hermes config set /fallback_providers/0/model y              # change one field of a list item
+hermes config unset /fallback_providers/0                    # remove a list item
+hermes config unset /model/aliases/fast                      # remove a map entry
+```
+
+A last segment of `-` appends to the list in `config.yaml` and creates the list
+when the key is absent; it also works in dotted form (`plugins.enabled.-`). A
+list index must already exist, except that the next index appends; anything
+else is refused and nothing is written.
+
 ## `hermes pairing`
 
 ```bash
