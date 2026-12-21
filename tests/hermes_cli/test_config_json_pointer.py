@@ -49,7 +49,7 @@ def test_pointer_translation(pointer, key):
     assert json_pointer_to_config_key(pointer) == key
 
 
-@pytest.mark.parametrize("pointer", ["/", "/a//b", "/a/", "/a/~2", "/a/b~"])
+@pytest.mark.parametrize("pointer", ["/", "/a//b", "/a/", "/a/~2", "/a/b~", "/a/k\\/b"])
 def test_invalid_pointer_is_refused_without_writing(home, pointer, capsys):
     _write(home, "keep: 1\n")
     with pytest.raises(SystemExit):
@@ -135,22 +135,67 @@ def test_set_nested_list_index_rules():
     _set_nested(config, "items.1", "b")  # next slot appends
     _set_nested(config, "items.0", "z")  # existing slot replaces
     assert config == {"items": ["z", "b"]}
-    for bad in ("items.3", "items.-1", "items.x.y"):
+    for bad in ("items.3", "items.-1", "items.01", "items.x.y"):
         with pytest.raises(ValueError):
             _set_nested(config, bad, "q")
     assert config == {"items": ["z", "b"]}
 
 
-def test_managed_key_refuses_pointer_write(home, tmp_path, monkeypatch, capsys):
-    managed = tmp_path / "managed"
-    managed.mkdir()
-    (managed / "config.yaml").write_text("model:\n  default: managed/model\n")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+@pytest.fixture
+def managed(home, tmp_path, monkeypatch):
+    managed_dir = tmp_path / "managed"
+    managed_dir.mkdir()
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
     from hermes_cli import managed_scope
-    managed_scope.invalidate_managed_cache()
-    try:
-        with pytest.raises(SystemExit):
-            _run("set", "/model/default", "user/override")
-    finally:
+
+    def pin(text):
+        (managed_dir / "config.yaml").write_text(text)
         managed_scope.invalidate_managed_cache()
-    assert not (home / "config.yaml").exists() or "default" not in _read(home).get("model", {})
+
+    yield pin
+    managed_scope.invalidate_managed_cache()
+
+
+@pytest.mark.parametrize("pinned, key, value", [
+    ("model:\n  default: managed/model\n", "/model/default", "user/override"),
+    ("model:\n  aliases:\n    a.b: managed/model\n", "/model/aliases/a.b", "user/override"),
+    ("fallback_providers:\n- provider: admin\n", "/fallback_providers/-", '{"provider": "user"}'),
+    ("fallback_providers:\n- provider: admin\n", "fallback_providers.-", '{"provider": "user"}'),
+])
+def test_managed_key_refuses_pointer_and_append_writes(home, managed, pinned, key, value):
+    managed(pinned)
+    with pytest.raises(SystemExit):
+        _run("set", key, value)
+    assert not (home / "config.yaml").exists()
+
+
+def test_managed_list_refuses_append_to_an_existing_user_list(home, managed):
+    managed("fallback_providers:\n- provider: admin\n")
+    original = "fallback_providers:\n- provider: mine\n"
+    _write(home, original)
+    with pytest.raises(SystemExit):
+        _run("set", "/fallback_providers/-", '{"provider": "user"}')
+    assert (home / "config.yaml").read_text() == original
+
+
+@pytest.mark.parametrize("key", ["OPENAI_API_KEY.-", "/OPENAI_API_KEY/-", "PATH.-", "/HERMES_YOLO_MODE/-"])
+def test_append_to_an_environment_variable_is_refused(home, key, capsys):
+    with pytest.raises(SystemExit):
+        _run("set", key, "plain-fake-value")
+    assert "environment variable" in capsys.readouterr().err
+    assert not (home / "config.yaml").exists()
+    assert (home / ".env").read_text() == ""
+
+
+@pytest.mark.parametrize("key, kind", [("/terminal/backend/-", "str"), ("/agent/-", "mapping")])
+def test_append_where_the_schema_wants_no_list_is_refused(home, key, kind, capsys):
+    with pytest.raises(SystemExit):
+        _run("set", key, "x")
+    assert f"takes a {kind}, not a list" in capsys.readouterr().err
+    assert not (home / "config.yaml").exists()
+
+
+def test_append_to_a_mapping_keeps_dash_as_a_key(home):
+    _write(home, "model:\n  aliases:\n    fast: a/b\n")
+    _run("set", "/model/aliases/-", "c/d")
+    assert _read(home)["model"]["aliases"] == {"fast": "a/b", "-": "c/d"}

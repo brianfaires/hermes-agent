@@ -1532,9 +1532,12 @@ runtime would never read.
 ### JSON Pointer keys and list appends
 
 A key that starts with `/` is a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901)
-(`get`, `set` and `unset`). Each `/`-separated segment is one key or list index,
-so dots need no escaping; write a literal `/` as `~1` and `~` as `~0`. A pointer
-write goes through the same checks and the same locked, atomic write as a dotted key.
+(`get`, `set` and `unset`). Segments are separated by `/`, so a dot inside a
+segment is part of the key name and needs no escaping. Write a literal `/` as `~1`
+and `~` as `~0`; a backslash in a segment is refused. A pointer is translated to
+the dotted key (`/model/aliases/gpt-5.1` is `model.aliases.gpt-5\.1`) and
+resolved the same way, including the existing-literal-key rule above, so it
+goes through the same checks and the same locked, atomic write.
 
 ```bash
 hermes config set /model/aliases/fast openai/gpt-5           # add or change a map entry
@@ -1545,9 +1548,11 @@ hermes config unset /model/aliases/fast                      # remove a map entr
 ```
 
 A last segment of `-` appends to the list in `config.yaml` and creates the list
-when the key is absent; it also works in dotted form (`plugins.enabled.-`). A
-list index must already exist, except that the next index appends; anything
-else is refused and nothing is written.
+when the key is absent; it also works in dotted form (`plugins.enabled.-`). An
+append is refused where the schema expects something other than a list, or the
+key is an environment variable or administrator-managed. A list index must already
+exist, except that the next index appends; anything else (`-1`, `01`, past the
+end) is refused and nothing is written.
 
 ## `hermes pairing`
 

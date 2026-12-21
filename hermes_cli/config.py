@@ -2881,11 +2881,9 @@ def _exit_if_key_managed(key: str, action: str) -> None:
     from hermes_cli.config_backend import ConfigLockedError
     from hermes_cli.config_store import check_key_write_locks
 
+    keys = tuple(dict.fromkeys((key, ".".join(_split_key_path(key)))))  # an escaped dot (a pointer) too
     try:
-        if action == "unset":
-            check_key_write_locks(get_config_path().parent, unsets=(key,))
-        else:
-            check_key_write_locks(get_config_path().parent, sets=(key,))
+        check_key_write_locks(get_config_path().parent, **{"unsets" if action == "unset" else "sets": keys})
     except ConfigLockedError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
