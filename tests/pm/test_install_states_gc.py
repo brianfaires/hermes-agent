@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pm.environments
 import pytest
@@ -154,6 +156,38 @@ def test_retention_comes_from_the_store_owner_not_the_active_profile(tmp_path, r
         assert (collect_orphan_install_states(installs) == [state]) is reclaimed
     finally:
         reset_hermes_home_override(token)
+    assert state.exists() is not reclaimed
+
+
+_RUNTIME_WITHOUT_DOTENV = """
+import sys
+sys.modules["dotenv"] = None  # PM's isolated runtime does not ship python-dotenv
+sys.path.insert(0, sys.argv[1])
+import pm.environments, pm.install_states, pm.install_states_superseded
+pm.install_states._trash_command = lambda: None
+print(len(pm.install_states_superseded.collect_install_states(pm.environments.installs_root())))
+"""
+
+
+@pytest.mark.parametrize(("root_days", "reclaimed"), [(0, False), (1, True)])
+def test_named_profile_reads_the_root_setting_without_dotenv(tmp_path, root_days, reclaimed):
+    """`hermes pm gc` from a named profile, in PM's runtime: reading the root's setting must not
+    build the root's secret scope (its ``.env`` parse needs dotenv), and the setting still applies."""
+    root = tmp_path / ".hermes"
+    named = root / "profiles" / "work"
+    named.mkdir(parents=True)
+    (named / ".env").write_text("WORK_TOKEN=placeholder\n", encoding="utf-8")
+    (root / ".env").write_text("ROOT_TOKEN=placeholder\n", encoding="utf-8")
+    (root / "config.yaml").write_text(
+        f"worktrees:\n  install_state_retention_days: {root_days}\n", encoding="utf-8")
+    state = _state(root / "installs", "aaaa", tmp_path / "unmounted" / "checkout")
+    _age(state, 30)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
+    env.update(HOME=str(tmp_path), HERMES_HOME=str(named))
+    result = subprocess.run([sys.executable, "-I", "-c", _RUNTIME_WITHOUT_DOTENV, str(Path(__file__).parents[2])],
+                            env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ("1" if reclaimed else "0")
     assert state.exists() is not reclaimed
 
 

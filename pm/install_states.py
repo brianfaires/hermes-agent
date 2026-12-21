@@ -21,6 +21,9 @@ once the state has also gone unused for ``worktrees.install_state_retention_days
 recreates ``inputs/`` and every launch takes a generation lease (moving its
 dir under ``leases/``), so a checkout that still exists behind a mount boundary and is used at all
 keeps its state. One unused for longer is rebuilt by ``hermes pm repair`` / the next activation.
+
+Fork: ``pm.install_state_policy`` adds the operator's checkout roots, trash and running-process
+rules; ``pm.install_states_superseded`` also reclaims idle states of checkouts that still exist.
 """
 
 from __future__ import annotations
@@ -30,17 +33,22 @@ import logging
 import os
 import shutil
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from pm.filesystem import long_root
+from pm.install_state_policy import (
+    _checkout_roots, _held_by_a_process, _missing, _store_setting, _trash, _trash_command, _trash_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def _provably_deleted(root: Path, data_root: Path) -> bool:
-    if root.exists():
+def _provably_deleted(root: Path, data_root: Path, checkout_roots: tuple[Path, ...] = ()) -> bool:
+    if not _missing(root):
         return False
-    return root.is_relative_to(data_root) or (root.parent.name == ".worktrees" and root.parent.is_dir())
+    return (root.is_relative_to(data_root) or (root.parent.name == ".worktrees" and root.parent.is_dir())
+            or any(root != base and root.is_relative_to(base) for base in checkout_roots))
 
 
 def _last_used(state: Path) -> float:
@@ -60,22 +68,12 @@ def _last_used(state: Path) -> float:
 
 
 def _retention_seconds(data_root: Path) -> float | None:
-    """The store-wide retention, from the config of the data root that owns ``installs/``.
-    Every profile of that root shares the store, so the active profile's config must not decide
-    for the others: a named profile without the key would apply the default to a state the root
-    opted out of reclaiming."""
-    from hermes_cli.config import cfg_get, load_config_readonly
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-    token = set_hermes_home_override(data_root)
-    try:
-        days = cfg_get(load_config_readonly(), "worktrees", "install_state_retention_days", default=14)
-    finally:
-        reset_hermes_home_override(token)
+    days = _store_setting(data_root, "install_state_retention_days", 14)
     return days * 86400 if isinstance(days, (int, float)) and days > 0 else None
 
 
-def _is_orphan(state: Path, data_root: Path, retention: float | None) -> bool:
+def _is_orphan(state: Path, data_root: Path, retention: float | None,
+               checkout_roots: tuple[Path, ...] = ()) -> bool:
     record = state / "inputs" / ".project-root"
     if not state.is_dir() or not record.is_file():
         return False
@@ -83,9 +81,9 @@ def _is_orphan(state: Path, data_root: Path, retention: float | None) -> bool:
         root = record.read_text(encoding="utf-8-sig").strip()
     except OSError:
         return False
-    if not root or Path(root).exists():
+    if not root or not _missing(Path(root)):
         return False
-    return _provably_deleted(Path(root), data_root) or (
+    return _provably_deleted(Path(root), data_root, checkout_roots) or (
         retention is not None and time.time() - _last_used(state) > retention)
 
 
@@ -95,22 +93,29 @@ def orphan_install_states(installs: Path) -> list[Path]:
     if not installs.is_dir():
         return []
     data_root = installs.resolve().parent
-    retention = _retention_seconds(installs.parent)
-    return [state for state in sorted(installs.iterdir()) if _is_orphan(state, data_root, retention)]
+    retention, roots = _retention_seconds(installs.parent), _checkout_roots(installs.parent)
+    return [state for state in sorted(installs.iterdir()) if _is_orphan(state, data_root, retention, roots)]
 
 
 @contextlib.contextmanager
 def _install_lock(state: Path):
-    """Hold the state's install lock (``runtime_lock``'s) without waiting: yields False while
-    another process holds it, or when it cannot even be opened."""
+    """Hold the state's install lock (``runtime_lock``'s) and, where it has a PM runtime, that
+    runtime's prepare lock (PM runtime leases are taken under it, not the install lock) without
+    waiting: yields False while another process holds either, or one cannot even be opened."""
     from hermes_cli.runtime_state import install_lock_paths
     from pm.filesystem import moved_lock
 
+    locks = [install_lock_paths(state)]
+    # pm.runtime._prepare_lock. Not on Windows: a held file inside pm-runtime/ cannot be deleted.
+    if os.name != "nt" and (state / "pm-runtime").is_dir():
+        locks.append((state / "pm-runtime" / ".prepare.lock", state / "locks" / "prepare.lock"))
     with contextlib.ExitStack() as stack:
-        try:
-            held = stack.enter_context(moved_lock(*install_lock_paths(state), timeout=0))
-        except OSError:
-            held = False
+        held = True
+        for old, new in locks:
+            try:
+                held = held and stack.enter_context(moved_lock(old, new, timeout=0))
+            except OSError:
+                held = False
         yield held
 
 
@@ -153,23 +158,31 @@ def _remove_contents(state: Path) -> bool:
     return not any(child.name not in _KEPT_UNTIL_LAST for child in state.iterdir())
 
 
-def collect_orphan_install_states(installs: Path) -> list[Path]:
-    """Remove every unheld orphan state dir under *installs*; returns what was removed.
+def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool], *, trash: bool = True,
+             on_removed: Callable[[Path], None] | None = None) -> list[Path]:
+    """Remove each unheld candidate that is still eligible; returns what was removed.
 
     Each candidate is re-checked under its install lock right before removal: removing a large
-    orphan takes long enough for another state to be synced or launched (lease taken and
-    released) since the candidates were listed, and that use must keep it."""
-    if not installs.is_dir():
-        return []
-    data_root = installs.resolve().parent
-    retention = _retention_seconds(installs.parent)
+    state takes long enough for another state to be synced or launched (lease taken and
+    released), or a test run started on it, since the candidates were listed, and that use must
+    keep it. *trash* False deletes even where ``gio`` exists (``worktrees.install_state_trash``).
+    *on_removed* is told of each state the moment it is gone, so a caller killed partway through
+    a multi-GB collect has still recorded what it removed."""
+    command = _trash_command() if trash else None
     removed: list[Path] = []
-    for state in [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention)]:
+
+    def done(state: Path) -> None:
+        removed.append(state)
+        if on_removed is not None:
+            on_removed(state)
+
+    for state in candidates:
         with _install_lock(state) as locked:
-            if not locked or not _is_orphan(state, data_root, retention) or _leased(state):
-                logger.debug("orphan install state %s is held or back in use; skipped", state.name)
+            if not locked or not still_eligible(state) or _leased(state) or _held_by_a_process(state):
+                logger.debug("install state %s is held or back in use; skipped", state.name)
                 continue
-            emptied = _remove_contents(state)
+            trashed = command is not None and _trash(state, command)
+            emptied = command is None and _remove_contents(state)
             if emptied:  # still under the lock: only the record is left, so it goes last
                 shutil.rmtree(long_root(state / "inputs"), ignore_errors=True)
                 # POSIX: unlink while still holding it. A launcher already waiting on this file
@@ -177,8 +190,11 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
                 # unlinked after release, the path could be a file that launcher just made.
                 if os.name != "nt":
                     _unlink_locks(state)
+        if trashed:
+            done(state)
+            continue
         if not emptied:
-            logger.debug("orphan install state %s only partly removed; retried next pass", state.name)
+            logger.debug("install state %s only partly removed or not trashed; retried next pass", state.name)
             continue
         # Non-recursive: a launch from a checkout recreated at the same path may have taken the
         # lock the moment it was released and written here; its files make rmdir fail, not vanish.
@@ -187,5 +203,18 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
         with contextlib.suppress(OSError):
             state.rmdir()
         if not state.exists():
-            removed.append(state)
+            done(state)
     return removed
+
+
+def collect_orphan_install_states(installs: Path, *,
+                                  on_removed: Callable[[Path], None] | None = None) -> list[Path]:
+    """Remove every unheld orphan state dir under *installs*; returns what was removed, and
+    tells *on_removed* of each as it goes (:func:`_collect`)."""
+    if not installs.is_dir():
+        return []
+    data_root = installs.resolve().parent
+    retention, roots = _retention_seconds(installs.parent), _checkout_roots(installs.parent)
+    candidates = [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention, roots)]
+    return _collect(candidates, lambda state: _is_orphan(state, data_root, retention, roots),
+                    trash=_trash_enabled(installs.parent), on_removed=on_removed)
