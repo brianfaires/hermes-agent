@@ -1612,7 +1612,8 @@ def check_execute_code_guard(code: str | Callable[[], str], env_type: str, has_h
     ``terminal()`` commands the script issues. Running arbitrary code headlessly without any
     approval surface is trusted-by-config (set a gateway/ask surface or ``approvals.cron_mode``
     to require approval). See #30882. When several unattended contexts are active, any
-    deny blocks; an earlier approve does not waive a later one (#156677).
+    deny blocks; an earlier approve does not waive a later one (#156677). The one exception is
+    an explicit ``execute_code`` entry in ``command_allowlist``.
     """
     pattern_key = tool
     gate_spec, description = _CODE_GATES[tool]
@@ -1633,7 +1634,10 @@ def check_execute_code_guard(code: str | Callable[[], str], env_type: str, has_h
     # from unattended_mode.
     contexts, denial = _unattended_scan(
         [ctx for ctx in _unattended_contexts() if not (ctx.name == "unattended" and is_ask)])
-    if denial is not None:
+    # An explicit ``command_allowlist: [execute_code]`` entry is the operator's standing trust for
+    # this profile, as allowlisted terminal patterns already pass under deny. It waives only this
+    # gate: the script's terminal() calls still meet their own deny and remote-write checks.
+    if denial is not None and not _is_permanently_approved(pattern_key):
         return _denied(
             f"BLOCKED: {tool} runs arbitrary local Python (including "
             "subprocess calls that bypass shell-string approval checks). " + denial.exec_tail,
