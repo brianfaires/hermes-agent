@@ -5875,7 +5875,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         media cached, attribution applied."""
         from plugins.platforms.telegram.telegram_context import group_trigger_text
         event = self._build_message_event(msg, msg_type, update_id=update.update_id)
-        event.text = group_trigger_text(self, msg, event.text) or ""
+        event.text = group_trigger_text(self, msg, event.text, event=event) or ""
         await self._cache_replied_media(msg, event)
         return self._apply_telegram_group_observe_attribution(event)
 
@@ -5954,6 +5954,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         super()._enqueue_text_event(event)
         if merged is not None and existing.text != before:  # merged (not dropped)
             record_typed_text(existing, merged)
+            if "original_command_text" in existing.metadata:
+                # Cleaned text and the verbatim text a text-mode plugin command reads grow together.
+                joined, chunk = existing.metadata["original_command_text"], event.metadata.get("original_command_text", event.text or "")
+                existing.metadata["original_command_text"] = f"{joined}\n{chunk}" if joined else chunk
         self._accept_update()
 
     async def _flush_buffered(self, pending: dict, tasks: dict, key: TextBatchKey, delay: float, where: str, log_fn=None, pause=None) -> None:
@@ -6210,7 +6214,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         event = self._build_message_event(msg, self._media_message_type(msg), update_id=update.update_id)
         if msg.caption:
             from plugins.platforms.telegram.telegram_context import group_trigger_text
-            event.text = group_trigger_text(self, msg, expand_link_entities(msg)) or ""
+            event.text = group_trigger_text(self, msg, expand_link_entities(msg), event=event) or ""
         # Stickers: _handle_sticker overwrites event.text with its vision description, so observe attribution must run after it.
         if msg.sticker:
             await self._handle_sticker(msg, event)

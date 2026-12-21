@@ -169,9 +169,13 @@ class GatewayInboundHooksMixin:
                         # Its observer closes the hooks using this exact event. Replacing it loses
                         # the process-local admission handle assigned after this hook returns.
                         _carry_replied_voice_answer(event, event, _new_text)
+                        # The stashed original command text predates the rewrite; a plugin must not see it.
+                        event.metadata.pop("original_command_text", None)
                         event.text = _new_text
                     else:
-                        rewritten = dataclasses.replace(event, text=_new_text)
+                        rewritten = dataclasses.replace(
+                            event, text=_new_text,
+                            metadata={k: v for k, v in event.metadata.items() if k != "original_command_text"})
                         carry_callback(event, rewritten)
                         rewritten._rewritten_from = event  # accept_interrupt reaches the adapter's event
                         _carry_replied_voice_answer(event, rewritten, _new_text)
@@ -378,7 +382,8 @@ class GatewayInboundHooksMixin:
         """Run a resolved plugin command handler for *source* → its reply text or None; raises what
         the handler raises (``gateway/session_commands.py`` resolves the exact registered name).
         *args* is the argument as typed (a local session's command); otherwise the message's
-        command arguments, with the messaging dash repair of ``get_command_args``."""
+        command arguments. Text-mode plugins retain the payload after one separator;
+        option-mode commands keep messaging dash repair and trimming."""
         # The agent-turn path binds HERMES_SESSION_* via _set_session_env; this dispatch
         # sits before it, so a handler reading get_session_env() would see an empty or a
         # foreign (cron agent's os.environ) session (#108698). A local session's command
@@ -395,7 +400,9 @@ class GatewayInboundHooksMixin:
         if session_entry is None:
             _plugin_context.session_key = self._session_key_for_source(source)
         user_args = event.get_command_args().strip() if args is None else args
-        from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+        from hermes_cli.plugin_command_dispatch import invoke_plugin_command, plugin_command_args
+        if args is None:
+            user_args = plugin_command_args(event.get_command() or "", event.verbatim_command_text(), user_args)
         from gateway.plugin_messages import bind_live_source
         from gateway.plugin_command_choice import chat_choices
         from gateway.session_detached import running_key
