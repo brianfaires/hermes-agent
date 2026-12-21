@@ -169,15 +169,19 @@ hermes plugins install snyk
 hermes plugins enable snyk
 ```
 
-### Platform plugins whose credentials are already set
+### Platform plugins an agent selected or has credentials for
 
 When the gateway starts (or rescans a served agent after its `.env` changes), it looks for
-`category: platform` entries whose `capabilities.requires_env` variables are all set for that agent
-while the plugin is not installed. A `default: true` entry (official or verified) is installed then, so
-its adapter starts in the same gateway start. Any other entry is never installed unattended: the gateway
-logs, and the agent's next chat shows, one line naming `hermes plugins install <name>`. A plugin that
-was installed automatically once and then removed, or that `plugins.disabled` names, is left alone, and
-nothing is fetched where `security.allow_lazy_installs` is off.
+`category: platform` entries that are not installed and that the agent wants: a `default: true` entry
+(official or verified) whose `capabilities.requires_env` variables are all set, or any entry that
+`plugins.enabled` names. Credentials alone never select a non-default entry, so a token another plugin
+also reads does not produce a recommendation. A default entry with its credentials set is installed
+then, so its adapter starts in the same gateway start. Anything else is never installed unattended: the
+gateway logs, and the agent's next chat shows, one line naming `hermes plugins install <name>`. A
+selected entry that cannot run on this OS or Hermes version gets the installer's explanation instead,
+without install advice. A plugin that was installed automatically once and then removed, or that
+`plugins.disabled` names, is left alone, and nothing is fetched where `security.allow_lazy_installs` is
+off.
 
 ### Updating a catalog install
 

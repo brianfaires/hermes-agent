@@ -1,14 +1,15 @@
-"""Gateway start: catalog platform plugins whose credentials a profile already has.
+"""Gateway start: missing catalog platforms a profile selected, plus default recovery.
 
 A catalog entry of ``category: platform`` names the env its adapter needs (``capabilities.requires_env``).
-When every one of them is set for a served home and the plugin is not there, the gateway does what the
-user's setup implies, under the same consent rules as every other unattended install:
+Credentials imply recovery only for trusted defaults, not selection of optional plugins:
 
-* A default entry (``default: true``, official/verified tier: :mod:`hermes_cli.default_plugins`) is
-  installed now, through that module's own pass (its record, failure stamps and leftover handling), so
-  the platform starts in this same gateway start instead of after the detached default install.
-* Any other entry gets one actionable line naming ``hermes plugins install <name>``: Hermes installs
-  third-party code only when the user asks.
+* A default entry (``default: true``, official/verified tier: :mod:`hermes_cli.default_plugins`) whose
+  env is all set for a served home is installed now, through that module's own pass (its record, failure
+  stamps and leftover handling), so the platform starts in this same gateway start instead of after the
+  detached default install.
+* Any other entry requires explicit per-home ``plugins.enabled`` selection before a missing-plugin
+  notice. A compatible selection gets ``hermes plugins install <name>``; an incompatible one gets the
+  catalog's OS/version explanation. Hermes installs third-party code only when the user asks.
 
 Never for a plugin either installer already placed once (a removal sticks), one ``plugins.disabled``
 names, a row :mod:`hermes_cli.left_core_migration` owns, or where ``security.allow_lazy_installs`` is off
@@ -21,6 +22,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Callable
+
+from hermes_cli.catalog_platform_notices import missing_notice, runnable_entries
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +78,8 @@ def _left_core_env() -> set[str]:
 
 
 def pending_entries(home: Path, *, _catalog: list | None = None) -> list:
-    """Platform entries *home* has the credentials for and has never had installed. Read-only.
+    """Missing platforms *home* explicitly selected (``plugins.enabled``), or defaults it has the credentials
+    for, that it has never had installed. Read-only.
 
     An entry whose required env a platform plugin *home* already has also requires is not pending: those
     credentials are served (``hermes-tag`` overrides Feishu with the same ``FEISHU_*``), so naming it would
@@ -85,16 +89,23 @@ def pending_entries(home: Path, *, _catalog: list | None = None) -> list:
     from hermes_cli.default_plugins import _installed_dir, _recorded, fetch_allowed
     from hermes_cli.left_core_migration import LEFT_CORE
     from hermes_cli.left_core_migration.homes import _plugins_listed
+    from hermes_cli.plugin_catalog import DEFAULT_TIERS
     from hermes_cli.plugin_identity import plugin_identity
     owned = {feature.plugin for feature in LEFT_CORE}
     done = _recorded(home)
     catalog = _catalog if _catalog is not None else _catalog_entries(allow_network=fetch_allowed(home))
-    candidates = [entry for entry in catalog
-                  if entry.category == "platform" and entry.name not in owned and entry.name not in done
-                  and _configured(entry, home) and _installed_dir(home, entry) is None
-                  and not _plugins_listed(home, plugin_identity(entry.name))[1]]
+    candidates = []
+    for entry in catalog:
+        if entry.category != "platform" or entry.name in owned or entry.name in done:
+            continue
+        enabled, disabled = _plugins_listed(home, plugin_identity(entry.name))
+        default = entry.default and entry.tier in DEFAULT_TIERS
+        wanted = enabled or (default and _configured(entry, home))
+        if not disabled and wanted and _installed_dir(home, entry) is None:
+            candidates.append(entry)
     served = _served_env(home) | _left_core_env() if candidates else set()
-    return [entry for entry in candidates if not set(entry.capabilities.requires_env) <= served]
+    return [entry for entry in candidates
+            if not entry.capabilities.requires_env or not set(entry.capabilities.requires_env) <= served]
 
 
 def recover_in(home: Path, *, report: Callable[[str], None]) -> list[str]:
@@ -122,12 +133,12 @@ def _recover(home: Path, *, report: Callable[[str], None], seen: set[str]) -> li
         _filter_defaults, fetch_allowed, install_defaults, installer_lock, installing_in_background,
     )
     from hermes_cli.left_core_migration import startup_lock_wait
-    from hermes_cli.memory_provider_migration import _install_command
     try:
         allowed = fetch_allowed(home)
         offline_catalog = None if allowed else _catalog_entries(allow_network=False)
         entries = [entry for entry in pending_entries(home, _catalog=offline_catalog) if entry.name not in seen]
         seen.update(entry.name for entry in entries)
+        entries = runnable_entries(home, entries, report)
         if not entries:
             return []
         if allowed:
@@ -135,16 +146,12 @@ def _recover(home: Path, *, report: Callable[[str], None], seen: set[str]) -> li
             defaults = {entry.name for entry in default_entries()}  # one catalog snapshot for the pass
         else:
             defaults = {entry.name for entry in _filter_defaults(offline_catalog or [])}
-        unattended = [entry for entry in entries if entry.name in defaults] if allowed else []
+        unattended = ([entry for entry in entries if entry.name in defaults and _configured(entry, home)]
+                      if allowed else [])
         for entry in entries:
             if entry in unattended:
                 continue
-            env = ", ".join(entry.capabilities.requires_env)
-            why = ("security.allow_lazy_installs is off, so Hermes did not fetch it" if entry.name in defaults
-                   else f"Hermes installs {entry.tier}-tier plugins only when you ask")
-            label = f" for {entry.title}" if entry.title else ""
-            report(f"⚠ This profile sets {env}, but the '{entry.name}' platform plugin{label} is not installed, so "
-                   f"the gateway does not serve it ({why}). Run `{_install_command(entry.name, home)}`.")
+            report(missing_notice(home, entry, default=entry.name in defaults, allowed=allowed))
         if not unattended:
             return []
         try:
