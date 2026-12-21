@@ -900,8 +900,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Engine warning/failure notifications stay visible unless an operator opts in.
         # Does not suppress task results, manual commands, or existing logs.
         "suppress_warning_notifications": False,
-        # Codex Responses commentary channel: true delivers completed commentary as mid-turn interim
-        # updates; false routes it to reasoning (visible only with show_reasoning).
+        # Codex Responses commentary channel (and Claude progress-update thinking blocks on gateway
+        # turns with interim messages): true delivers it as mid-turn interim updates; false routes it
+        # to reasoning (visible only with show_reasoning).
         "show_commentary": True,
         "tool_progress_command": False,  # enable /verbose command in messaging gateway
         # display.tool_progress_overrides is deprecated (use display.platforms); a user-set value is

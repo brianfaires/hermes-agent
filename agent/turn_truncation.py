@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from agent.error_classifier import FailoverReason
 from agent.message_metadata import append_message
 from agent.message_sanitization import close_interrupted_tool_sequence
+from agent.progress_updates import split_progress_updates
 from agent.repetition_guard import is_repetition_dominated
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import content_policy_copy, provider_label_for, site_copy, stamp_failure
@@ -163,10 +164,10 @@ def _prompt_filled_window(agent: Any, response: Any) -> Optional[tuple[int, int]
 def normalize_response_for_agent(agent: Any, response: Any) -> Any:
     """One OpenAI-style message from any transport; Anthropic strips the OAuth tool prefix."""
     if agent.api_mode == "anthropic_messages":
-        return agent._get_transport().normalize_response(
+        return split_progress_updates(agent, agent._get_transport().normalize_response(
             response, strip_tool_prefix=agent._is_anthropic_oauth,
             tool_names=getattr(agent, "valid_tool_names", None),
-        )
+        ))
     return agent._get_transport().normalize_response(response)
 
 
