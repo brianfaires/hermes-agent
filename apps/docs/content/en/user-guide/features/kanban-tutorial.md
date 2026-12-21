@@ -175,7 +175,7 @@ kanban_request_changes(
 #   to backend-dev in ready/todo without touching block-loop accounting
 
 # --- Engineer: second implementation attempt ---
-kanban_show()  # prior review evidence is in worker_context
+kanban_show()  # the review run's outcome and summary are in latest_run; full_history=true for the rest
 # (apply feedback and re-run tests)
 kanban_request_review(
     summary="added zxcvbn validation and single-use reset tokens",
@@ -263,7 +263,7 @@ Run 1 — `crashed`, with the error `OOM kill at row 2.3M (process 99999 gone)`.
 
 In every story above, workers called `kanban_complete(summary=..., metadata=...)` at the end. That's not decoration — it's the primary handoff channel between stages of a workflow.
 
-When a worker on task B is spawned and calls `kanban_show()`, the `worker_context` it gets back includes:
+When a worker on task B is spawned, the worker context in its opening message (also returned by `kanban_show(full_history=true)` as `worker_context`) includes:
 
 - B's **prior attempts** (previous runs: outcome, summary, error, metadata) so a retrying worker doesn't repeat a failed path.
 - **Parent task results** — for each parent, the most-recent completed run's summary and metadata — so downstream workers see why and how the upstream work was done.

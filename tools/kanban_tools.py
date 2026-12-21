@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
@@ -688,9 +689,114 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 # --- Handlers ---
 
+# Compact kanban_show: the card as it stands now, not its whole history (avg results ran
+# 17-27K chars, mostly a duplicate worker_context, heartbeat events and old comments). A
+# dispatched worker already got build_worker_context (prior attempts, 30 comments, parent
+# handoffs) in its spawn prompt, so the retry path does not depend on this result.
+_SHOW_RECENT_COMMENTS = 5
+_SHOW_OLDER_APPROVALS = 5
+_SHOW_RUN_OUTLINE = 20
+_SHOW_COMMENT_CHARS = 2000
+_SHOW_HANDOFF_CHARS = 4000
+_SHOW_METADATA_CHARS = 2000
+# Done-parent handoffs share one budget; each still gets a readable minimum.
+_SHOW_PARENT_BUDGET = 6000
+_SHOW_PARENT_MIN_CHARS = 300
+_SHOW_RUN_OUTLINE_FIELDS = ("id", "profile", "status", "outcome", "started_at", "ended_at")
+# A line that records an approval ("Brian approval: ...", "Approved by Brian", "**Approval:**").
+# They stay visible beyond the recent window (they carry the authority for the work), bounded
+# for cards that collect dozens of them.
+_APPROVAL_LINE = re.compile(r"^[\s>*_#-]*(?:brian\s+approv|approv(?:al|ed)\b)", re.IGNORECASE | re.MULTILINE)
+
+
+def _cap_text(text: Optional[str], limit: int) -> Optional[str]:
+    if text is None or len(text) <= limit:
+        return text
+    return text[:limit] + f"… [{len(text) - limit} more chars; kanban_show full_history=true]"
+
+
+def _cap_metadata(metadata: Any, limit: int = _SHOW_METADATA_CHARS) -> Any:
+    """``metadata`` as stored when small, else its capped JSON text."""
+    if not metadata:
+        return metadata
+    text = json.dumps(metadata, ensure_ascii=False, sort_keys=True)
+    return metadata if len(text) <= limit else _cap_text(text, limit)
+
+
+def _handoff(run: Any) -> dict[str, Any]:
+    return {**_fields(run, _RUN_FIELDS),
+            "summary": _cap_text(run.summary, _SHOW_HANDOFF_CHARS),
+            "error": _cap_text(run.error, _SHOW_HANDOFF_CHARS),
+            "metadata": _cap_metadata(run.metadata)}
+
+
+def _compact_comments(comments: list) -> list[dict[str, Any]]:
+    """Newest ``_SHOW_RECENT_COMMENTS`` plus older approval comments: the first (the
+    original grant) and the newest after it, ``_SHOW_OLDER_APPROVALS`` in all."""
+    recent = set(range(max(0, len(comments) - _SHOW_RECENT_COMMENTS), len(comments)))
+    approvals = [i for i, c in enumerate(comments) if i not in recent and _APPROVAL_LINE.search(c.body or "")]
+    if len(approvals) > _SHOW_OLDER_APPROVALS:
+        approvals = approvals[:1] + approvals[1 - _SHOW_OLDER_APPROVALS:]
+    return [{**_fields(comments[i], _COMMENT_FIELDS), "body": _cap_text(comments[i].body, _SHOW_COMMENT_CHARS)}
+            for i in sorted(recent.union(approvals))]
+
+
+def _parent_handoffs(kb, conn, parent_ids: list[str]) -> list[dict[str, Any]]:
+    """Each done parent's newest completed-run summary (``task.result`` for pre-runs data),
+    capped so a wide fan-in shares one budget instead of growing with the parent count."""
+    done_parents = [p for p in (kb.get_task(conn, pid) for pid in parent_ids) if p is not None and p.status == "done"]
+    each = max(_SHOW_PARENT_MIN_CHARS, _SHOW_PARENT_BUDGET // max(1, len(done_parents)))
+    handoffs = []
+    for parent in done_parents:
+        done = [r for r in kb.list_runs(conn, parent.id) if r.outcome == "completed"]
+        run = max(done, key=lambda r: r.started_at) if done else None
+        handoffs.append({
+            "id": parent.id, "completed_at": (run.ended_at if run else None) or parent.completed_at,
+            "summary": _cap_text(run.summary if run and run.summary else parent.result, min(each, _SHOW_HANDOFF_CHARS)),
+            "metadata": _cap_metadata(run.metadata, each // 2) if run else None})
+    return handoffs
+
+
+def _open_block(events: list) -> Optional[dict[str, Any]]:
+    """The newest ``blocked`` event's payload when no ``unblocked`` followed it."""
+    for event in reversed(events):
+        if event.kind == "unblocked":
+            return None
+        if event.kind == "blocked":
+            payload = event.payload if isinstance(event.payload, dict) else {}
+            return {"kind": payload.get("kind"), "reason": payload.get("reason"), "created_at": event.created_at}
+    return None
+
+
+def _compact_show(kb, conn, task, parents: list[str]) -> dict[str, Any]:
+    comments = kb.list_comments(conn, task.id)
+    events = kb.list_events(conn, task.id)
+    runs = kb.list_runs(conn, task.id)
+    shown_comments = _compact_comments(comments)
+    ended = [r for r in runs if r.ended_at is not None]
+    return {
+        "parent_handoffs": _parent_handoffs(kb, conn, parents),
+        # Every attempt's outcome (review rounds count changes_requested here), newest last.
+        "runs": [_fields(r, _SHOW_RUN_OUTLINE_FIELDS) for r in runs[-_SHOW_RUN_OUTLINE:]],
+        "latest_run": _handoff(ended[-1]) if ended else None,
+        "open_block": _open_block(events),
+        "comments": shown_comments,
+        "omitted": {
+            "comments": len(comments) - len(shown_comments),
+            "events": len(events),
+            "runs": max(0, len(runs) - _SHOW_RUN_OUTLINE),
+            "worker_context": True},
+        "full_history_hint": (
+            f"kanban_show(task_id={task.id!r}, full_history=true) returns every comment uncapped, "
+            "the last 50 events, every run in full and worker_context."),
+    }
+
+
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
-    """Full task state: row, parents, children, comments, runs, last 50 events."""
+    """The card's current state (compact); ``full_history`` adds every comment, the
+    last 50 events, full runs and the rendered ``worker_context``."""
+    full_history = _parse_bool_arg(args, "full_history")
     tid = _default_task_id(args.get("task_id"))
     if not tid:
         # No dispatcher task in scope and no explicit id: the caller asked "what
@@ -705,14 +811,19 @@ def _handle_show(args: dict, **kw) -> str:
         })
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
-        return json.dumps({
+        parents = kb.parent_ids(conn, tid)
+        state = {
             "task": _fields(task, _TASK_FIELDS),
-            "parents": kb.parent_ids(conn, tid),
+            "parents": parents,
             # Non-terminal parents; on a running card this means the dependency
             # gate is not holding it and kanban_complete will refuse.
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
-            "children": kb.child_ids(conn, tid),
+            "children": kb.child_ids(conn, tid)}
+        if not full_history:
+            return json.dumps({**state, **_compact_show(kb, conn, task, parents)})
+        return json.dumps({
+            **state,
             "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
             # Capped; full log via CLI.
             "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],

@@ -100,7 +100,7 @@ The dispatcher writes per-task worker stdout/stderr to `<board-root>/logs/<task_
 
 - `task_runs` rows carry the `log_path`, exit code (where available), summary, and metadata.
 - `task_events` rows carry every state transition (`promoted`, `claimed`, `heartbeat`, `completed`, `blocked`, `review_requested`, `changes_requested`, `review_reopened`, `gave_up`, `crashed`, `timed_out`, `reclaimed`, `claim_extended`).
-- `kanban_show` returns both, so a reviewer (or a follow-up worker) reading the task gets the full history without needing dashboard access.
+- `kanban_show` returns the card's current state by default (every run's outcome, the latest run's handoff, any open block, recent and approval comments) and counts what it left out; `kanban_show(full_history=true)` adds every comment, the last 50 events and full run records, so a reviewer (or a follow-up worker) gets the full history without needing dashboard access.
 
 The dashboard renders run history with summaries, metadata blocks, and exit-status badges. CLI users can run `hermes kanban tail <task_id>` to follow live, or `hermes kanban runs <task_id>` for the historical attempt list.
 
