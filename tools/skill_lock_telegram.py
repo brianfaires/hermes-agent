@@ -199,11 +199,11 @@ def _previewable_changes(record: dict) -> list[tuple[str, str, str]]:
 
 
 def _send_page(sender, pconfig, home, page: Path, pid: str) -> None:
-    """The diff page, after the request it belongs to. Best effort: the request stands alone."""
-    caption = f"📄 The whole change for <code>{html.escape(pid, quote=False)}</code> as a page to open in a browser."
+    """The diff page, captionless, after the request it belongs to (its file name carries *pid*).
+    Best effort: the request stands alone."""
     try:
         result = run_async(asyncio.wait_for(
-            sender(pconfig, home.chat_id, caption, thread_id=home.thread_id, media_files=[(str(page), False)],
+            sender(pconfig, home.chat_id, "", thread_id=home.thread_id, media_files=[(str(page), False)],
                    force_document=True), _SEND_TIMEOUT_S))
     except Exception:
         logger.warning("locked skill approval: the diff page for %s was not sent", pid, exc_info=True)
