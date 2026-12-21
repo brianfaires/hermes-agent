@@ -33,7 +33,7 @@ class _Authority:
         if verb not in actor.capabilities:
             raise AuthorityRefusal("permission_denied")
 
-    def wake_after_worker(self, session_id):
+    def wake_after_worker(self, session_id, owner=None):
         pass
 
     def logical_owner(self, sid):

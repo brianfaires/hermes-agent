@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import uuid
 
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
@@ -790,22 +791,30 @@ def _worker_launch(authority, row, policy):
     already detaches it, with ``_worker_env`` unchanged."""
     argv, env = [sys.executable, '-m', 'agent.managed_worker'], _worker_env(authority)
     from gateway.session_detached_workers import detach_enabled
-    if policy is None or not detach_enabled(policy):
-        return argv, env, False
+    detach = policy is not None and detach_enabled(policy)
+    # Scoped without detachment too: a worker and its tools (pytest, scripts/check, claude -p) in the
+    # gateway's cgroup held it at MemoryHigh, and the reclaim throttling stalled the owner loop.
     from gateway.systemd_scope import restart_safe_gateway_child_argv, systemd_user_bus_env
-    dispatch = restart_safe_gateway_child_argv(argv, unit_suffix='mw-' + row['admission_id'][:12],
+    # A fresh name each spawn: a leftover process can still hold an earlier run's scope of this admission.
+    dispatch = restart_safe_gateway_child_argv(argv,
+                                               unit_suffix=f"mw-{row['admission_id'][:12]}-{uuid.uuid4().hex[:8]}",
                                                require_restart_safe_scope=False,
-                                               degraded_consequence=_UNSCOPED_DETACH_CONSEQUENCE)
+                                               degraded_consequence=_UNSCOPED_DETACH_CONSEQUENCE if detach
+                                               else _UNSCOPED_LOAD_CONSEQUENCE)
     if dispatch.mode != 'scoped':
-        return argv, env, dispatch.mode == 'in_process'
+        return argv, env, detach and dispatch.mode == 'in_process'
     probed = systemd_user_bus_env()
     bus = {name: probed[name] for name in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS') if name in probed}
-    return dispatch.argv, {**(os.environ if env is None else env), **bus}, True
+    return dispatch.argv, {**(os.environ if env is None else env), **bus}, detach
 
 
 _UNSCOPED_DETACH_CONSEQUENCE = (
     "gateway.detached_workers is off for managed workers until then: they run inside the gateway's "
     "cgroup and a gateway restart stops them as without the setting."
+)
+_UNSCOPED_LOAD_CONSEQUENCE = (
+    "managed workers and their tools run inside the gateway's cgroup, where their memory and CPU load "
+    "can stall the gateway's event loop."
 )
 
 
