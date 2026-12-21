@@ -1653,6 +1653,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # substitutes it; a bare string is shorthand for append. `replace` wins over `append` if both
     # are given.
     "platform_hints": {},
+    # Per-session-type agent settings for automated sessions, keyed by session type (cron, kanban).
+    # Each row may set only service_tier and reasoning_effort; they replace agent.service_tier /
+    # agent.reasoning_effort for that type (a cron job's own reasoning_effort and a per-model
+    # agent.reasoning_overrides entry still win). Interactive chat always uses agent.*. Shipped rows
+    # keep cron fires and Kanban workers at normal speed when chat runs fast; set e.g.
+    # kanban: {service_tier: fast} to opt a type back in.
+    "platform_agent_overrides": {"cron": {"service_tier": "normal"}, "kanban": {"service_tier": "normal"}},
     # Plugin system. `enabled`/`disabled` (`hermes plugins enable|disable`) and `disabled_by_update` (pm.plugin_eviction:
     # plugins an update turned off, retried by later updates) are omitted so an empty default never clobbers a user's lists.
     "plugins": {

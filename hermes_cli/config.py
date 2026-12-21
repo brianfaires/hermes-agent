@@ -1038,10 +1038,10 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
 
     from hermes_cli.config_schema import validate_registered_sections
     from hermes_cli.config_value_checks import (
-        _validate_quoted_containers, _validate_timezone, _validate_voice)
+        _validate_platform_agent_overrides, _validate_quoted_containers, _validate_timezone, _validate_voice)
     issues: list[ConfigIssue] = []
-    _validate_voice(config, issues)
-    _validate_timezone(config, issues)
+    for check in (_validate_voice, _validate_timezone, _validate_platform_agent_overrides):
+        check(config, issues)
     issues.extend(validate_registered_sections(config))
     cp = config.get("custom_providers")
     fb = config.get("fallback_model")

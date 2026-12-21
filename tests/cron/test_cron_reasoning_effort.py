@@ -194,3 +194,46 @@ class TestCronjobToolReasoningEffort:
         )
         assert out["success"] is True
         assert load_jobs()[0].get("reasoning_effort") is None
+
+
+class TestCronSessionTypeOverrides:
+    """``platform_agent_overrides.cron``: a fire runs normal speed by default even when the profile
+    runs fast; its row sets tier and effort under a per-job pin (cron/scheduler.py)."""
+
+    ROUTE = {"provider": "openai", "base_url": "https://api.openai.com/v1", "api_mode": "chat_completions"}
+
+    def _agent_kwargs(self, cfg, runtime=None):
+        from cron.scheduler import _CronAgentSetup, _construct_cron_agent
+
+        built = {}
+        setup = _CronAgentSetup(model="gpt-5.5", runtime=dict(runtime or self.ROUTE))
+        _construct_cron_agent(lambda **kw: built.update(kw), {"id": "j"}, cfg, setup,
+                              workdir=None, session_id="s", session_db=None)
+        return built
+
+    def test_fire_runs_normal_speed_when_the_profile_runs_fast(self):
+        built = self._agent_kwargs({"agent": {"service_tier": "fast"}})
+        assert built["service_tier"] is None
+        assert built["request_overrides"] is None
+
+    def test_fire_runs_fast_when_its_row_opts_in(self):
+        built = self._agent_kwargs({"agent": {"service_tier": ""},
+                                    "platform_agent_overrides": {"cron": {"service_tier": "fast"}}})
+        assert built["service_tier"] == "priority"
+        assert built["request_overrides"] == {"service_tier": "priority"}
+
+    def test_fast_overrides_layer_over_the_routes_own(self):
+        runtime = {**self.ROUTE, "request_overrides": {"extra_body": {"x": 1}}}
+        built = self._agent_kwargs({"platform_agent_overrides": {"cron": {"service_tier": "fast"}}}, runtime)
+        assert built["request_overrides"] == {"extra_body": {"x": 1}, "service_tier": "priority"}
+        assert self._agent_kwargs({}, runtime)["request_overrides"] == {"extra_body": {"x": 1}}
+
+    def test_job_pin_beats_the_row_which_beats_the_global_effort(self):
+        from cron.scheduler import _resolve_job_reasoning_config
+
+        cfg = {"agent": {"reasoning_effort": "high"}, "platform_agent_overrides": {"cron": {"reasoning_effort": "low"}}}
+        assert _resolve_job_reasoning_config({}, cfg, "gpt-5.5") == {"enabled": True, "effort": "low"}
+        assert _resolve_job_reasoning_config({"reasoning_effort": "xhigh"}, cfg, "gpt-5.5") == {
+            "enabled": True, "effort": "xhigh"}
+        per_model = {**cfg, "agent": {**cfg["agent"], "reasoning_overrides": {"gpt-5.5": "medium"}}}
+        assert _resolve_job_reasoning_config({}, per_model, "gpt-5.5") == {"enabled": True, "effort": "medium"}

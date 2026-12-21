@@ -567,6 +567,7 @@ def _resolve_session_effort_fields(
         from agent.fast_mode import parse_service_tier
         from hermes_constants import resolve_reasoning_config
         effective, next_model = policy.effective(authority, secrets=False)
+        effective = policy.session_type_config(effective)  # a Kanban/cron session shows the speed its agent runs
         route = effective.get('model') or {}
         config = (None if tier_override is not None
                   else reasoning_override if reasoning_override is not None
