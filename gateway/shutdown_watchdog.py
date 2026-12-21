@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional
 
 # Top-level, not lazy: at fire time the host may be thrashing, and a first import reads disk.
+from gateway.loop_stall_dump import dump_loop_stall
 from gateway.lifecycle_ledger import sample_memory, sample_oom_kills, sample_pressure_stall
 from gateway.memory_status import PRESSURE_CRITICAL, _mb, classify_pressure
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
@@ -116,6 +117,7 @@ def start_loop_liveness_watchdog(
     loop_thread_id = getattr(loop, "_thread_id", None)
     if not isinstance(loop_thread_id, int):
         loop_thread_id = threading.get_ident()
+    last_stall_dump = [float("-inf")]
 
     def _watchdog() -> None:
         strikes = 0
@@ -142,6 +144,8 @@ def start_loop_liveness_watchdog(
                 return
             strikes += 1
             if strikes < max_strikes:
+                if strikes == 1:
+                    dump_loop_stall(last_stall_dump, _process_hermes_home(), probe_timeout=probe_timeout, max_strikes=max_strikes)
                 continue
             if stop_event.is_set():
                 return
