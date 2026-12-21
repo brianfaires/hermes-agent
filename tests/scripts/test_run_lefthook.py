@@ -143,8 +143,8 @@ def test_job_without_just_runs_it_in_the_checkouts_own_env(checkout: Path):
 
 
 @pytest.mark.parametrize("just_on_path", [False, True])
-def test_hook_job_requires_explicit_roots_before_sync(checkout: Path, just_on_path: bool):
-    """A fresh shell cannot trigger PM setup implicitly, including via a Just recipe."""
+def test_hook_job_never_syncs(checkout: Path, just_on_path: bool):
+    """A hook job cannot trigger PM setup, including via a Just recipe, whatever roots it inherited."""
     bindir = checkout.parent / "bin"
     (bindir / "just").unlink()
     if not just_on_path and shutil.which("just", path="/usr/bin:/bin"):
@@ -163,18 +163,14 @@ def test_hook_job_requires_explicit_roots_before_sync(checkout: Path, just_on_pa
         env.pop(name, None)
 
     command = ["sh", str(checkout / "scripts" / "hook-just"), "ruff", "a.py"]
-    for roots in ({}, {"HERMES_HOME": posix(home / "test-home")},
-                  {"HERMES_RUNTIME_DIR": posix(home / "test-tools")}):
+    both = {"HERMES_HOME": posix(home / "test-home"), "HERMES_RUNTIME_DIR": posix(home / "test-tools")}
+    for roots in ({}, {"HERMES_HOME": both["HERMES_HOME"]},
+                  {"HERMES_RUNTIME_DIR": both["HERMES_RUNTIME_DIR"]}, both):
         run = subprocess.run(command, cwd=checkout, env=env | roots,
                              capture_output=True, text=True, timeout=60, check=False)
         assert run.returncode != 0
         assert not setup_calls.exists(), run.stderr
         assert "source ./activate" in run.stderr
-
-    subprocess.run(command, cwd=checkout, env=env | {"HERMES_HOME": posix(home / "test-home"),
-                                                    "HERMES_RUNTIME_DIR": posix(home / "test-tools")},
-                   capture_output=True, text=True, timeout=60, check=False)
-    assert setup_calls.read_text(encoding="utf-8").splitlines() == ["sync"]
 
 
 def _pinned_lefthook() -> Path | None:
