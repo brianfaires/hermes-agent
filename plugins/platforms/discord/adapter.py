@@ -688,6 +688,7 @@ from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
 from plugins.platforms.discord.voice.call_speech import DiscordCallSpeechMixin
 from plugins.platforms.discord.voice_acknowledgements import load_voice_fx_config, speech_gap_seconds
+from plugins.platforms.discord.voice_commands import load_stt_aliases, rewrite_stt_alias
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
@@ -751,6 +752,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_listen_tasks: dict[int, asyncio.Task] = {}  # guild_id -> listen loop
         self._voice_input_callback: Optional[Callable] = None  # set by run.py
         self._voice_stt_scope: Optional[Callable] = None  # set by run.py: owner-profile STT scope
+        self._stt_aliases = load_stt_aliases()  # spoken phrase -> command, this profile's voice/commands.toml
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
         # Voice-reply mode ("off"|"voice_only"|"all") per linked text-channel id (set by run.py) so
         # the inactivity timer keeps the bot in channel for /voice off, unlike /voice leave.
@@ -3388,7 +3390,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return
             if self._voice_input_callback:
                 await self._voice_input_callback(
-                    guild_id=guild_id, user_id=user_id, transcript=transcript,
+                    guild_id=guild_id, user_id=user_id, transcript=rewrite_stt_alias(getattr(self, "_stt_aliases", {}), transcript),
                 )
         except Exception as e:
             # Surface ffmpeg's captured stderr from CalledProcessError, else log just says "exit status N".

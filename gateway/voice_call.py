@@ -11,8 +11,12 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from agent.i18n import t
 from gateway.config import Platform
+from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
+from gateway.session_transcript import TranscriptReadError
+from gateway.slash_commands_status import history_unreadable
 
 logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
 
@@ -112,6 +116,14 @@ async def _speak_voice_event_ack(runner, source: SessionSource, event: str, *,
         return False
 
 
+def _message_text(content) -> str:
+    """Plain text of a transcript message's content; multimodal parts are flattened."""
+    if isinstance(content, list):
+        parts = (p.get("text") for p in content if isinstance(p, dict) and p.get("type") in {"text", "output_text"})
+        return "\n".join(p for p in parts if isinstance(p, str) and p).strip()
+    return content.strip() if isinstance(content, str) else ""
+
+
 class GatewayVoiceCallMixin:
     async def _acknowledge_voice_join(self, adapter, guild_id: int, source: dict, *, restarted: bool) -> bool:
         """Adopt a successful native plugin join (with the binding it actually admitted) as a voice
@@ -184,3 +196,17 @@ class GatewayVoiceCallMixin:
         home = lifecycle._routed_profile_home(owner) if isinstance(owner, str) and owner else None
         return lifecycle._async_scope_or_null(_async_profile_runtime_scope, home)
 
+    async def _voice_repeat_last_reply(self, event: MessageEvent) -> str:
+        """``/voice repeat``: the session's last assistant reply, returned as this command's reply,
+        so a spoken request hears it again through the normal auto-TTS path with no model call."""
+        session_entry = await self.async_session_store.get_or_create_session(event.source)
+        try:
+            history = await self.async_session_store.load_transcript(session_entry.session_id)
+        except TranscriptReadError:
+            return history_unreadable()
+        for message in reversed(history):
+            # display_kind rows are display-only notices, not something the agent said.
+            if message.get("role") == "assistant" and not message.get("display_kind"):
+                if text := _message_text(message.get("content")):
+                    return text
+        return t("gateway.voice.repeat_none")
