@@ -84,51 +84,72 @@ def test_show_defaults_to_env_task_id(worker_env):
     assert "runs" in d
 
 
-def _comment_thread(task_id, n_recent):
-    """An approval comment first, then ``n_recent`` ordinary comments after it."""
+def _add_comments(task_id, *bodies, author="rook"):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     conn = kbc.connect()
     try:
-        kb.add_comment(conn, task_id, "sunny", "Relay from Telegram.\nBrian approval: ship it through main.")
-        for i in range(n_recent):
-            kb.add_comment(conn, task_id, "rook", f"progress note {i} " + "x" * 3000)
+        for body in bodies:
+            kb.add_comment(conn, task_id, author, body)
     finally:
         conn.close()
 
 
+def _comment_thread(task_id, n_recent):
+    """An approval comment first, then ``n_recent`` ordinary comments after it."""
+    _add_comments(task_id, "Relay from Telegram.\nBrian approval: ship it through main.", author="sunny")
+    _add_comments(task_id, *(f"progress note {i} " + "x" * 3000 for i in range(n_recent)))
+
+
+def _board_call(fn, *args, **kwargs):
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        return fn(conn, *args, **kwargs)
+    finally:
+        conn.close()
+
+
+def _retry(task_id):
+    """Unblock a blocked card and claim it again: the next attempt's run opens."""
+    from hermes_cli import kanban_db as kb
+    assert _board_call(kb.unblock_task, task_id)
+    _board_call(kb.recompute_ready)
+    assert _board_call(kb.claim_task, task_id) is not None
+
+
 def test_show_default_is_compact_keeps_approvals_and_counts_omissions(worker_env):
-    """The default result is the card as it stands: the newest comments plus an
-    approval comment older than them, capped, with counts of what it left out and how to get it."""
+    """The default result is the card as it stands: the newest comments (capped) plus an
+    older approval comment, with counts of what it left out and the call that returns it."""
     from tools import kanban_tools as kt
     _comment_thread(worker_env, 12)
     d = json.loads(kt._handle_show({}))
     bodies = [c["body"] for c in d["comments"]]
-    assert "Brian approval: ship it" in bodies[0]
-    assert len(bodies) == 6 and bodies[-1].startswith("progress note 11")
+    assert [b.split(" x")[0] for b in bodies] == [f"progress note {i}" for i in range(7, 12)]
     assert all(len(b) < 2200 for b in bodies)
-    assert d["omitted"]["comments"] == 7
-    assert d["omitted"]["events"] >= 1 and d["omitted"]["worker_context"] is True
+    assert ["Brian approval: ship it" in c["body"] for c in d["approval_comments"]] == [True]
+    assert d["omitted"]["comments"] == 7 and d["omitted"]["events"] >= 1
     assert "worker_context" not in d and "events" not in d
     assert "full_history=true" in d["full_history_hint"]
 
 
 def test_show_default_bounds_older_approvals_to_the_grant_and_the_newest(worker_env):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
     from tools import kanban_tools as kt
-    conn = kbc.connect()
-    try:
-        for i in range(8):
-            kb.add_comment(conn, worker_env, "sunny", f"Brian approval: step {i}")
-        for i in range(5):
-            kb.add_comment(conn, worker_env, "rook", f"note {i}")
-    finally:
-        conn.close()
+    _add_comments(worker_env, *(f"Brian approval: step {i}" for i in range(8)), author="sunny")
+    _add_comments(worker_env, *(f"note {i}" for i in range(5)))
     d = json.loads(kt._handle_show({}))
-    assert [c["body"] for c in d["comments"]] == [
-        "Brian approval: step 0", *(f"Brian approval: step {i}" for i in range(4, 8)), *(f"note {i}" for i in range(5))]
+    assert [c["body"] for c in d["approval_comments"]] == [
+        "Brian approval: step 0", *(f"Brian approval: step {i}" for i in range(4, 8))]
+    assert [c["body"] for c in d["comments"]] == [f"note {i}" for i in range(5)]
     assert d["omitted"]["comments"] == 3
+
+
+def test_show_default_keeps_an_approval_line_past_the_comment_cap(worker_env):
+    from tools import kanban_tools as kt
+    _add_comments(worker_env, "context " * 1000 + "\n1. Brian approval: deploy after CI.\n" + "tail " * 50)
+    _add_comments(worker_env, *(f"note {i}" for i in range(5)))
+    (kept,) = json.loads(kt._handle_show({}))["approval_comments"]
+    assert "Brian approval: deploy after CI." in kept["body"] and len(kept["body"]) < 2200
 
 
 def test_show_full_history_returns_the_whole_record(worker_env):
@@ -143,10 +164,11 @@ def test_show_full_history_returns_the_whole_record(worker_env):
 
 def test_show_default_and_spawn_context_keep_what_a_retry_needs(worker_env):
     """A blocked-then-retried card: the compact show names the open block, every attempt's
-    outcome and the last attempt's handoff, and the spawn context (build_worker_context)
-    still carries prior attempts and an approval older than the recent-comment window."""
+    outcome and the newest handoff (kept past a later crash), and the spawn context
+    (build_worker_context) still carries prior attempts and an approval older than the
+    recent-comment window."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db_connect import write_txn
     from tools import kanban_tools as kt
     _comment_thread(worker_env, 8)
     assert json.loads(kt._handle_block({"reason": "need the staging token", "kind": "needs_input"}))["ok"]
@@ -155,45 +177,67 @@ def test_show_default_and_spawn_context_keep_what_a_retry_needs(worker_env):
     assert blocked["open_block"]["reason"] == "need the staging token"
     assert blocked["latest_run"]["outcome"] == "blocked"
 
-    conn = kbc.connect()
-    try:
-        assert kb.unblock_task(conn, worker_env)
-        kb.recompute_ready(conn)
-        assert kb.claim_task(conn, worker_env) is not None
-        spawn_context = kb.build_worker_context(conn, worker_env)
-    finally:
-        conn.close()
+    _retry(worker_env)
+    spawn_context = _board_call(kb.build_worker_context, worker_env)
     retry = json.loads(kt._handle_show({"task_id": worker_env}))
     assert retry["open_block"] is None
     assert [r["outcome"] for r in retry["runs"]] == ["blocked", None]
-    assert retry["latest_run"]["outcome"] == "blocked"
-    assert any("Brian approval" in c["body"] for c in retry["comments"])
+    assert retry["approval_comments"] and "Brian approval" in retry["approval_comments"][0]["body"]
     assert "## Prior attempts on this task" in spawn_context
     assert "Brian approval: ship it" in spawn_context
 
+    def crash(conn):
+        with write_txn(conn):
+            kb._end_run(conn, worker_env, outcome="crashed")
+    _board_call(crash)
+    after_crash = json.loads(kt._handle_show({"task_id": worker_env}))
+    assert after_crash["latest_run"]["outcome"] == "crashed"
+    assert after_crash["latest_handoff"]["summary"] == "need the staging token"
+
+
+def test_show_default_open_block_follows_the_cards_status(worker_env):
+    """A promoted card is no longer parked, so its old block reason is not shown; a repeated
+    block that the loop guard routes to triage is."""
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+    assert json.loads(kt._handle_block({"reason": "first ask", "kind": "needs_input"}))["ok"]
+    assert _board_call(kb.promote_task, worker_env, actor="operator")[0]
+    assert json.loads(kt._handle_show({"task_id": worker_env}))["open_block"] is None
+
+    assert _board_call(kb.claim_task, worker_env) is not None
+    for ask in ("second ask", "third ask", "fourth ask"):
+        assert _board_call(kb.block_task, worker_env, reason=ask, kind="needs_input")
+        if _board_call(kb.get_task, worker_env).status == "triage":
+            break
+        _retry(worker_env)
+    shown = json.loads(kt._handle_show({"task_id": worker_env}))
+    assert shown["task"]["status"] == "triage"
+    assert shown["open_block"]["event"] == "block_loop_detected"
+    assert shown["open_block"]["reason"] == ask
+
 
 def test_show_default_parent_handoffs_share_one_budget(worker_env):
-    """A wide fan-in shows every done parent's handoff, but their total stays bounded
-    instead of growing with the parent count."""
+    """A wide fan-in shows the newest done parents' handoffs within one budget and counts
+    the rest, instead of growing with the parent count."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
     from tools import kanban_tools as kt
-    conn = kbc.connect()
-    try:
+
+    def fan_in(conn):
         parents = []
-        for i in range(24):
+        for i in range(30):
             pid = kb.create_task(conn, title=f"lane {i}", assignee="test-worker")
             kb.claim_task(conn, pid)
             assert kb.complete_task(conn, pid, summary=f"lane {i} handoff " + "s" * 5000,
                                     metadata={"changed_files": [f"f{i}_{n}.py" for n in range(200)]})
             parents.append(pid)
-        child = kb.create_task(conn, title="fan-in", assignee="test-worker", parents=parents)
-    finally:
-        conn.close()
+        return parents, kb.create_task(conn, title="fan-in", assignee="test-worker", parents=parents)
+    parents, child = _board_call(fan_in)
     d = json.loads(kt._handle_show({"task_id": child}))
     handoffs = d["parent_handoffs"]
-    assert {h["id"] for h in handoffs} == set(parents)
+    assert {h["id"] for h in handoffs} < set(parents)
+    assert len(handoffs) + d["omitted"]["parent_handoffs"] == len(parents)
     assert all(h["summary"].startswith("lane ") for h in handoffs)
+    assert all(set(h["metadata"]) == {"truncated_json"} for h in handoffs)
     assert len(json.dumps(handoffs)) < 15_000
 
 

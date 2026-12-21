@@ -489,7 +489,7 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 
 | Tool | Purpose | Required params |
 |---|---|---|
-| `kanban_show` | Read the current task as it stands: title, body, status, parent handoffs, every run's outcome with the latest run's handoff, any open block, the 5 most recent comments plus up to 5 older approval comments (a line starting `Brian approval`, `Approval` or `Approved`; the first one and the newest), and `omitted` counts of what was left out. `full_history=true` adds every comment uncapped, the last 50 events, full run records and the pre-formatted `worker_context`. Defaults to the env's task id. | `full_history` |
+| `kanban_show` | Read the current task as it stands: title, body, status, parent handoffs (newest 12, sharing one size budget), the newest 20 runs' outcomes, `latest_handoff` (the newest summary any run left), `open_block` (why a blocked or triage card is parked), the 5 most recent `comments`, and up to 5 older `approval_comments` (a line opening `Approval`/`Approved`, or `Brian approval` anywhere; the first one and the newest). Long fields are capped and `omitted` counts what was left out. `full_history=true` returns every comment uncapped, the last 50 events, full run records and the pre-formatted `worker_context`. Defaults to the env's task id. | — |
 | `kanban_list` | List task summaries with filters for `assignee`, `status`, `tenant`, archived visibility, and limit. Intended for orchestrators discovering board work. | — |
 | `kanban_complete` | Finish with `summary` + `metadata` structured handoff. | at least one of `summary` / `result` |
 | `kanban_request_review` | Start same-card review with a durable `summary`, optional `metadata`, and optional reviewer agent. The task moves to `review`; this is not a block. | `summary` |
@@ -509,7 +509,7 @@ A typical worker turn looks like:
 ```
 # Model's tool calls, in order:
 kanban_show()                                     # no args — uses HERMES_KANBAN_TASK
-# (model reads the returned worker_context, does the work via terminal/file tools)
+# (model reads the card state against the worker context in its opening message, does the work via terminal/file tools)
 kanban_heartbeat(note="halfway through — 4 of 8 files transformed")
 # (more work)
 kanban_complete(
@@ -636,7 +636,7 @@ does exist, such as source URLs, issue ids, or manual review steps.
 
 Every agent that works kanban tasks automatically gets the worker lifecycle — it's injected into the worker's system prompt at spawn (the `KANBAN_GUIDANCE` block), so there is **nothing to install or configure**. It teaches the worker the full lifecycle in **tool calls**, not CLI commands:
 
-1. On spawn, call `kanban_show()` to read the card's current state (title, body, parent handoffs, run outcomes, latest handoff, recent and approval comments). The full worker context (prior attempts, comment thread) is already in the worker's opening message; `full_history=true` returns older comments, events and full run records.
+1. On spawn, call `kanban_show()` to read the card's current state (title, body, parent handoffs, run outcomes, latest handoff, recent and approval comments). The worker context (prior attempts, the newest 30 comments) is already in the worker's opening message; `full_history=true` returns older comments, events and full run records.
 2. `cd $HERMES_KANBAN_WORKSPACE` (via the terminal tool) and do the work there.
 3. Call `kanban_heartbeat(note="...")` every few minutes during long operations. **If your work may run longer than 1 hour, call `kanban_heartbeat` at least once an hour** — the dispatcher reclaims tasks that have been running past `kanban.dispatch_stale_timeout_seconds` (default 4 h) with no heartbeat in the last hour, on the assumption the worker crashed without cleanup. A reclaim is benign (the task goes back to `ready` for re-dispatch without a failure-counter tick) but you lose your current run's progress.
 4. Complete with `kanban_complete(summary="...", metadata={...})`, hand a code change off for same-card review with `kanban_request_review(summary="...")`, or `kanban_block(reason="...")` if stuck.
@@ -1201,7 +1201,7 @@ The gateway normally queues slash commands and user messages while an agent is s
 This is the whole point of the separation:
 
 - A worker blocks waiting on a peer → you send `/kanban unblock t_abcd` from your phone and the dispatcher picks the peer up on its next tick. The blocked worker isn't interrupted — it just stops being blocked.
-- You spot a card that needs human context → `/kanban comment t_xyz "use the 2026 schema, not 2025"` lands on the task thread and the *next* run of that task will read it in `kanban_show()`.
+- You spot a card that needs human context → `/kanban comment t_xyz "use the 2026 schema, not 2025"` lands on the task thread and the *next* run of that task will read it in its opening worker context (the newest 30 comments) and in `kanban_show()` while it is among the newest 5.
 - You want to know what your fleet is doing without stopping the orchestrator → `/kanban list --mine` or `/kanban stats` inspects the board without touching your main conversation.
 
 ### Auto-subscribe on `/kanban create` (gateway only)

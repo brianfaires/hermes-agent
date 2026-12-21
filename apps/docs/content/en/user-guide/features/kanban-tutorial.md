@@ -175,7 +175,7 @@ kanban_request_changes(
 #   to backend-dev in ready/todo without touching block-loop accounting
 
 # --- Engineer: second implementation attempt ---
-kanban_show()  # the review run's outcome and summary are in latest_run; full_history=true for the rest
+kanban_show()  # the review's summary is latest_handoff; earlier rounds are in the opening worker context
 # (apply feedback and re-run tests)
 kanban_request_review(
     summary="added zxcvbn validation and single-use reset tokens",

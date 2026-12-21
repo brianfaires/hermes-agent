@@ -870,7 +870,7 @@ Multi-agent, multi-project collaboration board. Each install can host many board
 | `link <parent> <child>` | Add a dependency. Cycle-detected. Both tasks must be on the same board. |
 | `unlink <parent> <child>` | Remove a dependency. |
 | `claim <id>` | Atomically claim a ready task. Prints resolved workspace path. |
-| `comment <id> "<text>"` | Append a comment. The next worker that claims the task reads it in its opening worker context (the newest 30 comments) and in `kanban_show()` (the newest 5 plus approval comments; `full_history=true` for all). |
+| `comment <id> "<text>"` | Append a comment. The next worker that claims the task reads it in its opening worker context (the newest 30 comments) and in `kanban_show()` (the newest 5, plus older approval comments; `full_history=true` for all). |
 | `complete <id>` | Mark task done. Flags: `--result`, `--summary`, `--metadata`. |
 | `block <id> "<reason>"` | Mark task blocked for human input. Also appends the reason as a comment. |
 | `request-review <id>` | Move a task to `review` with a reviewer handoff — NOT a block. Flags: `--summary`, `--metadata`, `--reviewer` (reassigns before review dispatch). |

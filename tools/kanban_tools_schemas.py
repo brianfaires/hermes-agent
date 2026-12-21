@@ -50,10 +50,11 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
 KANBAN_SHOW_SCHEMA = _schema(
     "kanban_show",
     (
-        "Read a task's current state: title, body, status, parent handoffs, every run's outcome "
-        "with the latest run's handoff, any open block reason, and the most recent comments "
-        "plus older approval comments (the first and the newest). ``omitted`` counts what was left out (older comments, "
-        "events, the ``worker_context`` rendering); pass full_history=true for all of it. "
+        "Read a task's current state: title, body, status, parent handoffs, the newest runs' "
+        "outcomes, the latest handoff summary, any open block reason, the most recent comments "
+        "and older approval comments. ``omitted`` counts what was left out (older comments, "
+        "events, runs, parent handoffs); pass full_history=true for all of it plus the "
+        "pre-formatted ``worker_context``. "
         "Use this to (re)orient yourself before starting work. Outside a dispatcher-spawned "
         "worker there is no default task: a bare call returns a pointer to ``kanban_list`` "
         "instead of task state."
