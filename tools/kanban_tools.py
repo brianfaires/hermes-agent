@@ -733,6 +733,12 @@ def _handle_list(args: dict, **kw) -> str:
         return tool_error("limit must be an integer")
     _check(limit >= 1, "limit must be >= 1")
     _check(limit <= KANBAN_LIST_MAX_LIMIT, f"limit must be <= {KANBAN_LIST_MAX_LIMIT}")
+    # Explicit nulls (model-emitted) mean absent, as for the other optional filters.
+    if args.get("completed_since") is not None or args.get("completed_until") is not None:
+        _check(not include_archived, "include_archived=true is incompatible with completion intervals")
+        from tools.kanban_recent_completions import list_completions, parse_query  # health: allow PLC0415 -- keeps kanban_db out of non-kanban imports of this module
+        return json.dumps(list_completions(parse_query(args), limit))
+    _check(args.get("cursor") is None, "cursor requires completed_since and completed_until")
     with _board(args.get("board")) as (kb, conn):
         # Match CLI list: dependencies cleared since the last dispatcher tick
         # should be visible to orchestrators immediately.
