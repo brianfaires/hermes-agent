@@ -14,6 +14,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 New session started in {thread}",
+        "gateway.skills.human_only":
+            "Only a human can approve a staged skill write.",
         "platform.discord.command.new.arg_prompt":
             "Optional first message for the new conversation",
     },
@@ -24,6 +26,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 已在 {thread} 中开始新会话",
+        "gateway.skills.human_only":
+            "只有真人可以批准暂存的技能写入。",
         "platform.discord.command.new.arg_prompt":
             "新对话的第一条消息（可选）",
     },
@@ -34,6 +38,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 已在 {thread} 中開始新工作階段",
+        "gateway.skills.human_only":
+            "只有真人可以批准暫存的技能寫入。",
         "platform.discord.command.new.arg_prompt":
             "新對話的第一則訊息（選填）",
     },
@@ -44,6 +50,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 {thread} で新しいセッションを開始しました",
+        "gateway.skills.human_only":
+            "ステージされたスキル書き込みを承認できるのは人間だけです。",
         "platform.discord.command.new.arg_prompt":
             "新しい会話の最初のメッセージ（任意）",
     },
@@ -54,6 +62,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Neue Sitzung in {thread} gestartet",
+        "gateway.skills.human_only":
+            "Nur ein Mensch kann einen vorgemerkten Skill-Schreibvorgang genehmigen.",
         "platform.discord.command.new.arg_prompt":
             "Optionale erste Nachricht für die neue Konversation",
     },
@@ -64,6 +74,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Nueva sesión iniciada en {thread}",
+        "gateway.skills.human_only":
+            "Solo una persona puede aprobar una escritura de skill pendiente.",
         "platform.discord.command.new.arg_prompt":
             "Primer mensaje opcional para la conversación nueva",
     },
@@ -74,6 +86,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Nouvelle session démarrée dans {thread}",
+        "gateway.skills.human_only":
+            "Seul un humain peut approuver une écriture de skill en attente.",
         "platform.discord.command.new.arg_prompt":
             "Premier message facultatif pour la nouvelle conversation",
     },
@@ -84,6 +98,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Yeni oturum {thread} içinde başlatıldı",
+        "gateway.skills.human_only":
+            "Hazırlanan bir skill yazımını yalnızca bir insan onaylayabilir.",
         "platform.discord.command.new.arg_prompt":
             "Yeni konuşma için isteğe bağlı ilk mesaj",
     },
@@ -94,6 +110,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Нову сесію розпочато в {thread}",
+        "gateway.skills.human_only":
+            "Схвалити підготовлений запис навички може лише людина.",
         "platform.discord.command.new.arg_prompt":
             "Необов'язкове перше повідомлення для нової розмови",
     },
@@ -104,6 +122,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Nuwe sessie begin in {thread}",
+        "gateway.skills.human_only":
+            "Slegs 'n mens kan 'n voorbereide vaardigheid-skrywe goedkeur.",
         "platform.discord.command.new.arg_prompt":
             "Opsionele eerste boodskap vir die nuwe gesprek",
     },
@@ -114,6 +134,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 {thread}에서 새 세션을 시작했습니다",
+        "gateway.skills.human_only":
+            "대기 중인 스킬 쓰기는 사람만 승인할 수 있어요.",
         "platform.discord.command.new.arg_prompt":
             "새 대화의 첫 메시지(선택 사항)",
     },
@@ -124,6 +146,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Nuova sessione avviata in {thread}",
+        "gateway.skills.human_only":
+            "Solo una persona può approvare una scrittura di skill in attesa.",
         "platform.discord.command.new.arg_prompt":
             "Primo messaggio facoltativo per la nuova conversazione",
     },
@@ -134,6 +158,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Seisiún nua tosaithe in {thread}",
+        "gateway.skills.human_only":
+            "Ní féidir ach le duine scríobh scile stáitsithe a cheadú.",
         "platform.discord.command.new.arg_prompt":
             "Céad teachtaireacht roghnach don chomhrá nua",
     },
@@ -144,6 +170,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Nova sessão iniciada em {thread}",
+        "gateway.skills.human_only":
+            "Só uma pessoa pode aprovar uma gravação de skill pendente.",
         "platform.discord.command.new.arg_prompt":
             "Primeira mensagem opcional para a nova conversa",
     },
@@ -154,6 +182,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Новая сессия начата в {thread}",
+        "gateway.skills.human_only":
+            "Одобрить отложенную запись навыка может только человек.",
         "platform.discord.command.new.arg_prompt":
             "Необязательное первое сообщение для нового разговора",
     },
@@ -164,6 +194,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 Új munkamenet indult itt: {thread}",
+        "gateway.skills.human_only":
+            "Várakozó skillírást csak ember hagyhat jóvá.",
         "platform.discord.command.new.arg_prompt":
             "Opcionális első üzenet az új beszélgetéshez",
     },
@@ -174,6 +206,8 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "⏸ {head} parked{reason}",
         "gateway.reset.thread_opened":
             "🧵 بدأت جلسة جديدة في {thread}",
+        "gateway.skills.human_only":
+            "لا يوافق على كتابة مهارة مُجهَّزة إلا إنسان.",
         "platform.discord.command.new.arg_prompt":
             "رسالة أولى اختيارية للمحادثة الجديدة",
     },

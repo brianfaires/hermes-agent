@@ -445,7 +445,7 @@ def test_pending_command_requires_exact_staged_id(hermes_home, monkeypatch, kind
         return True, "", {}
 
     monkeypatch.setattr(commands, "_apply_one", apply_one)
-    item = wa.stage_write(kind, {}, summary="marker", origin="foreground")
+    item = wa.stage_write(kind, {"action": "create", "name": "marker"}, summary="marker", origin="foreground")
     pid = item["id"]
     reply = commands.handle_pending_subcommand(kind, [verb, "./" + pid])
     assert reply and reply.startswith("No pending")

@@ -124,7 +124,7 @@ def test_a_hosted_write_is_not_judged_by_this_hosts_skill_locks(provider, host_d
     refused by the host skill's name, and the write reaches the sandbox."""
     from hermes_constants import get_hermes_home
     from tools import skill_usage
-    from tools.skill_lock import skill_refusal
+    from tools.skill_lock import edit_refusal
     skill = get_hermes_home() / "skills" / "locked_probe"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("---\nname: locked_probe\ndescription: x\n---\nbody\n", encoding="utf-8")
@@ -135,7 +135,7 @@ def test_a_hosted_write_is_not_judged_by_this_hosts_skill_locks(provider, host_d
         outputs = [out for path in paths for out in c._drive_file_tools(A, host_dir, path)]
         touched = list(touched)
     assert not touched, f"a hosted tool touched the host filesystem: {touched}"
-    assert not [o for o in outputs if skill_refusal("locked_probe") in str(o.get("error", ""))], outputs
+    assert not [o for o in outputs if edit_refusal("locked_probe") in str(o.get("error", ""))], outputs
     writes = [call.command for call in provider.calls if call.op == "execute" and call.sandbox == c._identity(A)
               and ("sandbox copy" in call.stdin or "c2FuZGJveCBjb3B5" in call.stdin)]
     for path in paths:

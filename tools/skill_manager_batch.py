@@ -272,6 +272,11 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         return tool_error("operations must be a non-empty array.", success=False)
     if len(operations) > _BATCH_MAX_OPS:
         return tool_error(f"operations is capped at {_BATCH_MAX_OPS} ops per call.", success=False)
+    if any(isinstance(op, dict) and op.get("action") == "lock" for op in operations):
+        if len(operations) != 1:
+            return tool_error("lock must be the SOLE op in its call.", success=False)
+        return _smt.skill_manage(action="lock", name=operations[0].get("name") or default_name,
+                                 profile=operations[0].get("profile"))
     if any(isinstance(op, dict) and op.get("action") == "delete" for op in operations):
         if len(operations) != 1:
             return tool_error("delete must be the SOLE op in its call — it doesn't "
@@ -290,7 +295,8 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
             acts = ", ".join(op["action"] for op in operations)
             gist = f"batch({len(operations)} ops: {acts}) on {', '.join(sorted(set(names)))}"
             return {"action": "batch", "operations": operations}, gist
-        staged = _smt._run_write_gate(_staging)
+        staged = _smt._run_write_gate(_staging, locked=_smt.locked_targets(
+            [(op["action"], names[i]) for i, op in enumerate(operations)]))
         if staged is not None:
             return staged
     # Every target's lock is held from the snapshot through commit or rollback; the per-op

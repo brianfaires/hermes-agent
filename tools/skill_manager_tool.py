@@ -36,6 +36,8 @@ from tools.skill_manager_guards import (
     _background_review_delete_guard, _background_review_preflight, _background_review_read_before_write_guard,
     _containing_skills_root, _curator_consolidation_delete_guard, _is_path_redirect, _pinned_guard,
     _validate_delete_target, _is_background_review, _refusal as _err)
+from tools.skill_lock_gate import locked_targets, request_locked_write
+from tools.skill_lock_request import request_lock
 from tools.skill_manager_batch import (
     _PATCH_EITHER_OR, _PATCH_NEEDS_NEW_STRING, _PATCH_NEEDS_OLD_STRING, _op_shape_error, _skill_manage_batch)
 from tools.skill_manager_scan import (
@@ -699,23 +701,30 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
 # Set while replaying an approved staged skill write so skill_manage() does not re-gate it.
 _skill_gate_bypass: _ctxvars.ContextVar[bool] = _ctxvars.ContextVar(
     "skill_gate_bypass", default=False)
+# Fork: the one-time locked-skill approval being replayed, added to each ledger entry it writes.
+_approved_edit: _ctxvars.ContextVar[Optional[dict]] = _ctxvars.ContextVar(
+    "skill_approved_edit", default=None)
 
 
-def _run_write_gate(build_staging):
+def _run_write_gate(build_staging, locked=()):
     """Shared write gate: None to proceed, else a JSON tool result (blocked/staged).
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
-    write_approval cannot be imported."""
+    write_approval cannot be imported. *locked* (fork) stages even with the gate off."""
     try:
         from approval import write_approval as wa
     except Exception:
+        if locked:  # never relax a lock because the staging store is unavailable
+            return tool_error(f"Locked skill {', '.join(locked)}: the change cannot be staged.", success=False)
         return None  # fail open
     decision = wa.evaluate_gate(wa.SKILLS)
-    if decision.allow:
+    if decision.allow and not locked:
         return None
     if decision.blocked:
         return tool_error(decision.message, success=False)
     payload, gist = build_staging(wa)
     record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
+    if locked:  # fork
+        return request_locked_write(record, locked, gist, decision, apply_skill_pending)
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
                        "gist": gist, "message": decision.message}, ensure_ascii=False)
 
@@ -730,11 +739,11 @@ def _apply_skill_write_gate(action, name, **payload_kwargs):
         gist_kw = {k: payload_kwargs.get(k) or ""
                    for k in ("content", "file_path", "old_string", "new_string")}
         return payload, wa.skill_gist(action, name, **gist_kw)
-    return _run_write_gate(_staging)
+    return _run_write_gate(_staging, locked=locked_targets([(action, name)]))
 
 
 _FLAT_OP_KEYS = ("content", "category", "file_path", "file_content", "old_string", "new_string",
-                 "absorbed_into", "operations")
+                 "absorbed_into", "operations", "profile")
 
 
 def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
@@ -745,16 +754,20 @@ def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
         **{k: payload.get(k) for k in _FLAT_OP_KEYS}, **extra)
 
 
-def apply_skill_pending(payload: dict[str, Any], origin: str = "foreground") -> str:
+def apply_skill_pending(payload: dict[str, Any], origin: str = "foreground",
+                        approval: Optional[dict] = None) -> str:
     """Replay a staged skill write, bypassing the gate (the /skills approve handler). A write the
     background-review fork staged keeps its mandatory scan; only the scan, not the fork's other
-    guards, follows it, since the approving user has not skill_view'd the target."""
+    guards, follows it, since the approving user has not skill_view'd the target. *approval*
+    (fork: a one-time locked-skill approval) is recorded on the ledger entries it writes."""
     from tools.skill_provenance import BACKGROUND_REVIEW
     token = _skill_gate_bypass.set(True)
     bg_token = _replaying_background_write.set(origin == BACKGROUND_REVIEW)
+    approval_token = _approved_edit.set(approval)
     try:
         return _skill_manage_from(payload)
     finally:
+        _approved_edit.reset(approval_token)
         _replaying_background_write.reset(bg_token)
         _skill_gate_bypass.reset(token)
 
@@ -791,6 +804,8 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
         _evidence = ({"absorbed_into": absorbed_into, "archived": bool(result.get("_archived"))}
                      if action == "delete" else {})
         _evidence.update({k: v for k, v in (("session_id", session_id), ("file_path", file_path)) if v})
+        if (_approval := _approved_edit.get()) is not None:
+            _evidence["locked_skill_approval"] = dict(_approval)
         _ledger.record_mutation(
             action, name, before=ledger_before if ledger_before is not None else [],
             after_root=_post["path"] if _post else None, evidence=_evidence)
@@ -821,12 +836,14 @@ def skill_manage(
     action: str, name: str, content: str | None = None, category: str | None = None, file_path: str | None = None,
     file_content: str | None = None, old_string: str | None = None, new_string: str | None = None,
     replace_all: bool = False, absorbed_into: str | None = None, task_id: str | None = None,
-    session_id: str | None = None, operations=None) -> str:
+    session_id: str | None = None, operations=None, profile: str | None = None) -> str:
     """Dispatch to the action handler -> JSON string. ``operations`` (atomic batch shape,
-    see _skill_manage_batch) overrides the flat fields."""
+    see _skill_manage_batch) overrides the flat fields. ``profile`` is read by ``lock`` only."""
     if operations is not None:
         return _skill_manage_batch(
             operations, default_name=name or None, task_id=task_id, session_id=session_id)
+    if action == "lock":  # fork: the user confirms a lock at the live session (tools/skill_lock_request)
+        return request_lock(name, profile, _find_skill)
     if (preflight := _background_review_preflight(action, name)) is not None:
         return json.dumps(preflight, ensure_ascii=False)
     # Approval gate: skills are too large to review inline, so they always stage regardless
@@ -879,7 +896,8 @@ def _skill_manage_description(desc_limit: int = SKILL_PROMPT_DESC_LIMIT) -> str:
         "the profile's skills directory or configured skills.create_dir; must precede that skill's other "
         "ops), patch (targeted old_string/new_string fix — preferred), "
         "write_file/remove_file (supporting files), delete (sole "
-        "op only). Existing skills are modified wherever they live. "
+        "op only), lock (sole op; only when the user asks: they confirm, and only they can unlock). "
+        "Existing skills are modified wherever they live. "
         f"Description: max {desc_limit} chars, 'Use when <trigger>. <behavior>.', never "
         "the category name (the index shows it). Write lessons, not logs: "
         "imperative rule + why, no PR numbers/dates/incident narration, one "
@@ -967,6 +985,10 @@ SKILL_MANAGE_SCHEMA = {
                                           "description": "Curator consolidation only: umbrella skill "
                                                          "that absorbed this one (must exist)."},
                     }, ()),
+                    _op_schema("lock", {
+                        "profile": {"type": "string",
+                                    "description": "Profile to lock it on, e.g. 'ang' (default: this one)."},
+                    }, ()),
                 ]},
             },
             # Also accepted, never advertised: the legacy flat single-op fields.
@@ -986,4 +1008,4 @@ registry.register(
         args, task_id=kw.get("task_id"), session_id=kw.get("session_id")),
     # The flat single-op shape old transcripts replay, and the batch's top-level default name.
     compat_args=("action", "name", "content", "category", "file_path", "file_content", "old_string",
-                 "new_string", "replace_all", "absorbed_into"))
+                 "new_string", "replace_all", "absorbed_into", "profile"))

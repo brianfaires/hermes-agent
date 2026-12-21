@@ -1455,7 +1455,8 @@ class TestLockedGuard:
         for op, res in zip(self._MUTATIONS, results):
             assert res["success"] is False, (op, res)
             assert "locked" in res["error"], (op, res)
-            assert "hermes curator unlock locked-skill" in res["error"], (op, res)
+            assert "approval request" in res["error"], (op, res)
+            assert "curator unlock" not in res["error"], (op, res)
         assert after == before
 
     def test_unlocked_sibling_keeps_learning_and_unlock_lifts_refusal(self, tmp_path, monkeypatch):
@@ -1474,8 +1475,12 @@ class TestLockedGuard:
         assert lifted["success"] is True, lifted
         assert "Do the new thing." in (locked / "SKILL.md").read_text()
 
-    def test_foreground_mutations_are_refused_too(self, tmp_path, monkeypatch):
-        """The lock is the user's: a normal turn asking for the edit is refused like the review fork."""
+    def test_foreground_mutations_are_staged_for_exact_approval(self, tmp_path, monkeypatch):
+        """Fork: a normal turn's edit of a locked skill is staged, not applied or refused; the user's
+        /skills approve applies exactly the staged change and the lock stays."""
+        from approval import write_approval as wa
+        from hermes_cli.skill_write_review import record_hash
+        from hermes_cli.write_approval_commands import handle_pending_subcommand
         from tools import skill_usage
         skills = self._profile(tmp_path, monkeypatch)
         with _skill_dir(skills):
@@ -1485,9 +1490,158 @@ class TestLockedGuard:
             before = self._tree(d)
             results = [json.loads(skill_manage(name="locked-skill", **op)) for op in self._MUTATIONS]
             after = self._tree(d)
-        for op, res in zip(self._MUTATIONS, results):
-            assert res["success"] is False and "hermes curator unlock locked-skill" in res["error"], (op, res)
-        assert after == before
+            for op, res in zip(self._MUTATIONS, results):
+                assert res["success"] is True and res["staged"] is True, (op, res)
+                assert f"/skills diff {res['pending_id']}" in res["message"], (op, res)
+            assert after == before
+            patch_id = results[0]["pending_id"]
+            # Fork: a locked-skill write applies only with the content hash /skills diff shows.
+            out = handle_pending_subcommand(wa.SKILLS, ["approve", patch_id])
+            assert "Do the new thing." not in (d / "SKILL.md").read_text(), out
+            out = handle_pending_subcommand(
+                wa.SKILLS, ["approve", patch_id, record_hash(wa.get_pending(wa.SKILLS, patch_id))])
+            assert "Do the new thing." in (d / "SKILL.md").read_text(), out
+            assert skill_usage.is_locked("locked-skill")
+            # Still locked: a new foreground edit is staged again, never applied directly.
+            again = json.loads(skill_manage(name="locked-skill", action="patch",
+                                            old_string="Do the new thing.", new_string="Other."))
+        assert again["staged"] is True
+        assert "Do the new thing." in (d / "SKILL.md").read_text()
+
+    @staticmethod
+    def _kanban_card(tmp_path, monkeypatch):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "kanban-root"))
+        for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK"):
+            monkeypatch.delenv(var, raising=False)
+        kb.init_db()
+        with connect_closing() as conn:
+            return kb.create_task(conn, title="proposer", workspace_kind="scratch")
+
+    def test_approving_a_superseded_locked_edit_answers_one_plain_line(self, tmp_path, monkeypatch, caplog):
+        """Fork: a locked skill edited after a change to it was staged (the change would still
+        apply, elsewhere in the file) drops the stale change: the approver gets one plain line,
+        and the details go to the log and to the Kanban card that proposed it."""
+        import logging
+        from approval import write_approval as wa
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli.skill_write_review import record_hash
+        from hermes_cli.write_approval_commands import handle_pending_subcommand
+        from tools import skill_usage
+        skills = self._profile(tmp_path, monkeypatch)
+        task = self._kanban_card(tmp_path, monkeypatch)
+        with _skill_dir(skills):
+            d = self._make(skills, "locked-skill")
+            assert skill_usage.set_locked("locked-skill", True)
+            monkeypatch.setenv("HERMES_KANBAN_TASK", task)
+            pid = json.loads(skill_manage(name="locked-skill", **self._PATCH))["pending_id"]
+            monkeypatch.delenv("HERMES_KANBAN_TASK")
+            rec = wa.get_pending(wa.SKILLS, pid)
+            assert rec["requested_by"] == {"kanban_task": task}
+            skill_md = d / "SKILL.md"
+            skill_md.write_text(skill_md.read_text().replace("# Test Skill", "# Test Skill, edited"))
+            edited = self._tree(d)
+            diff = handle_pending_subcommand(wa.SKILLS, ["diff", pid])
+            with caplog.at_level(logging.WARNING):
+                out = handle_pending_subcommand(wa.SKILLS, ["approve", pid, record_hash(rec)])
+        # /skills diff no longer offers an approve command for it.
+        assert "is out of date and will not apply" in diff and "/skills approve" not in diff, diff
+        assert out == ("Couldn't apply that change: the skill was edited after it was proposed, so the proposal "
+                       f"was dropped. Nothing changed; the details are on Kanban card {task}.")
+        assert self._tree(d) == edited
+        assert wa.get_pending(wa.SKILLS, pid) is None
+        assert "superseded: locked-skill/SKILL.md changed" in caplog.text
+        with connect_closing() as conn:
+            comments = kb.list_comments(conn, task)
+        assert len(comments) == 1 and pid in comments[0].body
+        assert "superseded: locked-skill/SKILL.md changed" in comments[0].body
+
+    def test_a_failed_apply_answers_one_plain_line_not_the_applier_error(self, tmp_path, monkeypatch, caplog):
+        """Fork: the applier's error (a patch's near-miss sections) never reaches the approver's
+        chat; it goes to the log, and the unchanged record stays pending."""
+        import logging
+        from approval import write_approval as wa
+        from hermes_cli.skill_write_review import record_hash
+        from hermes_cli.write_approval_commands import handle_pending_subcommand
+        from tools import skill_manager_tool, skill_usage
+        dump = "Could not find a match for old_string\nDid you mean one of these sections?\n" + "set -e\n" * 40
+        skills = self._profile(tmp_path, monkeypatch)
+        with _skill_dir(skills):
+            d = self._make(skills, "locked-skill")
+            assert skill_usage.set_locked("locked-skill", True)
+            pid = json.loads(skill_manage(name="locked-skill", **self._PATCH))["pending_id"]
+            rec = wa.get_pending(wa.SKILLS, pid)
+            assert "requested_by" not in rec
+            before = self._tree(d)
+            monkeypatch.setattr(skill_manager_tool, "apply_skill_pending",
+                                lambda *a, **k: json.dumps({"success": False, "error": dump}))
+            with caplog.at_level(logging.WARNING):
+                out = handle_pending_subcommand(wa.SKILLS, ["approve", pid, record_hash(rec)])
+        assert out == ("Couldn't apply that change: it failed when applied, and it stays pending. Nothing changed; "
+                       "the details are in the log.")
+        assert self._tree(d) == before and wa.get_pending(wa.SKILLS, pid) is not None
+        assert "Did you mean one of these sections?" in caplog.text
+
+    def test_changes_staged_against_one_unlocked_file_still_approve_together(self, tmp_path, monkeypatch):
+        """Fork: an unlocked skill's staged changes still apply in turn under ``approve all`` though
+        the first one changes the file the second was staged against."""
+        from approval import write_approval as wa
+        from hermes_cli.write_approval_commands import handle_pending_subcommand
+        skills = self._profile(tmp_path, monkeypatch)
+        monkeypatch.setattr(wa, "write_approval_enabled", lambda subsystem: True)
+        with _skill_dir(skills):
+            d = self._make(skills, "open-skill")
+            for op in (self._PATCH, dict(action="patch", old_string="# Test Skill", new_string="# Open Skill")):
+                assert json.loads(skill_manage(name="open-skill", **op))["staged"] is True
+            out = handle_pending_subcommand(wa.SKILLS, ["approve", "all"])
+        assert out.startswith("Approved 2 skills write(s)."), out
+        assert "# Open Skill" in (d / "SKILL.md").read_text() and "Do the new thing." in (d / "SKILL.md").read_text()
+
+    def test_a_file_created_after_staging_supersedes_the_write_of_it(self, tmp_path, monkeypatch):
+        from approval import skill_preview, write_approval as wa
+        from tools import skill_usage
+        skills = self._profile(tmp_path, monkeypatch)
+        with _skill_dir(skills):
+            d = self._make(skills, "locked-skill")
+            assert skill_usage.set_locked("locked-skill", True)
+            pid = json.loads(skill_manage(name="locked-skill", action="write_file", file_path="references/new.md",
+                                          file_content="# New\n"))["pending_id"]
+            rec = wa.get_pending(wa.SKILLS, pid)
+            assert rec["base"] == {"locked-skill/references/new.md": None}
+            assert skill_preview.skill_record_superseded(rec) == []
+            (d / "references" / "new.md").write_text("# Someone else's\n")
+            assert skill_preview.skill_record_superseded(rec) == ["locked-skill/references/new.md"]
+            assert skill_preview.skill_record_superseded({**rec, "base": None}) == []  # staged before fingerprints
+
+    def test_foreground_batch_touching_a_locked_skill_is_staged_whole(self, tmp_path, monkeypatch):
+        """Fork: one locked target stages the whole batch; no sibling op lands before approval."""
+        from tools import skill_usage
+        skills = self._profile(tmp_path, monkeypatch)
+        with _skill_dir(skills):
+            d = self._make(skills, "locked-skill")
+            sibling = self._make(skills, "sibling-skill")
+            assert skill_usage.set_locked("locked-skill", True)
+            res = json.loads(skill_manage(action="", name="", operations=[
+                {"name": "sibling-skill", **self._PATCH}, {"name": "locked-skill", **self._PATCH}]))
+        assert res["success"] is True and res["staged"] is True, res
+        assert "Do the thing." in (sibling / "SKILL.md").read_text()
+        assert "Do the thing." in (d / "SKILL.md").read_text()
+
+    def test_foreground_locked_write_is_refused_when_staging_is_unavailable(self, tmp_path, monkeypatch):
+        """Fork: the write gate fails open for unlocked skills, never for a locked one."""
+        import approval
+        from tools import skill_usage
+        skills = self._profile(tmp_path, monkeypatch)
+        with _skill_dir(skills):
+            d = self._make(skills, "locked-skill")
+            assert skill_usage.set_locked("locked-skill", True)
+            monkeypatch.delattr(approval, "write_approval", raising=False)
+            monkeypatch.setitem(sys.modules, "approval.write_approval", None)  # the import now fails
+            res = json.loads(skill_manage(name="locked-skill", **self._PATCH))
+        assert res["success"] is False and "cannot be staged" in res["error"], res
+        assert "Do the thing." in (d / "SKILL.md").read_text()
 
     def test_batch_refuses_before_any_sibling_op_is_applied(self, tmp_path, monkeypatch):
         from tools import skill_usage
