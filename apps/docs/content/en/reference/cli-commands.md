@@ -1254,6 +1254,7 @@ Inspect and manage the shadow git store at `~/.hermes/checkpoints/` — the stor
 | `--retention-days N` | `prune` | Drop projects whose `last_touch` is older than N days (default 7). |
 | `--max-size-mb N` | `prune` | After the orphan/stale pass, drop the oldest commit per project until total store size ≤ N MB (default 500). |
 | `--keep-orphans` | `prune` | Skip deleting projects whose working directory no longer exists. |
+| `--gc-timeout SECONDS` | `prune` | Stop `git gc` after this many seconds, `0` for no limit (default 1800). A gc that does not finish exits `1` and the next `prune` resumes it. |
 | `-f`, `--force` | `clear`, `clear-legacy` | Skip the confirmation prompt. |
 
 ### Examples
