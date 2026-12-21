@@ -461,7 +461,8 @@ def test_a_change_over_ten_lines_also_sends_the_page_after_the_request(home, mon
                                       file_content=_lines(11))
     assert res["approval_requested"] == "telegram" and request["media"] == _png(900) and request["buttons"]
     assert page["path"].endswith(".html") and page["media"] == b"<!doctype html><html>the page</html>"
-    assert page["as_document"] is True and page["buttons"] is None and res["pending_id"] in page["caption"]
+    assert page["as_document"] is True and page["buttons"] is None and page["caption"] == ""
+    assert res["pending_id"] in Path(page["path"]).name
 
 
 def test_ten_changed_lines_send_no_page(home, monkeypatch):
