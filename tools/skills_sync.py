@@ -564,9 +564,12 @@ def sync_skills(quiet: bool = False) -> dict:
     cleaned = [name for name in removed if name not in present]
     for name in cleaned:
         del st.manifest[name]
+    # Opted out: describe only categories that received a local essential; one deferred to
+    # external_dirs leaves its category empty, so its DESCRIPTION.md would be an orphan dir.
     _seed_category_descriptions(
         bundled_dir,
-        {_compute_relative_dest(src, bundled_dir).parent for _, src in bundled_skills} if essential_only else None)
+        {_compute_relative_dest(src, bundled_dir).parent for name, src in bundled_skills
+         if name not in external_index} if essential_only else None)
     write_reference_inventory(
         _manifest_file(),
         {name: entry for name, entry in st.reference_inventory.items() if name in st.manifest},
