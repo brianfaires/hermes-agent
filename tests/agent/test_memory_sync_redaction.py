@@ -104,6 +104,31 @@ def test_key_detected_in_a_json_tool_result_is_also_masked_where_the_model_repea
     assert user == "show my ov.conf" and json.loads(json.loads(messages[0]["content"])["output"])["model"] == "gemini"
 
 
+def test_sync_all_redacts_on_the_worker_from_a_snapshot_of_the_transcript(monkeypatch):
+    # The transcript scrub costs most of a second on a long voice session; it must not hold the turn's
+    # reply. The worker reads the rows as they were at sync time, not after the next turn edits them.
+    import threading
+    import agent.memory_manager as mm
+
+    scrub_threads, real = [], mm._redact_for_provider
+    monkeypatch.setattr(mm, "_redact_for_provider",
+                        lambda *v, **kw: (scrub_threads.append(threading.get_ident()), real(*v, **kw))[1])
+    mgr, provider = _manager()
+    gate = threading.Event()
+    mgr._submit_background(gate.wait)  # hold the worker so sync_all's job waits in the queue
+    transcript = [{"role": "tool", "content": f"ov.conf: {_LEAK}"}]
+    mgr.sync_all("show my ov.conf", "done", messages=transcript)
+    assert threading.get_ident() not in scrub_threads  # nothing scrubbed in the caller's thread
+    transcript[0]["content"] = "edited by the next turn"
+    transcript.append({"role": "user", "content": "next turn"})
+    gate.set()
+    mgr.flush_pending(timeout=5.0)
+
+    (_user, _assistant, messages), = provider.seen
+    assert len(messages) == 1 and messages[0]["content"].startswith("ov.conf: ")
+    assert _SECRET not in repr(provider.seen) and scrub_threads
+
+
 def test_on_turn_start_scrubs_user_text_but_hands_identity_through_raw():
     # A phone-number author id (SMS, Signal) matches the phone pattern; masking it would merge two senders.
     phone = "+1" + "555" + "0123456"

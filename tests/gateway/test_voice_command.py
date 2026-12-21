@@ -575,6 +575,31 @@ class TestVoiceChannelCommands:
         assert (event.source.chat_type, event.source.guild_id) == ("group", "111")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("spoken,waits", [("Hello from VC", False), ("/stop", True)])
+    async def test_input_echo_waits_only_for_commands(self, runner, spoken, waits):
+        """A spoken turn starts while its transcript echo is still in flight; a command, whose reply is
+        near-instant, keeps its echo first in the channel."""
+        import asyncio
+        from gateway.config import Platform
+        mock_adapter = _unbound_voice_adapter()
+        release, order = asyncio.Event(), []
+
+        async def slow_send(text):
+            await release.wait()
+            order.append("echo")
+
+        mock_adapter._client.get_channel = MagicMock(return_value=SimpleNamespace(send=slow_send))
+        mock_adapter.handle_message = AsyncMock(side_effect=lambda event: order.append("turn"))
+        runner.adapters[Platform.DISCORD] = mock_adapter
+        if waits:
+            asyncio.get_running_loop().call_later(0.05, release.set)
+        await asyncio.wait_for(runner._handle_voice_channel_input(111, 42, spoken), timeout=5)
+        release.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert order == (["echo", "turn"] if waits else ["turn", "echo"])
+
+    @pytest.mark.asyncio
     async def test_input_reroutes_speaker_without_changing_transport_owner(self, runner, monkeypatch):
         from gateway.config import Platform
         from gateway.profile_routing import parse_profile_routes
