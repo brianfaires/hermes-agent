@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 from speech.elevenlabs_error import elevenlabs_api_failure
 from speech.synthesis.delivery import _origin, _section, _wrap_pcm_as_wav, _write_wav_bytes_as
+from speech.synthesis.elevenlabs_speed import _elevenlabs_voice_settings_kwargs
 from hermes_cli.version_info import hermes_user_agent
 
 logger = logging.getLogger("tools.tts_tool")
@@ -221,11 +222,13 @@ def _generate_elevenlabs(text: str, output_path: str, tts_config: dict[str, Any]
     api_key = _require_key("ELEVENLABS_API_KEY", "elevenlabs", "Get one at https://elevenlabs.io/")
     el_config = tts_config.get("elevenlabs") or {}
     client = _origin()._import_elevenlabs()(api_key=api_key, **_elevenlabs_environment_kwargs(el_config))
+    voice_id = el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID)
     try:
         audio_generator = client.text_to_speech.convert(
-            text=text, voice_id=el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
+            text=text, voice_id=voice_id,
             model_id=el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
-            output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128")
+            output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128",
+            **_elevenlabs_voice_settings_kwargs(client, api_key, voice_id, el_config, tts_config))
         with open(output_path, "wb") as f:
             f.writelines(audio_generator)  # the SDK raises its ApiError on the first chunk
     except Exception as exc:
