@@ -3505,11 +3505,19 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str, *,
+    expected_scheduled_run_id: Optional[int] = None, note: Optional[str] = None,
+) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+    when that is where it left off), closing any leaked run first. A fenced CI
+    observer names the park it watched (``scheduled_park_matches``); ``note`` is
+    recorded as a system comment in the same transaction."""
     now = int(time.time())
     with write_txn(conn):
+        if expected_scheduled_run_id is not None and not scheduled_park_matches(
+                conn, task_id, expected_scheduled_run_id):
+            return False
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
@@ -3538,6 +3546,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        if note:
+            add_comment(conn, task_id, "system", note)
         _append_event(
             conn, task_id, "unblocked",
             (
