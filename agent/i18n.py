@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from agent import i18n_layers
+from agent.i18n_fork import FORK_STRINGS
 from agent.i18n_languages import language_options
 
 logger = logging.getLogger(__name__)
@@ -178,6 +179,7 @@ def _load_catalog(lang: str, home: str | None = None) -> dict[str, str]:
         if cached is not None:
             return cached
     merged = _load_bundled(lang)
+    merged.update(FORK_STRINGS.get(lang, {}))
     merged.update(i18n_layers.overlay_layer(home, lang))
     merged.update(i18n_layers.pack_layer(lang))
     with _catalog_lock:
