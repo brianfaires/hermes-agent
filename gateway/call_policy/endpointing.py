@@ -111,14 +111,18 @@ def _ends_in_lead_in(text: str) -> bool:
 
 def classify(transcript: str) -> Utterance:
     """How a live transcript ends. A trailing word, continuation mark or lead-in wins over
-    sentence punctuation: "I went to the." still trails off."""
+    sentence punctuation: "I went to the." still trails off. A question mark is the exception for a
+    trailing word: questions end on one ("what's it going to be like?") and the transcriber writes
+    the mark from rising intonation."""
     text = transcript.strip()
     spoken = _words(text)
     if not spoken:
         return Utterance.UNCLEAR
     if only_backchannel(text):
         return Utterance.FINISHED
-    if _TRAILING_CONTINUATION.search(text) or spoken[-1] in TRAILING_WORDS or _ends_in_lead_in(text):
+    if _TRAILING_CONTINUATION.search(text) or _ends_in_lead_in(text):
+        return Utterance.UNFINISHED
+    if spoken[-1] in TRAILING_WORDS and not text.endswith("?"):
         return Utterance.UNFINISHED
     if _SENTENCE_END.search(text) or spoken[0] in OPENING_WORDS:
         return Utterance.FINISHED

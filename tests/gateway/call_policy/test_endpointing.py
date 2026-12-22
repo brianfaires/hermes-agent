@@ -51,14 +51,18 @@ FINISHED, UNCLEAR, UNFINISHED = Utterance.FINISHED, Utterance.UNCLEAR, Utterance
     ("Uh-huh, got it.", FINISHED),
     ("Yeah yeah, okay", FINISHED),
     ("Mm, and", UNFINISHED),
+    # A question may end on a trailing word (live call 2026-12-21: this one waited 5 s).
+    ("What is the weather this week going to be like?", FINISHED),
+    ("What are you talking about?", FINISHED),
+    ("Which one should I go with, the red one or?", FINISHED),
 ])
 def test_classify(transcript, expected):
     assert classify(transcript) is expected
 
 
 @given(prefix=st.text(), word=st.sampled_from(sorted(TRAILING_WORDS)),
-       end=st.sampled_from(["", ".", "?", "!", ",", " "]), upper=st.booleans())
-def test_any_text_ending_in_a_trailing_word_is_unfinished(prefix, word, end, upper):
+       end=st.sampled_from(["", ".", "!", ",", " "]), upper=st.booleans())
+def test_any_statement_ending_in_a_trailing_word_is_unfinished(prefix, word, end, upper):
     word = word.upper() if upper else word
     assume(not only_backchannel(f"{prefix} {word}{end}"))  # "mm" alone is a backchannel: whole
     assert classify(f"{prefix} {word}{end}") is UNFINISHED
