@@ -399,6 +399,7 @@ discord:
   voice_barge_in_gap_ms: 250                      # A pause this long ends a run of speech
   voice_barge_in_duck_gain: 0.3                   # The bot's voice level while ducked (0.0-1.0)
   voice_ack_cache: true                           # Synthesize acknowledgements once per call (see below)
+  voice_announcements: true                       # Background results wait for a pause in the call (see below)
   allow_mentions:                 # What the bot is allowed to ping (safe defaults)
     everyone: false               # @everyone / @here pings (default: false)
     roles: false                  # @role pings (default: false)
@@ -946,6 +947,17 @@ itself (and cannot be interrupted). `/voice speakers off` reopens it. The settin
 
 These settings are read when the bot joins a call: edit them, then have it leave and rejoin. Set
 `voice_barge_in: false` to keep the microphone closed while the bot talks in every call.
+
+### Results from background work
+
+When work the bot handed off in the background finishes during a call, its spoken result waits
+for a pause: the bot must be silent and nobody talking for a moment. Then a short chime plays, the
+result is spoken, and its text and any attachment post to the chat as it starts (or after a few
+seconds, if the call stays busy, while the speech still waits for the pause). Several results play
+one at a time in the order they finished. You can talk over one to stop it, as with any reply. If
+the call ends first, results still waiting post as text only, at once, and a reply finished after
+the call ended never arrives as an audio file. Set `voice_announcements: false` to speak each result
+the moment it arrives, as before. Read when the bot joins a call.
 
 
 ## Forum Channels

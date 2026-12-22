@@ -21,6 +21,7 @@ from gateway.platforms.base import SendResult
 from hermes_cli.config import read_raw_config
 from plugins.platforms.discord.voice import delivery as voice_delivery
 from plugins.platforms.discord.voice.ack_audio import AckAudio, AckPcm
+from plugins.platforms.discord.voice.announcer import VoiceAnnouncer
 from plugins.platforms.discord.voice.mic_guard import MicGuard
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 from plugins.platforms.discord.voice_acknowledgements import call_phrases, select_phrase
@@ -47,6 +48,9 @@ class DiscordCallSpeechMixin:
         _voice_text_channels: dict[int, int]
         _voice_fx_cfg: dict[str, Any]
         is_in_voice_channel: Callable[[int], bool]
+        play_in_voice_channel: Callable[..., Any]
+        send_voice: Callable[..., Any]
+        name: str
         voice_mixer_active: Callable[[int], bool]
         _mixer_module: Callable[[], Any]
         _voice_log: logging.Logger
@@ -70,6 +74,23 @@ class DiscordCallSpeechMixin:
         acks = self.__dict__.get("_voice_ack_audio")
         return acks if acks is not None else self.__dict__.setdefault("_voice_ack_audio", AckAudio(self._synthesize_ack))
 
+    @property
+    def voice_announcer(self) -> VoiceAnnouncer:
+        """Background results held for the call's pauses (``voice/announcer.py``), created on first use."""
+        announcer = self.__dict__.get("_voice_announcer")
+        return announcer if announcer is not None else self.__dict__.setdefault(
+            "_voice_announcer", VoiceAnnouncer(self, self._mixer_module))
+
+    async def announce_in_voice(self, guild_id: int, audio_paths: list[str]) -> bool:
+        """Speak a background result at the call's next pause (``voice/announcer.py``); False when
+        this call plays such results at once."""
+        return await self.voice_announcer.announce(guild_id, audio_paths, voice_delivery.current_reply_speaker())
+
+    async def yield_voice_to_reply(self, guild_id: int) -> None:
+        """A reply is about to play in the call: progress lines and announcements make way."""
+        await self.voice_progress_lines.yield_to_reply(guild_id)
+        await self.voice_announcer.yield_to_reply(guild_id)
+
     def _owner_scope(self) -> Any:
         """The owning profile's scope for work outside a turn (set by the runner), else none."""
         scope = getattr(self, "_voice_stt_scope", None)
@@ -82,6 +103,7 @@ class DiscordCallSpeechMixin:
         async with self._owner_scope():
             discord_cfg = await asyncio.to_thread(_discord_config)
         self.voice_mic_guard.join(guild_id, discord_cfg)
+        self.voice_announcer.join(guild_id, discord_cfg.get("voice_announcements", True) is not False)
         if discord_cfg.get("voice_ack_cache", True) is not False and self.voice_mixer_active(guild_id):
             fx = getattr(self, "_voice_fx_cfg", None) or {}
             self.voice_ack_audio.join(guild_id, call_phrases(fx, _default_ack_phrases()), self._owner_scope)
@@ -92,6 +114,7 @@ class DiscordCallSpeechMixin:
         voice_delivery.ledger_for(self).clear(guild_id)
         self.voice_mic_guard.forget(guild_id)
         self.voice_ack_audio.forget(guild_id)
+        self.voice_announcer.forget(guild_id)
 
     def set_voice_speaker_mode(self, guild_id: int, on: bool) -> bool:
         """``/voice speakers on|off``: close the mic while the bot talks, for this call only. False

@@ -179,7 +179,7 @@ async def play_clips(adapter: Any, voice_mixer: Any, guild_id: int, mixer: Any,
     hold = await guard.enter_async_context(
         adapter.voice_mic_guard.bot_speaking(guild_id, lambda: speech is not None and speech.abort()))
     try:
-        await adapter.voice_progress_lines.yield_to_reply(guild_id)
+        await adapter.yield_voice_to_reply(guild_id)
         while (path := await _next_clip(adapter, clips, speech, ended)) is not None:
             if hold.stopped:
                 break  # talked over before it began

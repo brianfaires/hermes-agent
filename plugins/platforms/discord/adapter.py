@@ -3178,7 +3178,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 decode_to_pcm = _voice_mixer_module().decode_to_pcm
                 pcm = await asyncio.to_thread(decode_to_pcm, audio_path)
                 if pcm:
-                    await self.voice_progress_lines.yield_to_reply(guild_id)
+                    await self.yield_voice_to_reply(guild_id)
                     clip = await self._speak_on_mixer(guild_id, mixer, pcm, playback_timeout)
                     self._record_clip_delivery(guild_id, voice_delivery.REPLY, "", clip,
                                                voice_delivery.current_reply_speaker())

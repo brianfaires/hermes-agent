@@ -675,13 +675,18 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
                     os.unlink(p)
 
     async def _deliver_voice_reply(self, event: MessageEvent, audio_paths: list[str]) -> None:
-        """Play the files in the connected voice channel, else send them as voice messages."""
+        """Play the files in the connected voice channel, else send them as voice messages. A reply
+        to an internal turn (a finished background worker) waits for a pause in the call
+        (``announce_in_voice``); this returns once it starts, so its text posts as it is spoken."""
         adapter = self._delivery_adapter_for(event.source)
         guild_id = self._voice_call_guild_for(event, event.source, adapter)
         play = getattr(adapter, "play_in_voice_channel", None)
         is_in_vc = getattr(adapter, "is_in_voice_channel", None)
         if guild_id and callable(play) and callable(is_in_vc) and is_in_vc(guild_id):
+            announce = getattr(adapter, "announce_in_voice", None)
             with reply_speaker_scope(adapter, event.source):
+                if event.internal and callable(announce) and await announce(guild_id, audio_paths):
+                    return
                 for path in audio_paths:
                     await play(guild_id, path)
             return
