@@ -16,6 +16,7 @@ import hashlib
 import importlib
 import logging
 import os
+import re
 import threading
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Optional
@@ -854,6 +855,15 @@ def _unattended_scan(contexts: list[_Unattended] | None = None) -> tuple[list[_U
     return contexts, denial
 
 
+def unattended_denial(env_type: str) -> _Unattended | None:
+    """The context that refuses a flagged action here because nobody can approve it; None when a
+    person can, or when YOLO, ``approvals.mode: off``, an approve mode or an isolated backend waives it."""
+    if _should_skip_container_guards(env_type) or _yolo_active() or approval_context._get_approval_mode() == "off":
+        return None
+    _callback, is_cli, is_gateway, is_ask = _presence()
+    return None if is_cli or is_gateway or is_ask else _unattended_scan()[1]
+
+
 def _unattended_clause() -> str:
     """Why nobody can approve in the ``unattended`` context: its platform, else what started its turn."""
     if _is_unattended_platform_approval_context():
@@ -909,6 +919,15 @@ def _allowlisted(command: str) -> dict:
     return allowlisted_result(rule, "; ".join(text for _, text in findings))
 
 
+# A refused delete must not send the agent looking for another way to run it: a delete inside a
+# script passes a guard that reads only the command text.
+DELETE_ADVICE = (
+    "Do not run this delete another way (script, interpreter or other tool). If the task allows it, use "
+    "`gio trash`. Otherwise block the card with the exact paths, or report them if you have no card."
+)
+_DELETE_FINDING_RE = re.compile(r"\bdelet|\brm\b|\bwipe\b", re.IGNORECASE)
+
+
 def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
     """Deny-mode handling for one unattended context (cron / -q / webhook); None = allow."""
     if ctx.mode() != "deny":
@@ -921,7 +940,8 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
     pending = _unapproved_findings(command, _is_permanently_approved)
     if pending is not None:
         keys, description = pending
-        result = block(f"Command flagged as dangerous ({description})")
+        subject = f"Command flagged as dangerous ({description})"
+        result = block(subject, advice=DELETE_ADVICE) if _DELETE_FINDING_RE.search(description) else block(subject)
         if ctx.name == "single_query":
             result.update(pattern_key=keys[0], description=description)
         return result

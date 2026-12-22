@@ -1673,6 +1673,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cron_mode": "deny",
         "single_query_mode": "deny",
         "unattended_mode": "deny",
+        # Recursive deletes inside the scripts an unattended command runs: off | log | block. log records
+        # them in logs/script-delete-scan.jsonl and runs the command.
+        "script_delete_scan": "log",
         # Extra rules appended to the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",

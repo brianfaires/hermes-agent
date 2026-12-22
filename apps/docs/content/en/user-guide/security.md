@@ -36,6 +36,7 @@ approvals:
   cron_mode: deny                 # deny | approve — what cron jobs do when they hit a dangerous command
   single_query_mode: deny         # deny | approve — what single-query (-q) sessions do on a dangerous command
   unattended_mode: deny           # deny | approve — what webhook/API sessions and turns Hermes starts itself do on a dangerous command
+  script_delete_scan: log         # off | log | block — recursive deletes inside scripts an unattended command runs
   mcp_reload_confirm: true        # /reload mcp asks before invalidating the MCP tool cache
   destructive_slash_confirm: true # /clear, /new, /reset, /undo prompt before discarding state
 ```
@@ -50,6 +51,7 @@ The full set of keys:
 | `cron_mode` | `deny` | How [cron jobs](./features/cron.md) behave headlessly when they trigger a dangerous-command prompt. `deny` blocks the command (the agent must find another path); `approve` auto-approves everything in cron context, unless the cron run is also a `-q` session whose `single_query_mode` is `deny`: when contexts stack, any `deny` blocks. |
 | `single_query_mode` | `deny` | How one-shot [`hermes chat -q`](./cli.mdx) sessions behave when they trigger a dangerous-command prompt. A `-q` session runs a single turn and exits with no user waiting to answer prompts; `deny` blocks the command (the agent must find another path), `approve` auto-approves everything in single-query context, unless the run is also a cron job whose `cron_mode` is `deny` or, outside cron, on an unattended platform or in a turn Hermes started by itself while `unattended_mode` is `deny`: when contexts stack, any `deny` blocks. Mirrors `cron_mode`. |
 | `unattended_mode` | `deny` | How sessions on unattended programmatic platforms (webhook, msgraph_webhook, api_server) behave when they trigger a dangerous-command prompt. These surfaces have no human who can answer `/approve`, so instead of blocking for the full approval timeout, `deny` blocks the command instantly (the agent must find another path) and `approve` auto-approves everything in unattended context, unless the run is also a `-q` session whose `single_query_mode` is `deny`. A cron job follows `cron_mode`, not `unattended_mode`, even on these platforms. Exception: an api_server session whose client can answer the card (`/v1/runs` and streaming chat completions, via `POST /v1/runs/{id}/approval`) still gets the approval request. The same mode governs a turn Hermes starts by itself in a chat or local session: a [Kanban](./features/kanban.md) card's completion waking its subscriber (`notify+wake` / `wake`), a background process's notification and an async delegation's result. Nobody typed those turns, so they never post an approval card. A person's steer joining such a turn makes it attended again. Mirrors `cron_mode`. |
+| `script_delete_scan` | `log` | What happens when an unattended command runs a script that contains a recursive delete: `off`, `log` or `block`. See [Deletes inside scripts](#deletes-inside-scripts-with-nobody-present). |
 | `approvers` | `["*"]` | Who may answer a pending approval from a messaging chat. `["*"]`: any admitted member. `[]` or a list of user ids: the requester, those ids and the platform admins only — see [Who can answer an approval in a shared chat](#who-can-answer-an-approval-in-a-shared-chat-approvalsapprovers). |
 | `approvers_only` | `false` | Opt-in for independent approval of dangerous commands: the requester is not automatically trusted, only explicitly listed ids or chat-scope admins may approve. Deny remains available to admitted members. Use a finite `approvers` list (not `["*"]`). |
 | `mcp_reload_confirm` | `true` | When true, `/reload mcp` asks before rebuilding the MCP tool set. Rebuilding invalidates the provider prompt cache (tool schemas live in the system prompt), so the next message re-sends full input tokens. Users who click **Always Approve** flip this key to `false`. |
@@ -283,6 +285,30 @@ of opening an interactive session. A command that deliberately strips the stamp 
 A push to any other branch still runs, so cron jobs and woken turns keep pushing their work branches.
 To let an unattended job do one of these, add its rule key (shown in the refusal, e.g.
 `git push to main/master (default branch)`) to `command_allowlist`, or set the context's mode to `approve`.
+
+### Deletes inside scripts with nobody present
+
+The patterns above read the text of a command, not the scripts it runs: `python3 remove.py` matches nothing,
+whatever `remove.py` deletes. Where `cron_mode`, `single_query_mode` or `unattended_mode` would refuse a
+dangerous command, `approvals.script_delete_scan` also covers the code the command runs:
+
+| Value | A script contains a recursive delete |
+|---|---|
+| `off` | Scripts are not read. |
+| `log` (default) | The command runs, and the delete is recorded. |
+| `block` | The delete is recorded, and the command is refused. |
+
+Records go to `logs/script-delete-scan.jsonl` in the profile's Hermes home, one JSON object per script: the
+time, command, script path, matching lines and `result` (`would_block`, `blocked`, or `unread` for a script
+that could not be found or read). At 5 MB the file is renamed to `script-delete-scan.jsonl.1`, replacing the previous one.
+
+The scan reads shell, Python and Node script files, inline code (`-c`, `-e`, heredocs) and `execute_code`
+scripts on the `local` backend. It looks for `rm -r`, `find -delete`, `shutil.rmtree` and Node's recursive
+`fs.rm`. It skips scripts tracked in git, and a script it cannot read never blocks a command. To trust script
+deletes on a profile, add `recursive delete in a script` to `command_allowlist`.
+
+It catches mistakes and is not a boundary: it does not follow imports, scripts started by other scripts,
+`make` or `npm run` targets, or a command built at run time.
 
 ### `execute_code` Scripts [#execute-code-scripts]
 
