@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from collections import defaultdict
+from typing import Any
 
 from plugins.platforms.discord.ffmpeg_utils import resolve_ffmpeg_executable
 from plugins.platforms.discord.voice.speaker import note_packet_speaker, packet_speaker
@@ -59,6 +60,10 @@ class VoiceReceiver:
         self._last_packet_time: dict[int, float] = {}
         # Seconds of silence that end an utterance: the call's listening policy (voice/live_listen.py).
         self.silence_threshold = self.SILENCE_THRESHOLD
+        # With live transcription the call's listener sets ``endpoint`` (``wait(ssrc)``: the silence
+        # that ends that SSRC's utterance; ``ended(ssrc, user_id)``: an utterance ended, user 0 when
+        # it was dropped) and replaces :meth:`pcm_tap`.
+        self.endpoint: Any = None
         # Opus decoder per SSRC (each user needs own decoder state)
         self._decoders: dict[int, object] = {}
         # Don't capture while the bot speaks. A depth, not a flag: an ack and a reply can overlap,
@@ -445,6 +450,12 @@ class VoiceReceiver:
                 self._decoders.pop(ssrc, None)
             logger.debug("Opus decode error for SSRC %s; reset decoder: %s", ssrc, e)
             return
+        self.pcm_tap(ssrc, pcm)
+
+    @staticmethod
+    def pcm_tap(ssrc: int, pcm: bytes) -> None:
+        """One decoded frame, already buffered (socket thread: must not block). The call's listener
+        sets its own on the instance to transcribe as people speak; by default nothing else sees it."""
 
     def _dave_fallback_payload(self, ssrc: int, payload: bytes, error: Exception) -> bytes | None:
         """The transport (NaCl-decrypted) payload to decode after a failed DAVE decrypt, or None to
@@ -487,7 +498,8 @@ class VoiceReceiver:
                 buf = self._buffers[ssrc]
                 # 48kHz, 16-bit, stereo = 192000 bytes/sec
                 buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
-                if silence_duration >= self.silence_threshold and buf_duration >= self.MIN_SPEECH_DURATION:
+                wait = self.endpoint.wait(ssrc) if self.endpoint is not None else self.silence_threshold
+                if silence_duration >= wait and buf_duration >= self.MIN_SPEECH_DURATION:
                     captured = self._capture_speaker.pop(ssrc, 0)
                     # SPEAKING mapping, else the speaker every packet in the buffer named.
                     user_id = ssrc_user_map.get(ssrc) or captured
@@ -495,14 +507,20 @@ class VoiceReceiver:
                         completed.append((user_id, bytes(buf)))
                         if self.call_trace is not None:
                             self.call_trace.speech_ended(last_time, buf_duration)
+                    self._note_ended(ssrc, user_id)
                     self._buffers[ssrc] = bytearray()
                     self._last_packet_time.pop(ssrc, None)
-                elif silence_duration >= self.silence_threshold * 2:
+                elif silence_duration >= wait * 2:
                     # Stale buffer with no valid user — discard
+                    self._note_ended(ssrc, 0)
                     self._buffers.pop(ssrc, None)
                     self._last_packet_time.pop(ssrc, None)
                     self._capture_speaker.pop(ssrc, None)
         return completed
+
+    def _note_ended(self, ssrc: int, user_id: int) -> None:
+        if self.endpoint is not None:
+            self.endpoint.ended(ssrc, user_id)
 
     def drain_pending(self) -> list:
         """Return and clear ALL buffered PCM per user (realtime streaming).
@@ -550,6 +568,8 @@ class VoiceReceiver:
     def discard_pending(self) -> None:
         """Drop buffered PCM that no poll or flush has emitted yet."""
         with self._lock:
+            for ssrc in self._buffers:
+                self._note_ended(ssrc, 0)
             self._buffers.clear()
             self._last_packet_time.clear()
             self._capture_speaker.clear()

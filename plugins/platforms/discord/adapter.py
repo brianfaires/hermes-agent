@@ -20,7 +20,6 @@ import math
 import os
 import re
 import subprocess
-import tempfile
 import time
 import traceback
 from contextlib import nullcontext, suppress
@@ -3319,10 +3318,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     except Exception:
                         pass
 
+                await listening.tick(classic=rt is None)
                 if rt is not None:
                     self.voice_call_transport.feed(guild_id, receiver)
                     continue
-                await listening.tick()
                 completed = receiver.check_silence()
                 # Each utterance keeps the binding it was collected under, not one set during an earlier STT.
                 captured_for = self._voice_text_channels.get(guild_id)
@@ -3338,21 +3337,15 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             pass
         except Exception as e:
             logger.error("Voice listen loop error: %s", e, exc_info=True)
+        finally:
+            listening.close()
 
     async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes, captured_for: int | None):
-        """Convert PCM -> WAV -> STT -> callback; dropped if the binding moved off *captured_for* during STT."""
+        """Transcript (live STT, else the clip uploaded) -> callback; dropped if the binding moved off
+        *captured_for* during STT."""
         from speech.voice_mode_transcript import is_whisper_hallucination
-        tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)
-        wav_path = tmp_f.name
-        tmp_f.close()
         try:
-            await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
-            from speech.transcription.transcriber import transcribe_audio
-            # No turn scope here: bind the capturing bot's profile (set by the runner) so STT
-            # credential reads resolve under multiplexing; to_thread copies it into the worker.
-            stt_scope = getattr(self, "_voice_stt_scope", None)
-            async with (stt_scope() if callable(stt_scope) else nullcontext()):
-                result = await asyncio.to_thread(transcribe_audio, wav_path)
+            result = await live_listen.transcribe(self, guild_id, user_id, pcm_data)
             if not result.get("success"):
                 return
             transcript = result.get("transcript", "").strip()
@@ -3378,11 +3371,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 )
             else:
                 logger.warning("Voice input processing failed: %s", e, exc_info=True)
-        finally:
-            try:
-                os.unlink(wav_path)
-            except OSError:
-                pass
 
     def _discord_channel_ids_allowed(self, channel_ids: set[str]) -> bool:
         """True when *channel_ids* intersect ``DISCORD_ALLOWED_CHANNELS``."""

@@ -212,13 +212,32 @@ class GatewayVoiceCallMixin:
             return t("gateway.voice.channel_not_joined")
         return t("gateway.voice.speakers_on" if choice == ["on"] else "gateway.voice.speakers_off")
     async def _voice_listen_policy(self, adapter) -> ListenPolicy:
-        """How a call on *adapter* listens (``discord.voice_endpoint``), read when the call starts in
-        its owner profile's scope, the one its STT already runs under."""
+        """How a call on *adapter* listens, read when the call starts in its owner profile's scope
+        (the one its STT runs under): the waits (``discord.voice_endpoint``) and, when
+        ``voice.streaming_stt`` allows it and the STT provider has a live wire, a live transcription
+        session per utterance."""
         from hermes_cli.config import load_config_readonly
+        from speech.transcription.streaming import streaming_available
         async with self._voice_capture_scope(adapter):
-            discord = (await asyncio.to_thread(load_config_readonly)).get("discord")
-        return ListenPolicy(EndpointWaits.from_config(
-            discord.get("voice_endpoint") if isinstance(discord, dict) else None))
+            config = await asyncio.to_thread(load_config_readonly)
+            try:
+                live = await asyncio.to_thread(streaming_available, None, "conversation")
+            except Exception:  # health: allow BLE001 -- a broken STT setup costs live transcription, never the call
+                logger.warning("Voice call live transcription unavailable; utterances are uploaded", exc_info=True)
+                live = False
+        discord = config.get("discord")
+        return ListenPolicy(
+            EndpointWaits.from_config(discord.get("voice_endpoint") if isinstance(discord, dict) else None),
+            functools.partial(self._open_voice_stt_stream, adapter) if live else None)
+
+    async def _open_voice_stt_stream(self, adapter):
+        """One utterance's live STT session on *adapter*'s call, opened in its owner profile's scope
+        (provider and credentials; the session's worker keeps it), or None. The call decides where
+        speech ends, so the provider commits only when the call finalizes it."""
+        from speech.transcription.streaming import open_streaming_session
+        async with self._voice_capture_scope(adapter):
+            return await asyncio.to_thread(
+                functools.partial(open_streaming_session, purpose="conversation", caller_endpointed=True))
 
     async def _voice_repeat_last_reply(self, event: MessageEvent) -> str:
         """``/voice repeat``: the session's last assistant reply, returned as this command's reply,

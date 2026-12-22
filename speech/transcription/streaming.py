@@ -378,12 +378,15 @@ class ElevenLabsRealtimeSession(_WebSocketSession):
     provider = "elevenlabs"
 
     def __init__(self, api_key: str, base_url: str, language: Optional[str],
-                 on_partial: Optional[PartialCallback] = None) -> None:
+                 on_partial: Optional[PartialCallback] = None, *, caller_endpointed: bool = False) -> None:
         super().__init__(on_partial)
         parts = urlsplit(base_url.rstrip("/"))
         scheme = "wss" if parts.scheme == "https" else "ws"
+        # Server VAD commits a segment at each pause. A caller that ends speech on its own rule
+        # commits once, at finalize: a pause commit still in flight then would read as the final
+        # transcript and drop the words after it.
         query = {"model_id": ELEVENLABS_REALTIME_MODEL, "audio_format": f"pcm_{INPUT_RATE}",
-                 "commit_strategy": "vad"}
+                 "commit_strategy": "manual" if caller_endpointed else "vad"}
         if language:
             query["language_code"] = language
         self.url = urlunsplit((scheme, parts.netloc, f"{parts.path}/speech-to-text/realtime", urlencode(query), ""))
@@ -493,7 +496,8 @@ def _openai_credentials() -> Optional[tuple[str, str]]:
 
 
 def _builtin_session(provider: str, stt_config: dict[str, Any], language: Optional[str],
-                     prompt: Optional[str], on_partial: Optional[PartialCallback]) -> Optional[StreamingSession]:
+                     prompt: Optional[str], on_partial: Optional[PartialCallback],
+                     caller_endpointed: bool = False) -> Optional[StreamingSession]:
     from speech.transcription import settings as tc
     from speech.transcription import transcriber as tt
     raw_section = stt_config.get(provider)
@@ -517,7 +521,7 @@ def _builtin_session(provider: str, stt_config: dict[str, Any], language: Option
         if not api_key:
             return None
         base = str(section.get("base_url") or tc.ELEVENLABS_STT_BASE_URL)
-        return ElevenLabsRealtimeSession(api_key, base, language, on_partial)
+        return ElevenLabsRealtimeSession(api_key, base, language, on_partial, caller_endpointed=caller_endpointed)
     return None
 
 
@@ -547,11 +551,13 @@ def streaming_available(stt_config: Optional[dict[str, Any]] = None,
 
 def open_streaming_session(on_partial: Optional[PartialCallback] = None,
                            stt_config: Optional[dict[str, Any]] = None,
-                           purpose: StreamPurpose = "dictation") -> Optional[StreamingSession]:
+                           purpose: StreamPurpose = "dictation", *,
+                           caller_endpointed: bool = False) -> Optional[StreamingSession]:
     """Start a live STT session for the active profile's provider, or None (use the file path).
 
     None when streaming is off for ``purpose`` (``stt.streaming`` / ``voice.streaming_stt``), the
-    provider has no live wire, or it lacks credentials.
+    provider has no live wire, or it lacks credentials. ``caller_endpointed``: the caller decides
+    where speech ends (a voice call's silence rule), so the provider commits only at finalize.
     """
     from speech.transcription import transcriber as tt
     cfg = tt._load_stt_config() if stt_config is None else stt_config
@@ -564,7 +570,7 @@ def open_streaming_session(on_partial: Optional[PartialCallback] = None,
     prompt = str(cfg.get("prompt") or "").strip() or None
     try:
         if provider in STREAMING_PROVIDERS:
-            session = _builtin_session(provider, cfg, language, prompt, on_partial)
+            session = _builtin_session(provider, cfg, language, prompt, on_partial, caller_endpointed)
         else:
             session = _plugin_session(provider, language, prompt, on_partial)
     except Exception:

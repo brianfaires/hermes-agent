@@ -110,10 +110,10 @@ VOICE_DEFAULTS = {
     "barge_in_grace_seconds": 0.5,
     # Speech trigger = quiet-room floor x this (floor calibrated BEFORE playback).
     "barge_in_threshold_multiplier": 3.0,
-    # Desktop Voice Chat live STT (/api/audio/transcribe-stream while the user speaks):
-    #   auto — Voice Chat streams whenever the STT provider has a live wire (openai, xai,
+    # Desktop Voice Chat and Discord voice-call live STT (transcribed while the user speaks):
+    #   auto — Voice Chat and calls stream whenever the STT provider has a live wire (openai, xai,
     #          elevenlabs, streaming plugins); dictation follows stt.streaming
-    #   on   — Voice Chat AND dictation stream; off — Voice Chat transcribes the recorded clip
+    #   on   — Voice Chat, calls AND dictation stream; off — both transcribe the recorded clip
     "streaming_stt": "auto",
     # Desktop Voice Chat end-of-turn hold (ms) while streaming STT: endpoint_ms once the live
     # transcript reads as finished (sentence punctuation, a question or command), up to

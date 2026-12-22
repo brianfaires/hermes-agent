@@ -1,31 +1,130 @@
-"""How a Discord call listens: when silence ends a speaker's utterance.
+"""How a Discord call listens: live transcription per speaker, and when silence ends an utterance.
 
 The gateway hands the adapter ``_voice_listen_policy`` when it wires a call: an async callable that
 reads the call's listening policy (``gateway/call_policy``) in the bot owner's profile scope. Each
 listen loop builds one :class:`CallListening` and ticks it on every poll; the first tick after the
 gateway has wired the call reads the policy (a join the gateway adopts after it connected is wired
-late), and the receiver then ends utterances on the policy's wait instead of its built-in default.
+late).
+
+Without live transcription the receiver ends every utterance on the policy's flat wait and the
+finished clip is uploaded to the STT provider (:func:`transcribe`). With it, the listener taps the
+receiver's decoded audio without consuming it (the receiver's buffers still answer "is someone
+speaking?" and still hold the clip): once an allowed speaker has talked for a moment it opens a live
+session from the policy and feeds it that speaker's audio, one channel at 48 kHz that the session
+downsamples to 16 kHz, and the silence too, since Discord sends nothing while someone is quiet. The receiver asks the listener how
+long to wait for each speaker; the policy answers from the class of the latest live transcript. When
+the utterance ends its session is finalized and the transcript takes the usual path. An utterance
+whose session never opened, failed, or heard nothing has its retained clip uploaded instead.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any
+import os
+import tempfile
+import threading
+import time
+from array import array
+from contextlib import nullcontext
+from typing import Any, Optional
+
+from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 logger = logging.getLogger(__name__)
 
+# A session is fed one channel of Discord's 48 kHz stereo (a voice is the same on both) and converts
+# it to the 16 kHz its provider takes on its own worker thread.
+_RATE = 48000
+_BYTES_PER_SECOND = _RATE * 2
+# Audio a speaker must produce before a session opens: a click or a cough opens none.
+_OPEN_AFTER_BYTES = _BYTES_PER_SECOND // 4
+# Discord's silence is filled once it outlasts this, then on every poll.
+_SILENCE_FILL_AFTER = 0.1
+# A live session that has not settled by then is abandoned for the upload.
+_FINALIZE_TIMEOUT_S = 5.0
+
+
+class _Stream:
+    """One speaker's live transcription for the utterance in progress. The tap fills ``pending``
+    under the listener's lock; everything else runs on the gateway loop."""
+
+    def __init__(self) -> None:
+        self.pending = bytearray()  # 48 kHz stereo from the tap, not yet fed
+        self.backlog = bytearray()  # 48 kHz mono held until the session opens
+        self.session: Any = None
+        self.failed = False  # this utterance has no live session: its clip is uploaded
+        self.fed_at = 0.0
+        self.kind: Any = None  # the class and wait the receiver last asked about
+        self.wait = 0.0
+
+    def transcript(self) -> Optional[str]:
+        """The live transcript so far; None while this utterance has no live session."""
+        return None if self.session is None else str(self.session.partial_transcript() or "")
+
+    def feed(self, pcm48: bytes, now: float) -> None:
+        samples = array("h")
+        samples.frombytes(pcm48[: len(pcm48) - len(pcm48) % 4])
+        mono = samples[0::2].tobytes()
+        if self.session is None:
+            self.backlog.extend(mono)
+            return
+        if self.backlog:
+            self.session.push_audio(bytes(self.backlog))
+            self.backlog.clear()
+        if mono:
+            self.session.push_audio(mono)
+            self.fed_at = now
+        elif now - self.fed_at >= _SILENCE_FILL_AFTER:
+            self.session.push_audio(bytes(int((now - self.fed_at) * _BYTES_PER_SECOND) & ~1))
+            self.fed_at = now
+
+    def close(self) -> None:
+        self.failed = True
+        if self.session is not None:
+            self.session.cancel()
+            self.session = None
+
 
 class CallListening:
-    """One call's listening state, on the gateway loop."""
+    """One call's listening state. The receiver calls :meth:`wait` and :meth:`ended` from its
+    poll on the gateway loop; the tap calls :meth:`_on_pcm` from the socket thread."""
 
     def __init__(self, adapter: Any, guild_id: int, receiver: Any) -> None:
         self._adapter, self._guild_id, self._receiver = adapter, guild_id, receiver
         self._policy: Any = None
+        self._lock = threading.Lock()
+        self._streams: dict[int, _Stream] = {}  # ssrc -> the utterance in progress
+        self._ended: dict[int, list[_Stream]] = {}  # user -> ended utterances awaiting transcribe()
+        adapter.__dict__.setdefault("_voice_listening", {})[guild_id] = self
 
-    async def tick(self) -> None:
-        """One listen-loop poll: read the policy once the gateway has wired the call."""
+    async def tick(self, *, classic: bool = True) -> None:
+        """One listen-loop poll. ``classic`` is False while Grok Voice owns the call's audio."""
         if self._policy is None and callable(load := getattr(self._adapter, "_voice_listen_policy", None)):
             self._policy = await self._load(load)
+        # The loop transcribes each ended utterance before its next poll: any left were not wanted.
+        for stream in [s for ended in self._ended.values() for s in ended]:
+            stream.close()
+        self._ended.clear()
+        if not classic:
+            self._drop_streams()
+            return
+        with self._lock:
+            fresh = [(ssrc, stream, bytes(stream.pending)) for ssrc, stream in self._streams.items()]
+            for _ssrc, stream, _pcm in fresh:
+                stream.pending.clear()
+        try:
+            now = time.monotonic()
+            for ssrc, stream, pcm in fresh:
+                if not stream.failed:
+                    stream.feed(pcm, now)
+                    if stream.session is None and len(stream.backlog) >= _OPEN_AFTER_BYTES:
+                        await self._open(ssrc, stream)
+        except Exception:  # health: allow BLE001 -- live transcription must never stop the call listening
+            logger.warning("Live transcription failed (guild=%d); uploading utterances for the rest of the call",
+                           self._guild_id, exc_info=True)
+            self._detach()
+            self._drop_streams()
 
     async def _load(self, load) -> Any:
         try:
@@ -34,10 +133,136 @@ class CallListening:
             logger.warning("Voice listening settings unreadable (guild=%d); keeping the default wait",
                            self._guild_id, exc_info=True)
             return False  # not None: read once per call
-        self._receiver.silence_threshold = policy.wait_seconds()
-        logger.info("Voice call listening (guild=%d): an utterance ends after %.2fs of silence",
-                    self._guild_id, self._receiver.silence_threshold)
+        _kind, self._receiver.silence_threshold = policy.wait_for(None)
+        live = policy.open_stream is not None
+        if live:
+            self._receiver.endpoint, self._receiver.pcm_tap = self, self._on_pcm
+        logger.info("Voice call listening (guild=%d): live transcription %s, flat wait %.2fs",
+                    self._guild_id, "on" if live else "off", self._receiver.silence_threshold)
         return policy
 
+    async def _open(self, ssrc: int, stream: _Stream) -> None:
+        """Open the session for an allowed speaker; nobody else's audio is sent anywhere."""
+        with self._receiver._lock:
+            user_id = self._receiver._ssrc_to_user.get(ssrc) or self._receiver._capture_speaker.get(ssrc, 0)
+        if not user_id:
+            return  # not attributed yet: keep the backlog, ask again on the next poll
+        client = getattr(self._adapter, "_client", None)
+        guild = client.get_guild(self._guild_id) if client is not None else None
+        session = None
+        if self._adapter._is_allowed_user(str(user_id), guild=guild, is_dm=False):
+            try:
+                session = await self._policy.open_stream()
+            except Exception:  # health: allow BLE001 -- the clip is still uploaded when the utterance ends
+                logger.warning("Live transcription session failed to start (guild=%d)", self._guild_id, exc_info=True)
+        if session is None:
+            stream.close()
+            return
+        with self._lock:
+            current = self._streams.get(ssrc) is stream
+        if not current:  # the utterance ended or was dropped while the session opened
+            session.cancel()
+            return
+        session.set_input_rate(_RATE)
+        stream.session, stream.fed_at = session, time.monotonic()
+        stream.feed(b"", stream.fed_at)  # the backlog
 
-__all__ = ["CallListening"]
+    def _on_pcm(self, ssrc: int, pcm: bytes) -> None:
+        with self._lock:
+            self._streams.setdefault(ssrc, _Stream()).pending.extend(pcm)
+
+    def wait(self, ssrc: int) -> float:
+        """Seconds of silence that end *ssrc*'s utterance, from the class of its live transcript."""
+        with self._lock:
+            stream = self._streams.get(ssrc)
+        transcript = stream.transcript() if stream is not None and not stream.failed else None
+        kind, seconds = self._policy.wait_for(transcript)
+        if stream is not None:
+            stream.kind, stream.wait = kind, seconds
+        return seconds
+
+    def ended(self, ssrc: int, user_id: int) -> None:
+        with self._lock:
+            stream = self._streams.pop(ssrc, None)
+        if stream is None:
+            return
+        if user_id:
+            self._ended.setdefault(user_id, []).append(stream)
+        else:
+            stream.close()
+
+    def take(self, user_id: int) -> Optional[_Stream]:
+        streams = self._ended.get(user_id)
+        return streams.pop(0) if streams else None
+
+    def _detach(self) -> None:
+        if getattr(self._receiver, "endpoint", None) is self:
+            self._receiver.endpoint = None
+            vars(self._receiver).pop("pcm_tap", None)  # back to the receiver's own
+
+    def _drop_streams(self) -> None:
+        with self._lock:
+            streams, self._streams = list(self._streams.values()), {}
+        for stream in streams:
+            stream.close()
+
+    def close(self) -> None:
+        """The call stopped listening: end every session and let go of the receiver."""
+        self._detach()
+        self._drop_streams()
+        for stream in [s for ended in self._ended.values() for s in ended]:
+            stream.close()
+        self._ended.clear()
+        calls = self._adapter.__dict__.get("_voice_listening") or {}
+        if calls.get(self._guild_id) is self:
+            calls.pop(self._guild_id)
+
+
+async def _finalize(guild_id: int, stream: _Stream) -> Optional[dict]:
+    """The live session's final transcript, or None to upload the clip instead."""
+    session, stream.session = stream.session, None
+    if session is None:
+        logger.info("Voice utterance (guild=%d): no live session; uploading the clip", guild_id)
+        return None
+    result = await asyncio.to_thread(session.finalize, _FINALIZE_TIMEOUT_S)
+    heard = len(str(result.get("transcript") or "").strip())
+    if not result.get("success") or not heard:
+        logger.warning("Voice utterance (guild=%d): live transcription %s; uploading the clip", guild_id,
+                       f"failed ({result.get('error')})" if not result.get("success") else "heard nothing")
+        return None
+    logger.info("Voice utterance (guild=%d): %s, ended after %.2fs of silence; live transcript (%d chars)",
+                guild_id, getattr(stream.kind, "value", "unclear"), stream.wait, heard)
+    return result
+
+
+async def _upload(adapter: Any, pcm_data: bytes) -> dict:
+    """The whole clip as a WAV to the STT provider, in the capturing bot's profile scope (set by the
+    runner; ``to_thread`` copies it into the worker) so STT credential reads resolve under
+    multiplexing: the listen loop runs outside any turn."""
+    from speech.transcription.transcriber import transcribe_audio
+    tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)
+    wav_path = tmp_f.name
+    tmp_f.close()
+    try:
+        await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
+        stt_scope = getattr(adapter, "_voice_stt_scope", None)
+        async with (stt_scope() if callable(stt_scope) else nullcontext()):
+            return await asyncio.to_thread(transcribe_audio, wav_path)
+    finally:
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
+
+async def transcribe(adapter: Any, guild_id: int, user_id: int, pcm_data: bytes) -> dict:
+    """The transcription envelope (``success`` / ``transcript``) for one ended utterance: its live
+    session's final transcript when it has one, else the uploaded clip's."""
+    listening = (adapter.__dict__.get("_voice_listening") or {}).get(guild_id)
+    stream = listening.take(user_id) if listening is not None else None
+    if stream is not None and (result := await _finalize(guild_id, stream)) is not None:
+        return result
+    return await _upload(adapter, pcm_data)
+
+
+__all__ = ["CallListening", "transcribe"]

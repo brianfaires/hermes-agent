@@ -402,7 +402,7 @@ discord:
   voice_announcements: true                       # Background results wait for a pause in the call (see below)
   voice_endpoint:                 # Silence (ms) that ends a spoken utterance in a voice channel
     finished_ms: 700              # ...once it reads as a finished sentence
-    unclear_ms: 1500              # ...when it can't tell (the only wait without live transcription)
+    unclear_ms: 1500              # ...when it can't tell (the only wait without voice.streaming_stt)
     unfinished_ms: 5000           # ...when it trails off ("and", "um", a comma)
   allow_mentions:                 # What the bot is allowed to ping (safe defaults)
     everyone: false               # @everyone / @here pings (default: false)
@@ -978,7 +978,9 @@ discord:
     unfinished_ms: 5000   # you trailed off mid-thought ("and", "um", "the", a comma)
 ```
 
-Without live transcription every utterance waits `unclear_ms`, so raise it if the bot answers while you are still thinking. The settings are read when the bot joins a call; rejoin after changing them.
+With live transcription the bot transcribes each speaker while they talk and picks the wait from how the words so far end: `finished_ms` after a sentence, a question or a command ("check the logs"), `unfinished_ms` while you trail off, `unclear_ms` otherwise. The transcript is ready when the wait ends, so a finished question is answered sooner and a pause mid-thought is not cut off. Live transcription follows `voice.streaming_stt`, the same switch as Desktop Voice Chat (default `auto`: on whenever the STT provider has a live wire and credentials, which `openai`, `xai` and `elevenlabs` do); `off` turns it off for both. Only allowed speakers are transcribed live. An utterance whose live session cannot open or fails, or hears nothing, is transcribed from its recording as before.
+
+Without live transcription every utterance waits `unclear_ms`, so raise it if the bot answers while you are still thinking. The settings are read when the bot joins a call; rejoin after changing them. The gateway log has one line per utterance with the class and wait it ended on (no transcript text).
 
 ## Forum Channels
 

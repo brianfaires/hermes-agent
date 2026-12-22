@@ -13,9 +13,10 @@ The rule is the desktop Voice Chat's (``apps/desktop/src/lib/voice-endpointing.t
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from enum import Enum
+from typing import Any, Optional
 
 
 class Utterance(Enum):
@@ -85,7 +86,8 @@ class EndpointWaits:
                 return default
             return value if value > 0 else default
 
-        return cls(**{f.name: ms(f.name, f.default) for f in fields(cls)})
+        return cls(ms("finished_ms", cls.finished_ms), ms("unclear_ms", cls.unclear_ms),
+                   ms("unfinished_ms", cls.unfinished_ms))
 
     def wait_ms(self, utterance: Utterance) -> int:
         """The silence (ms) that ends an utterance of this class."""
@@ -95,10 +97,15 @@ class EndpointWaits:
 
 @dataclass(frozen=True)
 class ListenPolicy:
-    """How one call listens, read when the call starts."""
+    """How one call listens, read when the call starts. ``open_stream`` opens a live transcription
+    session for one utterance (``None`` when it cannot open); without it the call has no live
+    transcript and uploads each utterance once it ends."""
 
     waits: EndpointWaits
+    open_stream: Optional[Callable[[], Awaitable[Any]]] = None
 
-    def wait_seconds(self) -> float:
-        """Silence that ends an utterance."""
-        return self.waits.unclear_ms / 1000
+    def wait_for(self, transcript: Optional[str]) -> tuple[Utterance, float]:
+        """The class of an utterance whose live transcript so far is *transcript* (``None``: no
+        live transcript) and the silence in seconds that ends it."""
+        kind = Utterance.UNCLEAR if transcript is None else classify(transcript)
+        return kind, self.waits.wait_ms(kind) / 1000
