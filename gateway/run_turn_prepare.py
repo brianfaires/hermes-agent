@@ -963,6 +963,7 @@ class GatewayTurnPrepareMixin:
         _vc_note = self._voice_channel_sidecar_note(event, source, session_key)
         if _vc_note:
             turn_sidecar_notes.append(_vc_note)
+        turn_sidecar_notes.extend(self._voice_offer_note(event))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
         # Auto-analyze user images so the model gets a description plus the local path.
         message_text = await self._prepare_profile_scoped_inbound_message_text(

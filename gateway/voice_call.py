@@ -25,6 +25,14 @@ from gateway.slash_commands_status import history_unreadable
 
 logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
 
+_RESULT_ORIGINS = frozenset({"delegation_result", "process_notification"})
+_OFFER_NOTE = (
+    "[Voice call: the person is mid-conversation in the call, so do not read this result aloud. "
+    "Open your reply with ONE short spoken line that offers it, naming what is ready and what you "
+    "were just talking about, e.g. \"Separately, your LED rundown is ready. Want it now, or stay on "
+    "the game?\" Only that first line is spoken. Then, after a blank line, give the result in full "
+    "for the chat. If they say yes, tell them the result.]")
+
 # Startup publishes an adapter only after every primary platform's connect settles
 # (``_start_aggregate_connect_results``), so a join ack fired from inside connect() waits this long for it.
 _JOIN_ACK_PUBLISH_WAIT_SECONDS = 180.0
@@ -291,6 +299,21 @@ class GatewayVoiceCallMixin:
         in the session for the model."""
         return bool(event.internal and (event.metadata or {}).get("completion_stopped")
                     and self._voice_ack_guild_for(event.source) is not None)
+
+    def _voice_offer_note(self, event: MessageEvent) -> list[str]:
+        """A background result arriving while the person is mid-conversation in the call
+        (``discord.voice_announcement_offers``): the model opens its reply with a one-line offer,
+        and only that line is spoken (``_send_voice_reply``); the full reply still posts. Decided
+        once, as the turn starts; the event remembers it."""
+        if not event.internal or event.turn_origin() not in _RESULT_ORIGINS \
+                or (event.metadata or {}).get("completion_stopped"):
+            return []
+        guild_id = self._voice_ack_guild_for(event.source)
+        offers = getattr(self._delivery_adapter_for(event.source), "voice_offers_results", None)
+        if guild_id is None or not callable(offers) or offers(guild_id) is not True:
+            return []
+        event._voice_offer = True
+        return [_OFFER_NOTE]
 
     def _voice_reply_started(self, source: SessionSource) -> None:
         """A reply to *source*'s speaker started playing in the call: their request is answered."""

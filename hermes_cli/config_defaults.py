@@ -1571,6 +1571,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A finished background task's spoken result waits for a pause in the call (the bot silent,
         # nobody talking), then plays after a short chime; false speaks it the moment it arrives.
         "voice_announcements": True,
+        # While someone spoke in the last 90 seconds, a background result is offered in one spoken
+        # line ("Separately, your rundown is ready. Want it now?"), its full text posted to the chat;
+        # false reads every result in full.
+        "voice_announcement_offers": True,
         # Voice-channel end of utterance: milliseconds of silence after someone stops talking before
         # the bot takes what they said. With live transcription (voice.streaming_stt) the wait follows
         # how the live transcript ends: finished_ms for a finished sentence, a question or a command,

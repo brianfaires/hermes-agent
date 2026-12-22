@@ -10,6 +10,11 @@ over it stops it). ``announce`` returns once the result starts playing, or after
 speech starts without the turn holding the session for long. A reply to someone's turn that starts
 while an announcement plays lets it finish (bounded), as it does a progress line. When the call ends,
 everything still waiting is released at once, so its text posts immediately and no audio is sent.
+
+A request the call took and no reply has answered yet holds results too (``CallRequests``): the
+adapter reports each utterance taken (:meth:`VoiceAnnouncer.heard`), the gateway each one it got a
+transcript for (:meth:`VoiceAnnouncer.taken`), and the delivery ledger each reply that ended
+(:meth:`VoiceAnnouncer.answered`); a streamed reply still being written counts as the bot speaking.
 """
 
 from __future__ import annotations
@@ -21,10 +26,10 @@ import logging
 import math
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from gateway.call_policy.announcements import AnnouncementQueue
+from gateway.call_policy.announcements import AnnouncementQueue, CallRequests
 from plugins.platforms.discord.voice.delivery import REPLY, record_spoken
 from plugins.platforms.discord.voice.streamed_reply import TALKED_OVER, MixerSpeech
 
@@ -44,6 +49,8 @@ class _Result:
 @dataclass
 class _CallAnnouncements:
     queue: AnnouncementQueue[_Result]
+    offers: bool
+    requests: CallRequests = field(default_factory=CallRequests)
     task: Optional[asyncio.Task] = None
     playing: Optional[MixerSpeech] = None
 
@@ -85,11 +92,33 @@ class VoiceAnnouncer:
         self._adapter, self._voice_mixer = adapter, voice_mixer
         self._calls: dict[int, _CallAnnouncements] = {}
 
-    def join(self, guild_id: int, enabled: bool) -> None:
-        """The bot joined a call: hold results for its pauses (``discord.voice_announcements``)."""
+    def join(self, guild_id: int, enabled: bool, offers: bool = True) -> None:
+        """The bot joined a call: hold results for its pauses (``discord.voice_announcements``) and
+        offer them while the conversation is active (``discord.voice_announcement_offers``)."""
         self.forget(guild_id)
         if enabled:
-            self._calls[guild_id] = _CallAnnouncements(AnnouncementQueue())
+            self._calls[guild_id] = _CallAnnouncements(AnnouncementQueue(), offers)
+
+    def heard(self, guild_id: int) -> None:
+        """The call took an utterance: results wait while it is transcribed."""
+        if (call := self._calls.get(guild_id)) is not None:
+            call.requests.heard(time.monotonic())
+
+    def taken(self, guild_id: int) -> None:
+        """The gateway has that utterance's transcript: results wait until a reply answers it."""
+        if (call := self._calls.get(guild_id)) is not None:
+            call.requests.taken(time.monotonic())
+
+    def answered(self, guild_id: int, heard_seconds: Optional[float]) -> None:
+        """A reply ended after ``heard_seconds`` audible: it answered what was said before it began."""
+        if (call := self._calls.get(guild_id)) is not None:
+            call.requests.answered(time.monotonic() - (heard_seconds or 0.0))
+
+    def offers_results(self, guild_id: int) -> bool:
+        """True when a result arriving now should be offered in one line, not read: offers are on
+        for this call and someone spoke recently."""
+        call = self._calls.get(guild_id)
+        return call is not None and call.offers and call.requests.active(time.monotonic())
 
     def forget(self, guild_id: int) -> int:
         """The call ended: release every waiting result (its text posts now, no audio). Returns
@@ -146,9 +175,11 @@ class VoiceAnnouncer:
             if mixer is None or getattr(mixer, "closed", False) or self._calls.get(guild_id) is not call:
                 _release(guild_id, call)  # the bot is leaving: their text posts now
                 return
-            receiver = adapter._voice_receivers.get(guild_id)
-            result = call.queue.next_ready(time.monotonic(), bot_speaking=mixer.speech_active,
-                                           someone_talking=receiver is not None and receiver.someone_speaking())
+            receiver, now = adapter._voice_receivers.get(guild_id), time.monotonic()
+            result = call.queue.next_ready(
+                now, bot_speaking=mixer.speech_active or adapter.voice_streamed_speech.writing(guild_id),
+                someone_talking=receiver is not None and receiver.someone_speaking(),
+                awaiting_reply=call.requests.awaiting_reply(now))
             if result is None:
                 await asyncio.sleep(TICK_SECONDS)
                 continue

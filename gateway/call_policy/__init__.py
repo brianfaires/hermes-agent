@@ -10,7 +10,9 @@ Modules:
 - ``endpointing``: when a speaker's utterance has ended: how its live transcript ends
   (:func:`classify`), the configured wait for each class (``discord.voice_endpoint``) and the
   :class:`ListenPolicy` a call listens with.
-- ``announcements``: results that arrive mid-call wait, in order, for a pause before they are spoken.
+- ``announcements``: results that arrive mid-call wait, in order, for a pause before they are spoken;
+  a request nobody has answered yet is not a pause (:class:`CallRequests`), and in an active
+  conversation a result is offered in one line (:func:`offer_line`).
 - ``trace``: the per-call timing and spend record (one log line per spoken turn, one per call).
 - ``trace_wiring``: the gateway's side of a call's trace: made at join, handed to the adapter, fed
   the gateway's own marks, closed with the session cost at leave.
@@ -21,6 +23,7 @@ Modules:
   unless it names its own spoken form (:class:`SpokenReply`).
 """
 
+from gateway.call_policy.announcements import offer_line
 from gateway.call_policy.command_replies import SpokenReply, spoken_line
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy, Utterance, classify
 from gateway.call_policy.split_requests import SplitRequests
@@ -46,6 +49,7 @@ __all__ = [
     "mark_call",
     "note_tts_chars",
     "note_turn_start",
+    "offer_line",
     "spoken_line",
     "start_call_trace",
 ]

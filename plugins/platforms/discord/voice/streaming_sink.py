@@ -130,6 +130,11 @@ class StreamedSpeech:
         """True while a streamed utterance is playing in the call (the tool-call ack waits it out)."""
         return any(not speech.done for s in self._streams if s.guild_id == guild_id for speech, _ in s.utterances)
 
+    def writing(self, guild_id: int) -> bool:
+        """True from a streamed reply's start until it settles, the quiet stretches between its
+        utterances (a tool call mid-reply) included."""
+        return any(s.guild_id == guild_id for s in self._streams)
+
     async def begin(self, chat_id: str, audio_format: AudioFormat) -> Optional[CallStream]:
         gid = self._guild_for(chat_id)
         if gid is None or not _accepted(audio_format):

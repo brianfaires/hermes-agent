@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
-from gateway.call_policy import mark_call, start_call_trace
+from gateway.call_policy import mark_call, offer_line, start_call_trace
 from gateway.call_policy.echo import note_spoken
 from gateway.config import Platform
 from gateway.platforms.base import build_auto_tts_output_path
@@ -465,6 +465,8 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
             return
         if not consult:
             mark_call(adapter, guild_id, "stt_done")
+            if callable(taken := getattr(adapter, "voice_request_taken", None)):
+                taken(guild_id)  # a background result waits until this is answered
         source = self._voice_input_source(adapter, guild_id, user_id, text_ch_id)
         # The cached source still carries the previous speaker's identity (per-sender routes,
         # #106019): drop the pin so the seam re-resolves for THIS speaker.
@@ -656,7 +658,7 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
         try:
             from speech.synthesis.text_normalize import _strip_markdown_for_tts
             from tools.tts_tool import text_to_speech_tool
-            tts_text = _strip_markdown_for_tts(text)
+            tts_text = _strip_markdown_for_tts(offer_line(text) if getattr(event, "_voice_offer", False) else text)
             if not tts_text:
                 return
             note_spoken(self._delivery_adapter_for(event.source), event.source.chat_id, tts_text)  # ty: ignore[missing-attribute]  # GatewayRunner mixin

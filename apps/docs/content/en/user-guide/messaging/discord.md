@@ -403,6 +403,7 @@ discord:
   voice_speakers_drop_echo: true                  # Speaker mode: drop the bot's own words heard back
   voice_ack_cache: true                           # Synthesize acknowledgements once per call (see below)
   voice_announcements: true                       # Background results wait for a pause in the call (see below)
+  voice_announcement_offers: true                 # Mid-conversation, a result is offered in one line (see below)
   voice_endpoint:                 # Silence (ms) that ends a spoken utterance in a voice channel
     finished_ms: 700              # ...once it reads as a finished sentence
     unclear_ms: 1500              # ...when it can't tell (the only wait without voice.streaming_stt)
@@ -981,6 +982,17 @@ one at a time in the order they finished. You can talk over one to stop it, as w
 the call ends first, results still waiting post as text only, at once, and a reply finished after
 the call ended never arrives as an audio file. Set `voice_announcements: false` to speak each result
 the moment it arrives, as before. Read when the bot joins a call.
+
+A silence while you wait for an answer is not a pause: once the call takes something you said, a
+result waits until the bot's reply to it has finished (a streamed reply counts until it is fully
+written, tool calls in between included). Something said that turns out to be noise holds results
+for at most 10 seconds, and a request answered only in text for at most 90.
+
+While the conversation is active (someone spoke in the last 90 seconds), a result is offered rather
+than read: the bot says one short line ("Separately, your LED rundown is ready. Want it now, or stay
+on the game?") and posts the full result to the chat; say yes and it tells you. A result arriving in
+a quiet call is read in full, as before. Set `voice_announcement_offers: false` to read every result
+in full. Read when the bot joins a call.
 
 Background work you asked the bot to stop says nothing more: when every task in it was stopped on
 request (not by the stall monitor), the reply to its completion plays no chime and no speech in the

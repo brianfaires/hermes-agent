@@ -166,6 +166,8 @@ def record_spoken(adapter: Any, guild_id: int, kind: str, text: str, cut: bool, 
     """Heard in full, cut off partway, or (stopped before anything audible) dropped."""
     if kind == REPLY:
         call_trace.reply_ended(adapter, guild_id, heard)
+        if (announcer := getattr(adapter, "voice_announcer", None)) is not None:
+            announcer.answered(guild_id, heard)  # results waiting on this answer may play now
     if not cut:
         record(adapter, guild_id, kind, SPOKEN, text, speaker=speaker)
     elif heard is not None and heard < AUDIBLE_SECONDS:

@@ -119,6 +119,20 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         this call plays such results at once."""
         return await self.voice_announcer.announce(guild_id, audio_paths, voice_delivery.current_reply_speaker())
 
+    def voice_utterance_heard(self, guild_id: int) -> None:
+        """The call took an allowed speaker's utterance: tick "heard you", and hold results until
+        it is answered (``voice/announcer.py``)."""
+        self.play_heard_cue(guild_id)
+        self.voice_announcer.heard(guild_id)
+
+    def voice_request_taken(self, guild_id: int) -> None:
+        """The gateway has a transcript for the call's latest utterance: results wait for its answer."""
+        self.voice_announcer.taken(guild_id)
+
+    def voice_offers_results(self, guild_id: int) -> bool:
+        """A background result arriving now is offered in one spoken line rather than read in full."""
+        return self.voice_announcer.offers_results(guild_id)
+
     async def yield_voice_to_reply(self, guild_id: int) -> None:
         """A reply is about to play in the call: progress lines and announcements make way."""
         await self.voice_progress_lines.yield_to_reply(guild_id)
@@ -154,7 +168,8 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
             discord_cfg = await asyncio.to_thread(_discord_config)
         self.voice_mic_guard.join(guild_id, discord_cfg)
         self.voice_streamed_speech.join(guild_id, discord_cfg)
-        self.voice_announcer.join(guild_id, discord_cfg.get("voice_announcements", True) is not False)
+        self.voice_announcer.join(guild_id, discord_cfg.get("voice_announcements", True) is not False,
+                                  offers=discord_cfg.get("voice_announcement_offers", True) is not False)
         if discord_cfg.get("voice_ack_cache", True) is not False and self.voice_mixer_active(guild_id):
             fx = getattr(self, "_voice_fx_cfg", None) or {}
             self.voice_ack_audio.join(guild_id, call_phrases(fx, _default_ack_phrases()), self._owner_scope)
