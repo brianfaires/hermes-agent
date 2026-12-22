@@ -108,6 +108,9 @@ _MANDATORY_THINKING_CLAUDE_SUBSTRINGS = ("claude-fable", "claude-mythos", "claud
 # Families whose documented "off" is ``thinking: {"type": "between_tools"}`` (no up-front thinking,
 # short notes between tool calls): ``disabled`` 400s there with a message pointing at it.
 _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS = ("claude-sonnet-5-5", "claude-sonnet-5.5")
+# Families whose documented "off" is adaptive thinking at ``output_config.effort: low``: their
+# ``disabled`` 400s with "to minimize thinking, set output_config.effort to low" (5.6, 2026-12-21).
+_LOW_EFFORT_OFF_CLAUDE_SUBSTRINGS = ("claude-opus-5-6", "claude-opus-5.6", "claude-sonnet-5-6", "claude-sonnet-5.6")
 
 
 def _is_claude_model(model: str | None) -> bool:
@@ -197,7 +200,10 @@ def _accepts_thinking_disable(model: str) -> bool:
     return (
         _is_claude_model(model)
         and _supports_adaptive_thinking(model)
-        and not _model_matches(model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS + _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS)
+        and not _model_matches(
+            model,
+            _MANDATORY_THINKING_CLAUDE_SUBSTRINGS + _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS + _LOW_EFFORT_OFF_CLAUDE_SUBSTRINGS,
+        )
     )
 
 
@@ -745,6 +751,8 @@ def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max
         # omission: a silently-ignored disable beats a dead turn.
         if _model_matches(model, _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS):
             return {"thinking": {"type": "between_tools"}}
+        if _model_matches(model, _LOW_EFFORT_OFF_CLAUDE_SUBSTRINGS):
+            return {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
         return {"thinking": {"type": "disabled"}} if _accepts_thinking_disable(model) else {}
     if _is_pre_thinking_haiku(model):
         return {}

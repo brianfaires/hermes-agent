@@ -74,6 +74,15 @@ class TestThinkingOffIsSentExplicitly:
         assert _kwargs(model, {"enabled": False})["thinking"] == {"type": "between_tools"}
         assert _kwargs("claude-sonnet-5", {"enabled": False})["thinking"] == {"type": "disabled"}
 
+    @pytest.mark.parametrize("model", ["claude-sonnet-5-6", "anthropic/claude-sonnet-5.6",
+                                       "claude-opus-5-6", "anthropic/claude-opus-5.6"])
+    def test_low_effort_adaptive_is_the_off_switch_where_disabled_400s(self, model: str) -> None:
+        """The 5.6 family 400s on ``disabled``: "Use thinking.type.adaptive and to minimize
+        thinking, set output_config.effort to low" (live API, 2026-12-21)."""
+        kwargs = _kwargs(model, {"enabled": False})
+        assert kwargs["thinking"] == {"type": "adaptive"}
+        assert kwargs["output_config"] == {"effort": "low"}
+
     def test_legacy_manual_thinking_models_keep_the_omission(self) -> None:
         """Pre-4.6 thinking is opt-in via budget_tokens: absence IS off."""
         kwargs = _kwargs("claude-sonnet-4-5", {"enabled": False})
