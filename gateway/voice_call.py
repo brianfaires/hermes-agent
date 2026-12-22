@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from agent.i18n import t
+from gateway.call_policy import start_call_trace
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
@@ -141,6 +142,7 @@ class GatewayVoiceCallMixin:
             return _ack_skipped(True, event, "chat %s is not bound to an active voice call in guild %s",
                                 origin.chat_id, guild_id)
         self._wire_voice_session(adapter, origin)
+        start_call_trace(self, adapter, guild_id, origin)
         self._apply_voice_mode(adapter, self._voice_key_for_source(origin), origin.chat_id, "all")
         return await self._speak_voice_join_ack(origin, guild_id, event)
 

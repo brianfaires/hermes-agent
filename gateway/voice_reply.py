@@ -10,6 +10,7 @@ import os
 import time
 from typing import Any, Callable, Optional
 
+from gateway.call_policy import note_tts_chars
 from gateway.platforms.base_auto_tts import _profile_scope, _synthesize, report_voice_reply
 from gateway.voice_summary import armed_final_summary, summary_replaces_auto_tts
 
@@ -121,6 +122,7 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
                     requested = build_auto_tts_output_path(adapter.platform)
                     async with _profile_scope(adapter, source):
                         paths, _error = await asyncio.to_thread(_synthesize, adapter, text, requested)
+                    note_tts_chars(adapter, source.chat_id, len(text) if paths else 0)
                 except Exception as clip_err:  # the retry, then the end of the reply, handles it
                     logger.warning("[%s] Streamed TTS clip attempt %d failed: %s", adapter.name, attempt,
                                    clip_err, exc_info=True)
@@ -191,6 +193,7 @@ async def speak_reply(adapter, event, session_key: str, generation: Optional[int
         if spoken is not None:
             return spoken, False
         paths, requested_path = await adapter._synthesize_auto_tts(text_content, event.source)
+        note_tts_chars(adapter, event.source.chat_id, len(text_content or "") if paths else 0)
     caption_delivered = False
     for index, path in enumerate(paths):
         try:

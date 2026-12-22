@@ -235,6 +235,10 @@ class VoiceMixer(discord.AudioSource):
         self._pause_player: Optional[Callable[[], None]] = None
         self._resume_player: Optional[Callable[[], None]] = None
         self._player_paused = False
+        # Called on the sender thread, under the lock (so it must not block), when speech turns
+        # audible after silence: a call trace's "first audio" (gateway/call_policy/trace.py).
+        self.on_speech_heard: Optional[Callable[[], None]] = None
+        self._speech_heard = False
 
     def bind_player(self, pause: Callable[[], None], resume: Callable[[], None]) -> None:
         """Hand the mixer its player's pause/resume (``VoiceClient.pause``/``resume``)."""
@@ -348,7 +352,7 @@ class VoiceMixer(discord.AudioSource):
     def _begin_duck_release_locked(self) -> None:
         if self._speech_active:  # the gap counts from here, after a cut item too
             self._speech_ended_at = self._clock()
-        self._speech_active = False
+        self._speech_active = self._speech_heard = False
         self._duck_release_left = self._duck_release_frames
 
     def _speech_level_ramp(self, size: int):
@@ -387,6 +391,9 @@ class VoiceMixer(discord.AudioSource):
                 self._speech = still_live
             if acc is not None and (self._speech_level != 1.0 or self._speech_level_now != 1.0):
                 acc = acc * self._speech_level_ramp(acc.size)
+            if audible and not self._speech_heard and self.on_speech_heard is not None and acc.any():
+                self._speech_heard = True  # lead and gap silence are not heard; the first sound is
+                self.on_speech_heard()
             if audible:
                 if not self._speech_active:
                     self._speech_active = True

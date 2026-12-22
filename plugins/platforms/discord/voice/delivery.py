@@ -25,6 +25,8 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
+from plugins.platforms.discord.voice import call_trace
+
 SPOKEN, CUT, DROPPED, TEXT_ONLY = "spoken", "cut", "dropped", "text_only"
 STATUSES = frozenset({SPOKEN, CUT, DROPPED, TEXT_ONLY})
 PROGRESS, ACK, REPLY = "progress line", "acknowledgement", "reply"
@@ -162,6 +164,8 @@ def record(adapter: Any, guild_id: int, kind: str, status: str, text: str = "", 
 def record_spoken(adapter: Any, guild_id: int, kind: str, text: str, cut: bool, heard: Optional[float],
                   total: Optional[float], *, reason: str, speaker=None) -> None:
     """Heard in full, cut off partway, or (stopped before anything audible) dropped."""
+    if kind == REPLY:
+        call_trace.reply_ended(adapter, guild_id, heard)
     if not cut:
         record(adapter, guild_id, kind, SPOKEN, text, speaker=speaker)
     elif heard is not None and heard < AUDIBLE_SECONDS:

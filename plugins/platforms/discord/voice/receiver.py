@@ -63,6 +63,9 @@ class VoiceReceiver:
         # and the first to finish must not re-open capture under the other.
         self._pause_depth = 0
         self._paused = False
+        # The gateway's trace of this call (gateway/call_policy/trace.py), handed over after join:
+        # stamped with each utterance's end, ended when the receiver stops.
+        self.call_trace = None
         # Debug logging counter (instance-level to avoid cross-instance races)
         self._packet_debug_count = 0
         self._dave_fail_count = 0
@@ -185,6 +188,8 @@ class VoiceReceiver:
             self._decoders.clear()
             self._ssrc_to_user.clear()
             self._capture_speaker.clear()
+        if self.call_trace is not None:
+            self.call_trace.end()
         logger.info(
             "VoiceReceiver stopped (frames ok=%d, decrypt_failed=%d, "
             "dave_unmapped_dropped=%d)",
@@ -486,6 +491,8 @@ class VoiceReceiver:
                     user_id = ssrc_user_map.get(ssrc) or captured
                     if user_id:
                         completed.append((user_id, bytes(buf)))
+                        if self.call_trace is not None:
+                            self.call_trace.speech_ended(last_time, buf_duration)
                     self._buffers[ssrc] = bytearray()
                     self._last_packet_time.pop(ssrc, None)
                 elif silence_duration >= self.SILENCE_THRESHOLD * 2:

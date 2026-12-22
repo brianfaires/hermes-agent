@@ -22,6 +22,7 @@ from hermes_cli.config import read_raw_config
 from plugins.platforms.discord.voice import delivery as voice_delivery
 from plugins.platforms.discord.voice.ack_audio import AckAudio, AckPcm
 from plugins.platforms.discord.voice.announcer import VoiceAnnouncer
+from plugins.platforms.discord.voice.call_trace import DiscordCallTraceMixin
 from plugins.platforms.discord.voice.mic_guard import MicGuard
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 from plugins.platforms.discord.voice_acknowledgements import call_phrases, select_phrase
@@ -41,7 +42,7 @@ def _default_ack_phrases() -> list[str]:
     return [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)]
 
 
-class DiscordCallSpeechMixin:
+class DiscordCallSpeechMixin(DiscordCallTraceMixin):
     if TYPE_CHECKING:  # the adapter's
         voice_progress_lines: Any
         _voice_mixers: dict[int, Any]
