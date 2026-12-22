@@ -20,7 +20,7 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.turn_context import TurnContext
-from gateway.voice_progress import ack_context
+from gateway.voice_progress import ack_context, instant_tool_call, tool_ack_still_wanted
 from hermes_cli.config import cfg_get
 from utils import is_truthy_value
 
@@ -1027,16 +1027,17 @@ class GatewayTurnProgressMixin:
         _rt_session = getattr(self._runner._delivery_adapter_for(ctx.source), "voice_realtime_session", None)  # ty: ignore[missing-attribute]
         if _rt_session is not None and _rt_session(ctx._voice_ack_guild[0]) is not None:
             return
-        if ctx._voice_ack_fired[0]:
+        if ctx._voice_ack_fired[0] or instant_tool_call(tool_name, args):
             return
-        ctx._voice_ack_fired[0] = True
         # The bot whose call the guild was resolved on (#139345), not the default profile's.
         adapter = self._runner._delivery_adapter_for(ctx.source)
         if adapter is None or not hasattr(adapter, "play_ack_in_voice"):
             return
         try:
+            # The adapter holds the ack for a moment: a quick tool or the reply starting makes it moot.
             self._schedule(
-                adapter.play_ack_in_voice(ctx._voice_ack_guild[0], **ack_context(ctx)), "voice ack scheduling error", loop=ctx._voice_ack_loop,
+                adapter.play_ack_in_voice(ctx._voice_ack_guild[0], still_wanted=tool_ack_still_wanted(ctx),
+                                          **ack_context(ctx)), "voice ack scheduling error", loop=ctx._voice_ack_loop,
             )
         except Exception as err:
             logger.debug("voice ack schedule failed: %s", err)

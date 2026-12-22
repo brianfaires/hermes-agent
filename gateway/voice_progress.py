@@ -139,6 +139,40 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
                 os.remove(path)
 
 
+# Tool calls the model reads back at once, so its reply follows in a second or two: no "On it." for
+# them (``delegate_task`` live control and the deferred-tool catalog). None: every call to the tool.
+_INSTANT_TOOLS: dict[str, Optional[frozenset]] = {
+    "tool_describe": None, "tool_search": None, "delegate_task": frozenset({"list", "stop", "steer"})}
+
+
+def instant_tool_call(tool_name: Any, args: Any) -> bool:
+    """True for bookkeeping that answers at once (``delegate_task`` ``list``/``stop``/``steer``,
+    ``tool_describe``): the turn's tool-call ack is not armed for it."""
+    if tool_name not in _INSTANT_TOOLS:
+        return False
+    actions = _INSTANT_TOOLS[tool_name]
+    return actions is None or (isinstance(args, dict) and args.get("action") in actions)
+
+
+def tool_ack_still_wanted(ctx: Any) -> Callable[[], bool]:
+    """Arm the turn's one tool-call ack and return what the adapter asks once its delay is up: still
+    wanted only while the turn is current, has no answer yet and a tool is still running. A tool
+    that finished first re-arms the ack for a later, slower call; anything else claiming the ack
+    meanwhile (a spoken progress line, the streamed reply) keeps it spent."""
+    fired, armed = ctx._voice_ack_fired, object()
+    fired[0] = armed
+    agent = ctx.agent_holder[0] if ctx.agent_holder else None
+
+    def wanted() -> bool:
+        if fired[0] is not armed or not ctx._run_still_current() or ctx.result_holder[0] is not None:
+            return False
+        if agent is not None and agent.get_activity_summary().get("current_tool"):
+            return True
+        fired[0] = False
+        return False
+    return wanted
+
+
 def ack_context(ctx: Any) -> dict[str, Any]:
     """What a turn's first-tool-call ack also needs: the model that picks the catalog phrase, and the
     person whose delivery ledger keeps what the call heard of it."""

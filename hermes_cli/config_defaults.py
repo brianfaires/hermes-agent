@@ -1590,6 +1590,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "duck_gain": 0.06,  # ambient loudness while speech plays
             "speech_gain": 1.0,  # TTS / ack loudness, 0.0–1.0
             "ack_enabled": True,  # speak a short phrase before the first tool call
+            # ...after this many seconds; a tool that finishes or a reply that starts first skips it
+            "ack_delay_seconds": 1.5,
             "ack_phrases": [  # picked at random; [] disables phrases
                 "Let me look into that.",
                 "One moment.",

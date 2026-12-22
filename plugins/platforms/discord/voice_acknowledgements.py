@@ -46,6 +46,7 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
                                  # voice socket's warm-up doesn't clip the first word
         "speech_gap_seconds": 1.0,  # silence between consecutive spoken items, a cut one included
         "ack_enabled": True,     # speak a short phrase before tool calls
+        "ack_delay_seconds": 1.5,  # the tool-call ack waits this long; a quick tool or reply skips it
         "ack_phrases": None,     # None = the caller's localized defaults
         "progress_lines_enabled": True,  # speak short mid-turn commentary in the call
     }
@@ -78,6 +79,17 @@ def speech_gap_seconds(fx_cfg: dict) -> float:
     except (TypeError, ValueError):
         return 1.0
     return max(0.0, gap) if math.isfinite(gap) else 1.0
+
+
+def ack_delay_seconds(fx_cfg: dict) -> float:
+    """``voice_fx.ack_delay_seconds``: how long the tool-call ack waits before it plays, so a tool
+    that finishes (or a reply that starts) within it skips the ack (default 1.5; 0 plays at once;
+    an unreadable value is the default)."""
+    try:
+        delay = float(fx_cfg.get("ack_delay_seconds", 1.5))
+    except (TypeError, ValueError):
+        return 1.5
+    return max(0.0, delay) if math.isfinite(delay) else 1.5
 
 
 def _resolve(layers: tuple[dict, ...], key: str, default: Any, section: str | None = None) -> Any:

@@ -27,7 +27,7 @@ from plugins.platforms.discord.voice.heard_cue import DiscordHeardCueMixin
 from plugins.platforms.discord.voice.mic_guard import MicGuard
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 from plugins.platforms.discord.voice.streaming_sink import StreamedSpeech
-from plugins.platforms.discord.voice_acknowledgements import call_phrases, select_phrase
+from plugins.platforms.discord.voice_acknowledgements import ack_delay_seconds, call_phrases, select_phrase
 
 
 def _discord_config() -> dict[str, Any]:
@@ -233,12 +233,15 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
 
     async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None, *,
                                 event: str = "tool_call", user_turn_count: int | None = None, model: str = "",
-                                report_skips: bool = False, speaker=None) -> bool:
+                                report_skips: bool = False, speaker=None,
+                                still_wanted: Optional[Callable[[], bool]] = None) -> bool:
         """Speak a short ack over the ambient bed: the first tool call of a turn, or a catalog *event*
         (``voice_acknowledgements``); no-op without mixer/acks. ``report_skips`` logs every reason it
         did not play at WARNING (voice joins); otherwise DEBUG. ``speaker`` is the person whose turn
         it acknowledges: what the call heard of it goes to their delivery ledger (event acks have
-        none and are not kept)."""
+        none and are not kept). With ``still_wanted`` (the tool-call ack) it first waits
+        ``voice_fx.ack_delay_seconds`` and plays only if that still says yes: a quick answer needs
+        no "On it"."""
         level = logging.WARNING if report_skips else logging.DEBUG
 
         def skip(reason: str, *args) -> bool:
@@ -250,6 +253,10 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         mixer = self._voice_mixers.get(guild_id)
         if mixer is None:
             return skip("no voice mixer is installed")
+        if still_wanted is not None:
+            await asyncio.sleep(ack_delay_seconds(self._voice_fx_cfg))
+            if not still_wanted():
+                return skip("the tool finished or the turn answered within the delay")
         if phrase is None:
             phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count, _default_ack_phrases(), model=model)
             if phrase is None:
