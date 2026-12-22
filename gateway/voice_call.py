@@ -344,6 +344,13 @@ class GatewayVoiceCallMixin:
         event._voice_offer = True
         return [_OFFER_NOTE]
 
+    @staticmethod
+    def _voice_call_quiets_progress(adapter, source: SessionSource) -> bool:
+        """True when *source*'s chat is a live call's chat that posts no tool progress
+        (``discord.voice_quiet_progress``, read by the adapter at join): the call speaks for it."""
+        quiets = getattr(adapter, "voice_quiets_tool_progress", None)
+        return callable(quiets) and quiets(source.chat_id) is True
+
     def _start_voice_task_check_ins(self, adapter, guild_id: int, source: SessionSource) -> None:
         """The call in ``guild_id`` just joined for ``source``'s chat: watch its background tasks
         for their one check-in each (``discord.voice_task_check_ins``, read by the adapter at join).

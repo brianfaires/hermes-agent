@@ -1578,6 +1578,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A background task still running a minute into a call gets one short spoken check-in
         # ("Still working on that in the background.") at a pause; false keeps the call silent about it.
         "voice_task_check_ins": True,
+        # While the bot is in a call, turns in the call's text chat post no tool-progress messages
+        # (each one dings): the call's acks and progress lines speak for them. False keeps them.
+        "voice_quiet_progress": True,
         # Voice-channel end of utterance: milliseconds of silence after someone stops talking before
         # the bot takes what they said. With live transcription (voice.streaming_stt) the wait follows
         # how the live transcript ends: finished_ms for a finished sentence, a question or a command,

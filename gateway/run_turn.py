@@ -845,9 +845,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         if kind in {"heartbeat", "waiting", "long_running", "status"}
                         else t("gateway.progress.status_fallback_short"))
 
-        # Webhooks can't edit messages; a bot peer gets the final reply only (#137027): no progress lanes.
+        # No progress lanes: webhooks can't edit, a bot peer gets the final reply only (#137027), a live call speaks for its chat.
         is_webhook, bot_peer = source.platform == Platform.WEBHOOK, not automatic_notices_allowed(source)
-        tool_progress_enabled = progress_mode not in {"off", "log"} and not is_webhook and not bot_peer
+        tool_progress_enabled = progress_mode not in {"off", "log"} and not (is_webhook or bot_peer or self._voice_call_quiets_progress(adapter, source))
         # Live status for text-rendering typing indicators (Slack); independent of tool_progress.
         _live_status_mode = resolve_display_setting(user_config, platform_key, "live_status", "full")
         _live_status_adapter = (

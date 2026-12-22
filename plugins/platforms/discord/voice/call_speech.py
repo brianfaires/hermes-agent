@@ -25,6 +25,7 @@ from plugins.platforms.discord.voice.announcer import VoiceAnnouncer
 from plugins.platforms.discord.voice.call_trace import DiscordCallTraceMixin
 from plugins.platforms.discord.voice.heard_cue import DiscordHeardCueMixin
 from plugins.platforms.discord.voice.mic_guard import MicGuard
+from plugins.platforms.discord.voice.quiet_progress import QuietProgress
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 from plugins.platforms.discord.voice.streaming_sink import StreamedSpeech
 from plugins.platforms.discord.voice_acknowledgements import ack_delay_seconds, call_phrases, select_phrase
@@ -93,6 +94,17 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         """Replies spoken while the model writes them (``voice/streaming_sink.py``), created on first use."""
         sink = self.__dict__.get("_voice_streamed_speech")
         return sink if sink is not None else self.__dict__.setdefault("_voice_streamed_speech", StreamedSpeech(self))
+
+    @property
+    def voice_quiet_progress(self) -> QuietProgress:
+        """Live calls that keep tool progress out of their chat (``voice/quiet_progress.py``)."""
+        quiet = self.__dict__.get("_voice_quiet_progress")
+        return quiet if quiet is not None else self.__dict__.setdefault(
+            "_voice_quiet_progress", QuietProgress(lambda: self._voice_text_channels, self.is_in_voice_channel))
+
+    def voice_quiets_tool_progress(self, chat_id: Any) -> bool:
+        """True while ``chat_id``'s call is live and speaks for its progress: post no tool progress there."""
+        return self.voice_quiet_progress.quiets(chat_id)
 
     # The gateway's streaming-TTS contract (``gateway/platforms/base.py``), spoken in the chat's call.
     def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
@@ -181,6 +193,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
             discord_cfg = await asyncio.to_thread(_discord_config)
         self.voice_mic_guard.join(guild_id, discord_cfg)
         self.voice_streamed_speech.join(guild_id, discord_cfg)
+        self.voice_quiet_progress.join(guild_id, discord_cfg)
         self.voice_announcer.join(guild_id, discord_cfg.get("voice_announcements", True) is not False,
                                   offers=discord_cfg.get("voice_announcement_offers", True) is not False,
                                   check_ins=discord_cfg.get("voice_task_check_ins", True) is not False)
@@ -196,6 +209,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         self.voice_streamed_speech.forget(guild_id)
         self.voice_ack_audio.forget(guild_id)
         self.voice_announcer.forget(guild_id)
+        self.voice_quiet_progress.forget(guild_id)
 
     def set_voice_speaker_mode(self, guild_id: int, on: bool) -> bool:
         """``/voice speakers on|off``: close the mic while the bot talks, for this call only. False

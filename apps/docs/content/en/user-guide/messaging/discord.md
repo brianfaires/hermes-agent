@@ -405,6 +405,7 @@ discord:
   voice_announcements: true                       # Background results wait for a pause in the call (see below)
   voice_announcement_offers: true                 # Mid-conversation, a result is offered in one line (see below)
   voice_task_check_ins: true                      # One spoken check-in for a long background task (see below)
+  voice_quiet_progress: true                      # No tool-progress messages in a live call's chat (see below)
   voice_endpoint:                 # Silence (ms) that ends a spoken utterance in a voice channel
     finished_ms: 700              # ...once it reads as a finished sentence
     unclear_ms: 1500              # ...when it can't tell (the only wait without voice.streaming_stt)
@@ -1000,6 +1001,12 @@ for a minute ("Still working on that in the background."; one line for several d
 for at least three seconds of quiet, plays no chime, and is dropped if the work finishes first. Set
 `voice_task_check_ins: false` to keep the call silent until the result arrives. Read when the bot
 joins a call.
+
+While the bot is in a call, turns in the call's text chat post no tool-progress messages
+(`display.tool_progress`), so the chat does not ding on every tool call: the call's acknowledgement,
+spoken progress lines and check-ins already say the bot is working. Replies, attachments and
+background results still post, and the chat posts its progress as before once the call ends. Set
+`voice_quiet_progress: false` to keep the progress messages. Read when the bot joins a call.
 
 Background work you asked the bot to stop says nothing more: when every task in it was stopped on
 request (not by the stall monitor), the reply to its completion plays no chime and no speech in the
