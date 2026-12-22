@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 from agent.i18n import t
+from agent.interrupt_control import clear_late_soft_interrupt
 from agent.session_activity import format_iteration_progress
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
 from contextlib import nullcontext, suppress
@@ -1104,10 +1105,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         log()
         agent.interrupt(pending_text)
         _interrupt_detected.set()
-        # Abort streaming TTS on barge-in.
-        # See #60671.
-        # See #60671.
-        # See #60671.
+        # Abort streaming TTS on barge-in (#60671).
         # Finalize the streaming-TTS consumer (#60671). finish() is called from the outer event-loop thread
         # (not the executor worker) so early returns from run_sync are also finalised.  wait_complete()
         # drains queued audio; on timeout the consumer is aborted unconditionally — if audio was audible,
@@ -1575,6 +1573,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
             self._requeue_at_depth_cap(session_key, source, pending_event, pending)
             return turn_ctx.result_holder[0] or {"final_response": response, "messages": history}
+        clear_late_soft_interrupt(turn_ctx.agent_holder[0])  # this follow-up's own, if it came after the turn
 
         # Interrupted: discard the response ("Operation interrupted." is noise).
         if not result.get("interrupted"):

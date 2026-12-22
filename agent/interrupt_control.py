@@ -75,6 +75,21 @@ def settle_turn_end_steer(agent) -> TurnEndSettlement:
     return TurnEndSettlement(leftover, user_stop)
 
 
+def clear_late_soft_interrupt(agent) -> bool:
+    """Before a queued follow-up runs on the agent that just finished a turn: clear a soft interrupt
+    still pending on it. A message that arrives after the turn's loop ended (the reply still playing)
+    interrupts the idle agent, and the turn end that would have cleared the flag already ran; the
+    follow-up is that message, so the flag would stop it before it starts ("Stopped before this turn
+    started"). A Stop (hard) is kept. True when one was cleared."""
+    hard = getattr(agent, "_hard_interrupt_requested", None)
+    if agent is None or not getattr(agent, "_interrupt_requested", False) or (
+            callable(getattr(hard, "is_set", None)) and hard.is_set()):
+        return False
+    agent.clear_interrupt()
+    logger.info("Cleared an interrupt that arrived after the turn ended; the follow-up it queued runs now")
+    return True
+
+
 def interrupt_skip_wording(agent) -> str:
     """Reason a tool call was skipped/cancelled, in words safe for tool output.
 
