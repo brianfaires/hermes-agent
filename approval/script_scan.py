@@ -19,11 +19,13 @@ never stops a command. Callers import this module lazily: ``cron`` imports the a
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import time
 from collections.abc import Iterator
@@ -39,7 +41,7 @@ from approval.floors import _command_matches_permanent_allowlist
 from approval.gate import FILE_DELETE_ADVICE, _is_permanently_approved, unattended_denial
 from cron.lifecycle_guard import (
     _executable_name, _executed_command_index, _heredoc_write_targets, _read_referenced_script_checked,
-    _resolve_lenient, _resolved_or_nothing, _shlex_tokens, _split_segments,
+    _resolve_lenient, _resolved_or_nothing, _split_segments,
 )
 from hermes_constants import apply_subprocess_home_env, get_hermes_home
 
@@ -179,7 +181,7 @@ def _command_env() -> dict[str, str]:
 def _logical_lines(text: str) -> Iterator[tuple[str, list[str]]]:
     """``(line, substitutions)`` per shell line: comments dropped, continued lines joined, newlines in
     quotes kept. *substitutions* holds the commands inside ``"$(...)"`` and backticks, which the
-    tokenizer sees as one word."""
+    tokenizer sees as one word; the line names each by an unset variable, its output being unknown."""
     line: list[str] = []
     substitutions: list[str] = []
     quote, index = "", 0
@@ -206,13 +208,17 @@ def _logical_lines(text: str) -> Iterator[tuple[str, list[str]]]:
         elif quote != "'" and (char == "`" or (quote and text.startswith("$(", index))):
             end = text.find("`", index + 1) if char == "`" else _closing_paren(text, index + 2)
             if end != -1:
+                line.append(_placeholder(len(substitutions)))
                 substitutions.append(text[index + (1 if char == "`" else 2):end])
-                line.append("$_")  # its output is unknown here
                 index = end + 1
                 continue
         line.append(char)
         index += 1
     yield "".join(line), substitutions
+
+
+def _placeholder(number: int) -> str:
+    return f"${{__hermes_substitution_{number}}}"
 
 
 def _closing_paren(text: str, start: int) -> int:
@@ -224,13 +230,25 @@ def _closing_paren(text: str, start: int) -> int:
     return -1
 
 
+def _tokens(line: str) -> list[str] | None:
+    """Shell tokens of a line whose comments are gone, so ``#`` is an ordinary character (``$#``).
+    None when its quotes do not balance."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
 class _Walk:
     """Finds the scripts one command runs, following its ``cd`` and plain variable assignments."""
 
     def __init__(self, cwd: str) -> None:
         self.cwd: str | None = cwd
         self.variables = _command_env()
-        self.variables.pop("_", None)  # `$_` stands for unknown output, see _logical_lines
+        self.substitutions: list[str] = []  # of the line being walked
         # Files this command's heredocs write before running them: their text, and whether the old text stays.
         self.written: dict[Path, tuple[str, bool]] = {}
 
@@ -244,19 +262,17 @@ class _Walk:
             end = stop
         visible.append(command[end:])
         for line, substitutions in _logical_lines("".join(visible)):
-            for inner in substitutions:
-                if depth < _MAX_NESTING:
-                    yield from self._child().scripts(inner, depth + 1)
-            try:
-                tokens = _shlex_tokens(line, ";&|()<>")
-            except ValueError:
-                continue
-            opens_heredoc = "<<" in tokens or "<<-" in tokens
-            body = None
-            if opens_heredoc and heredocs:
-                unit, body = heredocs.pop(0)
-                self._note_written(unit, body)
-            yield from self._line(tokens, body, depth)
+            self.substitutions = substitutions
+            tokens = _tokens(line)
+            # A quote misread in `_logical_lines` must not hide the lines after it.
+            for words in [tokens] if tokens is not None else map(_tokens, line.split("\n")):
+                if words is None:
+                    continue
+                body = None
+                if ("<<" in words or "<<-" in words) and heredocs:
+                    unit, body = heredocs.pop(0)
+                    self._note_written(unit, body)
+                yield from self._line(words, body, depth)
 
     def _note_written(self, unit: str, body: str) -> None:
         appends = _APPEND_RE.search(unit) is not None
@@ -269,8 +285,8 @@ class _Walk:
 
     def _child(self) -> _Walk:
         """A subshell: it starts from this state, and its ``cd`` and assignments end with it."""
-        child = _Walk("")
-        child.cwd, child.variables, child.written = self.cwd, dict(self.variables), self.written
+        child = copy.copy(self)
+        child.variables = dict(self.variables)
         return child
 
     def _line(self, tokens: list[str], body: str | None, depth: int) -> Iterator[Script]:
@@ -286,6 +302,10 @@ class _Walk:
                         self.cwd = outer.pop()
                 piped = previous if segment[0] in ("|", "|&") else None
                 continue
+            joined = " ".join(segment)
+            for number, inner in enumerate(self.substitutions):
+                if _placeholder(number) in joined and depth < _MAX_NESTING:
+                    yield from self._child().scripts(inner, depth + 1)
             words, stdin, has_heredoc = _strip_redirects(segment)
             while words and words[0] in _SHELL_KEYWORDS:
                 words = words[1:]
@@ -303,6 +323,8 @@ class _Walk:
                 value = self._expand(match[2]) if match else None
                 if match and value is not None:
                     self.variables[match[1]] = value
+                elif match:
+                    self.variables.pop(match[1], None)
             return
         index = _executed_command_index(words)
         if index is None:
@@ -367,6 +389,8 @@ class _Walk:
                     yield from self._file(word, "file")
 
     def _inline(self, text: str, kind: str, spec: _Interpreter, depth: int) -> Iterator[Script]:
+        for number, inner in enumerate(self.substitutions):
+            text = text.replace(_placeholder(number), f"$({inner})")
         yield Script(kind, text=text)
         if spec.is_shell and depth < _MAX_NESTING:
             yield from self._child().scripts(text, depth + 1)

@@ -111,6 +111,12 @@ def test_attended_session_is_not_scanned(monkeypatch, tmp_path):
     'out="$(bash clean.sh)"',
     "out=`bash clean.sh`",
     "git commit -m \"$(cat <<'EOF'\nmessage\nEOF\n)\"\nbash <<'EOF'\nrm -rf /data/old\nEOF",
+    "echo $# ${x#y}; bash clean.sh",
+    "curl -s http://h/p#frag; bash clean.sh",
+    'cd sub && out="$(bash ../clean.sh)"',
+    'S=clean.sh; out="$(bash $S)"',
+    'bash -c "echo $(date); bash clean.sh"',
+    "echo $'don\\'t'\nbash clean.sh",
     "cat >> clean.sh <<'EOF'\necho done\nEOF\nbash clean.sh",
 ])
 def test_ways_to_run_a_script_are_followed(unattended, tmp_path, command):
