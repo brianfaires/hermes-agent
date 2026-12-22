@@ -82,7 +82,7 @@ class Mixer:
 MODULE = SimpleNamespace(decode_to_pcm=lambda path: pcm_seconds(float(path)), BYTES_PER_MS=192, StreamSpeechChild=Child)
 
 
-def call(speakers=False, barge_in=True, announcements=True):
+def call(speakers=False, barge_in=True, announcements=True, streamed=True):
     from plugins.platforms.discord import adapter as adapter_mod
     from plugins.platforms.discord.voice.progress_lines import VoiceProgressLines
     from plugins.platforms.discord.voice.receiver import VoiceReceiver
@@ -100,6 +100,7 @@ def call(speakers=False, barge_in=True, announcements=True):
     adapter.is_in_voice_channel = lambda gid: gid in adapter._voice_mixers
     adapter.voice_mic_guard.join(GID, {"voice_barge_in": barge_in})  # what joining reads from config
     adapter.voice_announcer.join(GID, announcements)
+    adapter.voice_streamed_speech.join(GID, {"voice_streamed_speech": streamed})
     if speakers:
         assert adapter.set_voice_speaker_mode(GID, True)
     return adapter, receiver, mixer

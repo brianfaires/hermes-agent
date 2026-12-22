@@ -22,6 +22,7 @@ logger = logging.getLogger("gateway.streaming_tts_consumer")
 
 _ABORT = object()
 _DONE = object()
+_SEGMENT = object()  # the text paused (a tool call): ``end_streaming_tts_segment``
 
 
 class _HandleDeclined(Exception):
@@ -74,12 +75,16 @@ class StreamingTTSConsumer:
                 logger.debug("streaming TTS on_delta error", exc_info=True)
 
     def on_delta(self, text: Optional[str]) -> None:
-        """Receive text, or flush a ``None`` segment boundary without ending audio. Non-blocking."""
+        """Receive text, or flush a ``None`` segment boundary without ending audio (the adapter's
+        ``end_streaming_tts_segment`` runs once the segment's audio is written). Non-blocking."""
         if self._aborted or not self.active or self._finished:
             return
         clauses = self._chunker.flush() if text is None else self._chunker.feed(text)
         self._enqueue_clauses(clauses, "streaming TTS queue full, dropping clause",
                               log_errors=True)
+        if text is None:
+            with contextlib.suppress(queue.Full):  # a lost boundary only joins two segments
+                self._queue.put_nowait(_SEGMENT)
 
     def finish(self) -> None:
         """Signal end-of-text: flush the chunker tail, then enqueue ``_DONE`` after all flushed
@@ -107,6 +112,8 @@ class StreamingTTSConsumer:
             return not mark_dropped
         self._dropped = self._dropped or mark_dropped
         return False
+
+    audio_format = property(lambda self: self._audio_format)  # the PCM format the adapter is offered
 
     def start(self) -> asyncio.Task:
         """Create (once) and return the async drain task on the gateway loop."""
@@ -151,6 +158,12 @@ class StreamingTTSConsumer:
                     continue
                 if item is _ABORT or item is _DONE or self._aborted:
                     break
+                if item is _SEGMENT:
+                    # Optional: an adapter written before the hook (duck-typed) streams one segment.
+                    end_segment = getattr(self._adapter, "end_streaming_tts_segment", None)
+                    if self._handle is not None and end_segment is not None:
+                        await end_segment(self._handle)
+                    continue
                 if not isinstance(item, str):
                     continue
                 try:

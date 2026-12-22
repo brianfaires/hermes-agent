@@ -404,6 +404,7 @@ discord:
     finished_ms: 700              # ...once it reads as a finished sentence
     unclear_ms: 1500              # ...when it can't tell (the only wait without voice.streaming_stt)
     unfinished_ms: 5000           # ...when it trails off ("and", "um", a comma)
+  voice_streamed_speech: true                     # Speak the reply while the model writes it (see below)
   allow_mentions:                 # What the bot is allowed to ping (safe defaults)
     everyone: false               # @everyone / @here pings (default: false)
     roles: false                  # @role pings (default: false)
@@ -964,6 +965,19 @@ one at a time in the order they finished. You can talk over one to stop it, as w
 the call ends first, results still waiting post as text only, at once, and a reply finished after
 the call ended never arrives as an audio file. Set `voice_announcements: false` to speak each result
 the moment it arrives, as before. Read when the bot joins a call.
+
+### Speaking while the model writes
+
+With the mixer on and a streaming TTS provider configured (ElevenLabs, for example), a reply to
+voice input starts playing as soon as the model has written its first sentence, instead of after the
+whole reply. Commentary the model writes before running a tool is spoken the same way, once (no
+separate progress line), and the answer after the tool is a new utterance, so a long tool call
+leaves the call quiet in between. You can talk over the streamed speech to stop it, as with any
+reply; the rest of that reply is then not spoken, and its text still posts. If synthesis still
+needs more than about ten seconds once the model finishes, the rest is cut and the text posts in full.
+Spoken summaries (`/voice summary on`), calls without the mixer and calls with Grok Voice keep the
+whole-reply path. Set `voice_streamed_speech: false` to synthesize each reply once the model
+finishes, as before. Read when the bot joins a call.
 
 
 ### Voice Channel Listening

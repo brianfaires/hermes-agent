@@ -1567,6 +1567,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # unfinished_ms while it trails off ("and", "um", a comma), else unclear_ms; without it every
         # utterance waits unclear_ms.
         "voice_endpoint": {"finished_ms": 700, "unclear_ms": 1500, "unfinished_ms": 5000},
+        # Speak a reply to voice input while the model is still writing it (needs voice_fx and a
+        # streaming TTS provider); false synthesizes the whole reply once the model finishes.
+        "voice_streamed_speech": True,
         # Voice-channel software mixer (plugins/platforms/discord/voice_mixer.py): ambient
         # "thinking" bed, verbal acks and TTS OVERLAP (ambient ducked) vs stop-and-swap.
         "voice_fx": {

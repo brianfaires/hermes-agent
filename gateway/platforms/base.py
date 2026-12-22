@@ -2933,14 +2933,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Play auto-TTS audio; override for invisible playback (Web UI). Default: send_voice."""
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
 
-    # ── Streaming TTS contract: voice adapters accept PCM chunks while the LLM generates.
-    # Defaults report "unsupported" (whole-file fallback).
-
-    # ------------------------------------------------------------------ Streaming TTS adapter contract
-    # (#60671) ------------------------------------------------------------------ Voice-capable adapters
-    # (LiveKit, Discord voice, …) override these to accept PCM audio chunks while the LLM is still
-    # generating. The default implementations report "unsupported" so existing adapters are
-    # source-compatible and keep the whole-file auto-TTS fallback.
+    # ── Streaming TTS adapter contract (#60671): voice-capable adapters (LiveKit, Discord voice, …)
+    # override these to accept PCM audio chunks while the LLM is still generating. The defaults
+    # report "unsupported", so other adapters keep the whole-file auto-TTS fallback.
     def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
         """Return True when this adapter can accept streaming PCM for *chat_id*."""
         return False
@@ -2954,6 +2949,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def write_streaming_tts(self, handle: StreamingTTSHandle, chunk: bytes) -> None:
         """Write one PCM chunk to the adapter's outbound audio track."""
+
+    async def end_streaming_tts_segment(self, handle: StreamingTTSHandle) -> None:
+        """The text paused (a tool call): audio written so far is one piece; more may follow."""
 
     async def finish_streaming_tts(self, handle: StreamingTTSHandle, *, interrupted: bool = False) -> None:
         """Signal normal end of the audio stream."""

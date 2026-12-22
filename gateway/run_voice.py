@@ -576,7 +576,8 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
             )
             if _stts_consumer.active:
                 streaming_tts_consumer_holder[0] = _stts_consumer
-                _stts_consumer.start()
+                with reply_speaker_scope(_stts_adapter, source):  # its task keeps whom the speech answers
+                    _stts_consumer.start()
         except Exception as _stts_err:
             logger.debug("Could not set up streaming TTS consumer: %s", _stts_err)
 

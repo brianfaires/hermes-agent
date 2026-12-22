@@ -8,7 +8,8 @@ the order they were written, never over other speech or a person talking, and ar
 reply starts, the call changes or the turn ends. The text still goes to the chat as before; only the
 audio is new. Each line's outcome (heard, cut off, dropped, text only) goes to the adapter's
 ``record_voice_delivery`` (the Discord plugin's delivery ledger) so the model learns what the call
-actually heard.
+actually heard. A turn whose reply the call speaks while the model writes it (streaming TTS) speaks
+its commentary through that stream instead, so no line repeats it.
 """
 
 import asyncio
@@ -149,9 +150,23 @@ def speak_interim_commentary(turn: Any, text: str) -> None:
     if (getattr(turn._ctx, "_voice_ack_guild", None) or [None])[0] is None or not str(text or "").strip():
         return
     try:
+        if streamed_speech_speaks(turn):
+            turn._ctx._voice_ack_fired[0] = True  # the spoken commentary stands in for the ack too
+            return
         schedule_progress_line(turn, text)
     except Exception:
         logging.getLogger("gateway.run").debug("voice progress line failed", exc_info=True)  # the runner's logger
+
+
+def streamed_speech_speaks(turn: Any) -> bool:
+    """True when the turn's streaming TTS speaks its text in the call as it is written: the
+    commentary flows through that stream (``run_turn_runner``'s interim callback feeds it)."""
+    ctx = turn._ctx
+    stts = (getattr(ctx, "streaming_tts_consumer_holder", None) or [None])[0]
+    if stts is None or not stts.active:
+        return False
+    adapter = turn._runner._delivery_adapter_for(ctx.source)
+    return bool(adapter is not None and adapter.supports_streaming_tts(ctx.source.chat_id, stts.audio_format))
 
 
 def schedule_progress_line(turn: Any, text: str) -> None:

@@ -17,7 +17,7 @@ import tempfile
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional
 
 from agent.i18n import t
-from gateway.platforms.base import SendResult
+from gateway.platforms.base import AudioFormat, SendResult, StreamingTTSHandle
 from hermes_cli.config import read_raw_config
 from plugins.platforms.discord.voice import delivery as voice_delivery
 from plugins.platforms.discord.voice.ack_audio import AckAudio, AckPcm
@@ -26,6 +26,7 @@ from plugins.platforms.discord.voice.call_trace import DiscordCallTraceMixin
 from plugins.platforms.discord.voice.heard_cue import DiscordHeardCueMixin
 from plugins.platforms.discord.voice.mic_guard import MicGuard
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
+from plugins.platforms.discord.voice.streaming_sink import StreamedSpeech
 from plugins.platforms.discord.voice_acknowledgements import call_phrases, select_phrase
 
 
@@ -87,6 +88,32 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         return announcer if announcer is not None else self.__dict__.setdefault(
             "_voice_announcer", VoiceAnnouncer(self, self._mixer_module))
 
+    @property
+    def voice_streamed_speech(self) -> StreamedSpeech:
+        """Replies spoken while the model writes them (``voice/streaming_sink.py``), created on first use."""
+        sink = self.__dict__.get("_voice_streamed_speech")
+        return sink if sink is not None else self.__dict__.setdefault("_voice_streamed_speech", StreamedSpeech(self))
+
+    # The gateway's streaming-TTS contract (``gateway/platforms/base.py``), spoken in the chat's call.
+    def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
+        return self.voice_streamed_speech.supports(chat_id, audio_format)
+
+    async def begin_streaming_tts(self, chat_id: str, audio_format: AudioFormat,
+                                  metadata: Optional[dict[str, Any]] = None) -> Optional[StreamingTTSHandle]:
+        return await self.voice_streamed_speech.begin(chat_id, audio_format)
+
+    async def write_streaming_tts(self, handle: Any, chunk: bytes) -> None:
+        await self.voice_streamed_speech.write(handle, chunk)
+
+    async def end_streaming_tts_segment(self, handle: Any) -> None:
+        self.voice_streamed_speech.end_segment(handle)
+
+    async def finish_streaming_tts(self, handle: Any, *, interrupted: bool = False) -> None:
+        self.voice_streamed_speech.finish(handle)
+
+    async def abort_streaming_tts(self, handle: Any, error: Optional[str] = None) -> None:
+        self.voice_streamed_speech.abort(handle)
+
     async def announce_in_voice(self, guild_id: int, audio_paths: list[str]) -> bool:
         """Speak a background result at the call's next pause (``voice/announcer.py``); False when
         this call plays such results at once."""
@@ -126,6 +153,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         async with self._owner_scope():
             discord_cfg = await asyncio.to_thread(_discord_config)
         self.voice_mic_guard.join(guild_id, discord_cfg)
+        self.voice_streamed_speech.join(guild_id, discord_cfg)
         self.voice_announcer.join(guild_id, discord_cfg.get("voice_announcements", True) is not False)
         if discord_cfg.get("voice_ack_cache", True) is not False and self.voice_mixer_active(guild_id):
             fx = getattr(self, "_voice_fx_cfg", None) or {}
@@ -136,6 +164,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         self.voice_progress_lines.forget(guild_id)
         voice_delivery.ledger_for(self).clear(guild_id)
         self.voice_mic_guard.forget(guild_id)
+        self.voice_streamed_speech.forget(guild_id)
         self.voice_ack_audio.forget(guild_id)
         self.voice_announcer.forget(guild_id)
 
@@ -224,6 +253,8 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         # The tool-call ack never layers over a progress line, which already said what is happening.
         if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
             return skip("a progress line is playing")
+        if event == "tool_call" and self.voice_streamed_speech.speaking(guild_id):
+            return skip("the reply is being spoken as it is written")
         binding = self._voice_text_channels.get(guild_id)
         try:
             pcm, why_not = await self.voice_ack_audio.pcm(guild_id, phrase)
