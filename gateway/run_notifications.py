@@ -162,8 +162,7 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
         metadata["notification_category"] = "diagnostic"
     if session_key.startswith("agent:"):
         metadata["gateway_session_key"] = session_key
-    parent_session_id = str(evt.get("parent_session_id") or "").strip()
-    if parent_session_id:
+    if parent_session_id := str(evt.get("parent_session_id") or "").strip():
         metadata["gateway_session_id"] = parent_session_id
     if evt.get('_automation_identities'):
         metadata['automation_identities'] = evt['_automation_identities']
@@ -176,14 +175,15 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
             metadata["completion_wakes_parent"] = True
         if completion_resumes_parent(evt) and "notification_category" not in metadata:
             metadata["completion_resumes_parent"] = True
-    proven_session_id = str(evt.get("proven_session_id") or "").strip()
-    if proven_session_id:
+    if proven_session_id := str(evt.get("proven_session_id") or "").strip():
         metadata["gateway_proven_session_id"] = proven_session_id
-    requester_user_id = str(evt.get("user_id") or "").strip()
-    if requester_user_id:
+    if requester_user_id := str(evt.get("user_id") or "").strip():
         metadata["requester_user_id"] = requester_user_id
     if completion_ids := evt.get("completion_ids"):
         metadata["gateway_completion_ids"] = list(completion_ids)
+    from agent.completion_notices.rendering import delegation_stopped_on_request
+    if len(evt.get("completion_ids") or ()) <= 1 and delegation_stopped_on_request(evt):
+        metadata["completion_stopped"] = True  # nothing new to say: a live call keeps it quiet (voice_call.py)
     return metadata
 
 

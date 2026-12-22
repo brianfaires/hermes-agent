@@ -284,6 +284,14 @@ class GatewayVoiceCallMixin:
         del superseded[session_key]
         return self._hmwa_failed_turn_notice(agent_result) == FAILED_TURN_NOTICE
 
+    def _stopped_work_reply_in_call(self, event: MessageEvent) -> bool:
+        """True for the turn on background work that was stopped on request (``completion_stopped``)
+        while its chat's call is live: the stop's own reply already told the call and the chat, so
+        this one plays nothing (no chime) and posts only if it carries an attachment. Its text stays
+        in the session for the model."""
+        return bool(event.internal and (event.metadata or {}).get("completion_stopped")
+                    and self._voice_ack_guild_for(event.source) is not None)
+
     def _voice_reply_started(self, source: SessionSource) -> None:
         """A reply to *source*'s speaker started playing in the call: their request is answered."""
         self._split_voice_requests().answered((self._session_key_for_source(source), source.user_id))

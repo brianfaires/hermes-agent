@@ -631,7 +631,7 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
         — UNLESS streaming consumed the response (already_sent): then the runner must do it."""
         if not response or response.startswith("Error:"):
             return False
-        if not self._reply_will_be_spoken(event.source, event.message_type):
+        if not self._reply_will_be_spoken(event.source, event.message_type) or self._stopped_work_reply_in_call(event):
             return False
         is_voice_input = event.message_type == MessageType.VOICE
         # Dedup: agent already called the TTS tool in THIS turn (from the last user message on).

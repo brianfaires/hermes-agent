@@ -176,6 +176,18 @@ def delegation_wakes_parent(evt: dict) -> bool:
         for r in results)
 
 
+def delegation_stopped_on_request(evt: dict) -> bool:
+    """True for an async delegation's final result whose every child was stopped on request (the
+    parent's ``delegate_task`` ``stop``, a user's Stop), not by the stall monitor: nothing finished
+    that the parent has not already been told about when it asked for the stop."""
+    if evt.get("type") != "async_delegation" or evt.get("task_failure_notice") \
+            or evt.get("stalled_after_quiet_seconds") is not None:
+        return False
+    raw = evt.get("results")
+    results = [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
+    return all(r.get("status") in _STOPPED for r in results or [evt])
+
+
 def completion_resumes_parent(evt: dict) -> bool:
     """True for a result the parent asked to hear about and carries on from: an async delegation's
     final result (not the early per-task notice, not a manual cron run's finished text) or a background

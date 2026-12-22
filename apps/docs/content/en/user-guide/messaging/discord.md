@@ -982,6 +982,11 @@ the call ends first, results still waiting post as text only, at once, and a rep
 the call ended never arrives as an audio file. Set `voice_announcements: false` to speak each result
 the moment it arrives, as before. Read when the bot joins a call.
 
+Background work you asked the bot to stop says nothing more: when every task in it was stopped on
+request (not by the stall monitor), the reply to its completion plays no chime and no speech in the
+call, and posts to the chat only if it carries an attachment. The bot already said it stopped the
+work; the completion stays in the conversation for the model.
+
 ### Speaking while the model writes
 
 With the mixer on and a streaming TTS provider configured (ElevenLabs, for example), a reply to

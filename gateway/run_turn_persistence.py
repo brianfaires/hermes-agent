@@ -840,6 +840,10 @@ class GatewayTurnPersistenceMixin:
             logger.info("Voice turn cancelled by its speaker's next utterance before replying; no notice "
                         "(session %s)", session_entry.session_id)
             response = ""
+        elif self._stopped_work_reply_in_call(event) and "MEDIA:" not in (response or ""):  # ty: ignore[missing-attribute]
+            logger.info("Reply on background work stopped on request stays out of the call and the chat "
+                        "(session %s)", session_entry.session_id)
+            response = ""
 
         adapter = self._delivery_adapter_for(source)
         # Realtime supervisor consult: hand the result back to the voice model (it speaks its
