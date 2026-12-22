@@ -4,10 +4,13 @@ A call hears no "end of turn" from the platform, only that audio stopped arrivin
 an utterance after a stretch of silence. :class:`EndpointWaits` holds the three configured stretches
 (``discord.voice_endpoint``, milliseconds), one per :class:`Utterance` class that :func:`classify`
 reads off the live transcript: ``finished_ms`` for a finished sentence, a question or a command,
-``unfinished_ms`` for one that trails off ("and", "um", "the", a comma, a dash, "..."),
-``unclear_ms`` otherwise.
+``unfinished_ms`` for one that trails off ("and", "um", "the", a comma, a dash, "...") or whose
+last sentence is only a lead-in ("Oh, and one other thing.", "Actually, no.", "Hold on."),
+``unclear_ms`` otherwise. An utterance that talked over the bot never gets the finished wait:
+people who cut in pause to think, so it waits at least ``unclear_ms``.
 Without a live transcript the call cannot tell which, so every utterance waits ``unclear_ms``.
-The rule is the desktop Voice Chat's (``apps/desktop/src/lib/voice-endpointing.ts``).
+The trailing-word rule is the desktop Voice Chat's (``apps/desktop/src/lib/voice-endpointing.ts``);
+lead-ins and cut-ins are calls' own.
 """
 
 from __future__ import annotations
@@ -42,6 +45,18 @@ OPENING_WORDS = frozenset({
     "was", "what", "when", "where", "which", "who", "why", "will", "would",
 })
 
+# A last sentence made only of a lead-in announces what comes next ("Oh, and one other thing."):
+# optional connectives from LEAD_IN_PRELUDE, then one of LEAD_INS. Only the whole last sentence
+# counts, so "I need one more thing." or "The answer is actually no." stay finished.
+LEAD_IN_PRELUDE = frozenset({"ah", "also", "and", "actually", "but", "er", "erm", "hey", "oh", "ok", "okay",
+                             "so", "uh", "um", "wait", "well"})
+LEAD_INS = frozenset({
+    ("actually",), ("actually", "no"), ("also",), ("and",), ("another", "thing"), ("hang", "on"),
+    ("hold", "on"), ("one", "more", "thing"), ("one", "other", "thing"), ("quick", "question"), ("so",),
+    ("wait",),
+})
+
+_SENTENCE_BREAK = re.compile(r"[.!?\u3002\uff01\uff1f]+(?=\s|$)")
 _SENTENCE_END = re.compile(r"[.!?\u3002\uff01\uff1f][\"'\u201d\u2019)\]]*$")
 # A comma, dash or ellipsis (one character or typed dots) at the very end: more is coming.
 _TRAILING_CONTINUATION = re.compile(r"(?:[,;:\-\u2013\u2014\u2026]|\.\.)$")
@@ -53,14 +68,25 @@ def _words(text: str) -> list[str]:
     return [w for w in _WORD_SPLIT.split(_POSSESSIVE.sub("", text.lower())) if w]
 
 
+def _ends_in_lead_in(text: str) -> bool:
+    sentences = [words for part in _SENTENCE_BREAK.split(text) if (words := tuple(_words(part)))]
+    last = sentences[-1] if sentences else ()
+    for start, word in enumerate(last):
+        if last[start:] in LEAD_INS:
+            return True
+        if word not in LEAD_IN_PRELUDE:
+            return False
+    return False
+
+
 def classify(transcript: str) -> Utterance:
-    """How a live transcript ends. A trailing word or continuation mark wins over sentence
-    punctuation: "I went to the." still trails off."""
+    """How a live transcript ends. A trailing word, continuation mark or lead-in wins over
+    sentence punctuation: "I went to the." still trails off."""
     text = transcript.strip()
     spoken = _words(text)
     if not spoken:
         return Utterance.UNCLEAR
-    if _TRAILING_CONTINUATION.search(text) or spoken[-1] in TRAILING_WORDS:
+    if _TRAILING_CONTINUATION.search(text) or spoken[-1] in TRAILING_WORDS or _ends_in_lead_in(text):
         return Utterance.UNFINISHED
     if _SENTENCE_END.search(text) or spoken[0] in OPENING_WORDS:
         return Utterance.FINISHED
@@ -104,8 +130,12 @@ class ListenPolicy:
     waits: EndpointWaits
     open_stream: Optional[Callable[[], Awaitable[Any]]] = None
 
-    def wait_for(self, transcript: Optional[str]) -> tuple[Utterance, float]:
+    def wait_for(self, transcript: Optional[str], *, cut_in: bool = False) -> tuple[Utterance, float]:
         """The class of an utterance whose live transcript so far is *transcript* (``None``: no
-        live transcript) and the silence in seconds that ends it."""
+        live transcript) and the silence in seconds that ends it. ``cut_in``: the utterance talked
+        over the bot, so it waits at least the unclear wait."""
         kind = Utterance.UNCLEAR if transcript is None else classify(transcript)
-        return kind, self.waits.wait_ms(kind) / 1000
+        wait_ms = self.waits.wait_ms(kind)
+        if cut_in and kind is Utterance.FINISHED:
+            wait_ms = max(wait_ms, self.waits.unclear_ms)
+        return kind, wait_ms / 1000

@@ -11,7 +11,8 @@ guard does depends on the call, as configured when the bot joined it:
   and its :attr:`SpeechHold.stopped` is set, so the speaker reports the cut), or returns to full
   volume after a backchannel, whose audio (only the backchannelling speakers') is dropped so it
   never becomes a turn. Speech that stops
-  the bot keeps buffering and ends as a normal turn.
+  the bot keeps buffering and ends as a normal turn, with at least the unclear end-of-utterance wait
+  (``live_listen.note_cut_in``): people who cut in pause to think.
 - **Speaker mode** (``/voice speakers on`` for the current call), barge-in off, or no mixer: the
   receiver is paused while the bot talks, so the call's speakers never feed the bot's own voice back
   as a new turn.
@@ -27,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Optional
 
 from gateway.call_policy.barge_in import BargeInAction, BargeInDetector, BargeInThresholds
+from plugins.platforms.discord.voice.live_listen import note_cut_in
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +170,7 @@ class MicGuard:
                                 guild_id)
                     if call.episode is episode:
                         call.episode = None  # speech after this starts a fresh episode
+                    note_cut_in(self._adapter, guild_id, episode.run_sources)
                     for hold in list(episode.holds):
                         hold.stopped = True
                         hold.stop()

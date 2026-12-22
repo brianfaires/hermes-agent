@@ -17,7 +17,9 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.config import Platform
-from tests.gateway.discord_voice_call_fakes import CHAT, GID, MODULE, SPEAKER, call as _call, talk as _talk
+from tests.gateway.discord_voice_call_fakes import (
+    BYTES_PER_SECOND, CHAT, GID, MODULE, SPEAKER, call as _call, talk as _talk,
+)
 from tests.waiting import async_wait_until
 
 async def _reply(adapter, mixer, seconds):
@@ -138,3 +140,58 @@ def test_voice_speakers_command_sets_speaker_mode_for_the_bound_call():
     runner._voice_ack_guild_for = lambda source: None  # no call bound to this chat
     assert runner._voice_speakers_command(event, ["on"]) == "Not in a voice channel."
     assert calls == [(GID, True), (GID, False)]
+
+
+class _LiveSession:
+    """A live STT session that has heard ``heard`` (no network)."""
+
+    def __init__(self, heard):
+        self.heard = heard
+
+    def set_input_rate(self, rate):
+        pass
+
+    def partial_transcript(self):
+        return self.heard
+
+    def push_audio(self, pcm):
+        pass
+
+    def cancel(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_words_that_cut_in_get_at_least_the_unclear_wait_before_they_end():
+    """Live call, 2026-12-21: someone who talks over the bot pauses to think, and a finished-sounding
+    "That's wrong." taken after 0.7 s left them cut off in turn."""
+    from unittest.mock import AsyncMock
+
+    from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
+    from plugins.platforms.discord.voice.live_listen import CallListening
+
+    adapter, receiver, mixer = _call()
+
+    async def open_stream():
+        return _LiveSession("That's wrong.")
+
+    adapter._voice_listen_policy = AsyncMock(return_value=ListenPolicy(EndpointWaits(), open_stream))
+    listening = CallListening(adapter, GID, receiver)
+    await listening.tick()  # the call starts: live transcription on
+    reply = asyncio.ensure_future(_reply(adapter, mixer, 20.0))
+    await async_wait_until(lambda: mixer.speech_active, what="reply playing")
+    receiver.map_ssrc(7, int(SPEAKER))
+    frame, end = b"\x00" * (BYTES_PER_SECOND // 50), time.monotonic() + 1.2
+    while time.monotonic() < end:  # they talk over it, heard by the live session as they go
+        with receiver._lock:
+            receiver._buffers[7].extend(frame)
+            receiver._last_packet_time[7] = time.monotonic()
+        receiver.pcm_tap(7, frame)
+        await listening.tick()
+        await asyncio.sleep(0.02)  # health: allow HX013 -- Discord's packet cadence is what is simulated
+    assert await asyncio.wait_for(reply, 5) is True
+    assert "CUT OFF" in adapter.take_voice_delivery_notice(GID, CHAT, SPEAKER)
+    receiver._last_packet_time[7] = time.monotonic() - 0.8
+    assert receiver.check_silence() == []  # past the 0.7 s finished wait: still theirs
+    receiver._last_packet_time[7] = time.monotonic() - 1.6
+    assert [user for user, _pcm in receiver.check_silence()] == [int(SPEAKER)]  # the 1.5 s unclear wait

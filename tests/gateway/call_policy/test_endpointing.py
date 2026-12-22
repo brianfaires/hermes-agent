@@ -6,7 +6,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from gateway.call_policy.endpointing import TRAILING_WORDS, EndpointWaits, Utterance, classify
+from gateway.call_policy.endpointing import TRAILING_WORDS, EndpointWaits, ListenPolicy, Utterance, classify
 
 FINISHED, UNCLEAR, UNFINISHED = Utterance.FINISHED, Utterance.UNCLEAR, Utterance.UNFINISHED
 
@@ -27,6 +27,21 @@ FINISHED, UNCLEAR, UNFINISHED = Utterance.FINISHED, Utterance.UNCLEAR, Utterance
     ("the server in the basement", UNCLEAR),
     ("", UNCLEAR),                             # no transcript yet
     ("   ", UNCLEAR),
+    # A lead-in announces more (live call, 2026-12-21: both were taken at the 0.7 s wait).
+    ("Oh, and one other thing.", UNFINISHED),
+    ("Actually, no.", UNFINISHED),
+    ("That's done. Oh, and one more thing.", UNFINISHED),
+    ("Another thing.", UNFINISHED),
+    ("quick question", UNFINISHED),
+    ("Okay, wait.", UNFINISHED),
+    ("Hold on.", UNFINISHED),
+    ("Also.", UNFINISHED),
+    # ...but only a whole last sentence of one: these are finished thoughts.
+    ("I need one more thing.", FINISHED),
+    ("The answer is actually no.", FINISHED),
+    ("Tell him to wait.", FINISHED),
+    ("No.", FINISHED),
+    ("Okay.", FINISHED),
 ])
 def test_classify(transcript, expected):
     assert classify(transcript) is expected
@@ -44,3 +59,11 @@ def test_each_class_waits_its_configured_time():
     assert [waits.wait_ms(classify(text)) for text in ("Is it done?", "the server", "and then")] \
         == [600, 2000, 4000]
     assert EndpointWaits.from_config({"finished_ms": "soon", "unclear_ms": -1}) == EndpointWaits()
+
+
+def test_an_utterance_that_cut_in_never_gets_the_finished_wait():
+    policy = ListenPolicy(EndpointWaits())
+    assert policy.wait_for("That's wrong.") == (FINISHED, 0.7)
+    assert policy.wait_for("That's wrong.", cut_in=True) == (FINISHED, 1.5)
+    assert policy.wait_for("and then", cut_in=True) == (UNFINISHED, 5.0)  # never shortened
+    assert policy.wait_for(None, cut_in=True) == (UNCLEAR, 1.5)

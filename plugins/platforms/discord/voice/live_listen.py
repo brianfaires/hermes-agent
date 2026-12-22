@@ -12,7 +12,8 @@ receiver's decoded audio without consuming it (the receiver's buffers still answ
 speaking?" and still hold the clip): once an allowed speaker has talked for a moment it opens a live
 session from the policy and feeds it that speaker's audio, one channel at 48 kHz that the session
 downsamples to 16 kHz, and the silence too, since Discord sends nothing while someone is quiet. The receiver asks the listener how
-long to wait for each speaker; the policy answers from the class of the latest live transcript. When
+long to wait for each speaker; the policy answers from the class of the latest live transcript (an
+utterance that talked over the bot, :func:`note_cut_in`, never gets the finished wait). When
 the utterance ends its session is finalized and the transcript takes the usual path. An utterance
 whose session never opened, failed, or heard nothing has its retained clip uploaded instead.
 """
@@ -57,6 +58,7 @@ class _Stream:
         self.fed_at = 0.0
         self.kind: Any = None  # the class and wait the receiver last asked about
         self.wait = 0.0
+        self.cut_in = False  # this utterance talked over the bot and stopped it
 
     def transcript(self) -> Optional[str]:
         """The live transcript so far; None while this utterance has no live session."""
@@ -176,10 +178,17 @@ class CallListening:
         with self._lock:
             stream = self._streams.get(ssrc)
         transcript = stream.transcript() if stream is not None and not stream.failed else None
-        kind, seconds = self._policy.wait_for(transcript)
+        kind, seconds = self._policy.wait_for(transcript, cut_in=stream is not None and stream.cut_in)
         if stream is not None:
             stream.kind, stream.wait = kind, seconds
         return seconds
+
+    def cut_in(self, ssrcs) -> None:
+        """These speakers' utterances in progress just talked over the bot and stopped it."""
+        with self._lock:
+            for ssrc in ssrcs:
+                if (stream := self._streams.get(ssrc)) is not None:
+                    stream.cut_in = True
 
     def ended(self, ssrc: int, user_id: int) -> None:
         with self._lock:
@@ -216,6 +225,13 @@ class CallListening:
         calls = self._adapter.__dict__.get("_voice_listening") or {}
         if calls.get(self._guild_id) is self:
             calls.pop(self._guild_id)
+
+
+def note_cut_in(adapter: Any, guild_id: int, ssrcs) -> None:
+    """Barge-in stopped the bot: the utterances of ``ssrcs`` in progress cut in (``mic_guard``)."""
+    listening = (adapter.__dict__.get("_voice_listening") or {}).get(guild_id)
+    if listening is not None:
+        listening.cut_in(ssrcs)
 
 
 async def _finalize(guild_id: int, stream: _Stream) -> Optional[dict]:
@@ -265,4 +281,4 @@ async def transcribe(adapter: Any, guild_id: int, user_id: int, pcm_data: bytes)
     return await _upload(adapter, pcm_data)
 
 
-__all__ = ["CallListening", "transcribe"]
+__all__ = ["CallListening", "note_cut_in", "transcribe"]
