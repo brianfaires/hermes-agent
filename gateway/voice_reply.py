@@ -10,7 +10,7 @@ import os
 import time
 from typing import Any, Callable, Optional
 
-from gateway.call_policy import note_tts_chars
+from gateway.call_policy import SpokenReply, note_tts_chars, spoken_line
 from gateway.platforms.base_auto_tts import _profile_scope, _synthesize, report_voice_reply
 from gateway.voice_summary import armed_final_summary, summary_replaces_auto_tts
 
@@ -177,13 +177,25 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
                 task.add_done_callback(_discard_clip_files)
 
 
+def _spoken_form(event, generation: Optional[int], response: Any, text_content: str) -> str:
+    """What the call hears for a reply: a :class:`SpokenReply`'s own spoken form; for the reply to a
+    spoken slash command that no agent turn wrote (``generation`` is None: the command answered
+    itself), its one short line; otherwise the whole reply."""
+    if isinstance(response, SpokenReply):
+        return response.spoken
+    if generation is None and event.get_command():
+        return spoken_line(text_content) or text_content
+    return text_content
+
+
 async def speak_reply(adapter, event, session_key: str, generation: Optional[int], response: Any,
                       extracted, metadata: dict, record_delivery: Callable) -> tuple[bool, bool]:
     """Synthesize and play a voice-input reply before its text, for every reply sender: the adapter
     task (``_process_message_background``) and ``session_ingress.deliver_response`` (busy follow-ups,
     recovered replies sent by ``deliver_settled``, relay consumer replies). The runner skips its own
     voice reply for voice input on the premise that this runs, so a sender without it leaves the
-    reply silent. A reply whose spoken summary will run speaks only that summary, after its text.
+    reply silent. A reply whose spoken summary will run speaks only that summary, after its text; a
+    command's reply speaks its short form (:func:`_spoken_form`) and posts in full.
     ``(synthesized, caption_delivered)``; generated files are removed afterwards."""
     text_content = extracted.text_content
     paths, requested_path = [], None
@@ -191,12 +203,13 @@ async def speak_reply(adapter, event, session_key: str, generation: Optional[int
     if adapter._wants_auto_tts(event, session_key, generation, text_content, extracted.media_files) \
             and not await voice_ack_played(response) \
             and not summary_replaces_auto_tts(runner, armed_final_summary(runner, event, session_key)):
+        said = _spoken_form(event, generation, response, text_content)
         with reply_speaker_scope(adapter, event.source):
-            spoken = await speak_streamed(adapter, event, text_content, record_delivery)
+            spoken = await speak_streamed(adapter, event, said, record_delivery)
         if spoken is not None:
             return spoken, False
-        paths, requested_path = await adapter._synthesize_auto_tts(text_content, event.source)
-        note_tts_chars(adapter, event.source.chat_id, len(text_content or "") if paths else 0)
+        paths, requested_path = await adapter._synthesize_auto_tts(said, event.source)
+        note_tts_chars(adapter, event.source.chat_id, len(said or "") if paths else 0)
     caption_delivered = False
     for index, path in enumerate(paths):
         try:

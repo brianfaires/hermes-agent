@@ -20,6 +20,7 @@ import pytest
 
 from gateway import voice_progress
 from gateway.config import Platform, PlatformConfig
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from plugins.platforms.discord.voice import delivery as voice_delivery
 from plugins.platforms.discord.voice.delivery import (
@@ -534,8 +535,8 @@ class TestReplySpeaker:
             _synthesize_auto_tts=lambda text, source: asyncio.sleep(0, result=(["/nonexistent.mp3"], None)),
             voice_reply_speaker=lambda source: voice_delivery.reply_speaker(source.user_id),
         )
-        event = SimpleNamespace(source=SessionSource(platform=Platform.DISCORD, chat_id="555", chat_type="group",
-                                                     user_id="42"))
+        event = MessageEvent(text="how are you", message_type=MessageType.VOICE, source=SessionSource(
+            platform=Platform.DISCORD, chat_id="555", chat_type="group", user_id="42"))
         extracted = SimpleNamespace(text_content="Hello there.", media_files=[])
         async def not_streamed(*_a):
             assert voice_delivery.current_reply_speaker() == "42"

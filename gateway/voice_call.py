@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from agent.i18n import t
-from gateway.call_policy import start_call_trace
+from gateway.call_policy import SpokenReply, start_call_trace
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
 from gateway.call_policy.split_requests import SplitRequests
 from gateway.config import Platform
@@ -265,8 +265,9 @@ class GatewayVoiceCallMixin:
         self._split_voice_requests().answered((self._session_key_for_source(source), source.user_id))
 
     async def _voice_repeat_last_reply(self, event: MessageEvent) -> str:
-        """``/voice repeat``: the session's last assistant reply, returned as this command's reply,
-        so a spoken request hears it again through the normal auto-TTS path with no model call."""
+        """``/voice repeat``: the session's last assistant reply, returned as this command's reply and
+        spoken in full, so a spoken request hears it again through the normal auto-TTS path with no
+        model call."""
         session_entry = await self.async_session_store.get_or_create_session(event.source)
         try:
             history = await self.async_session_store.load_transcript(session_entry.session_id)
@@ -276,5 +277,5 @@ class GatewayVoiceCallMixin:
             # display_kind rows are display-only notices, not something the agent said.
             if message.get("role") == "assistant" and not message.get("display_kind"):
                 if text := _message_text(message.get("content")):
-                    return text
+                    return SpokenReply(text, text)
         return t("gateway.voice.repeat_none")

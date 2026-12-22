@@ -15,8 +15,11 @@ Modules:
 - ``trace_wiring``: the gateway's side of a call's trace: made at join, handed to the adapter, fed
   the gateway's own marks, closed with the session cost at leave.
 - ``split_requests``: a request said in two breaths runs as one (:class:`SplitRequests`).
+- ``command_replies``: a spoken command's reply is heard as one short line (:func:`spoken_line`)
+  unless it names its own spoken form (:class:`SpokenReply`).
 """
 
+from gateway.call_policy.command_replies import SpokenReply, spoken_line
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy, Utterance, classify
 from gateway.call_policy.split_requests import SplitRequests
 from gateway.call_policy.trace import TURN_MARKS, CallTrace
@@ -34,11 +37,13 @@ __all__ = [
     "EndpointWaits",
     "ListenPolicy",
     "SplitRequests",
+    "SpokenReply",
     "Utterance",
     "call_trace_for",
     "classify",
     "mark_call",
     "note_tts_chars",
     "note_turn_start",
+    "spoken_line",
     "start_call_trace",
 ]
