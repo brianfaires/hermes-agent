@@ -404,6 +404,7 @@ discord:
   voice_ack_cache: true                           # Synthesize acknowledgements once per call (see below)
   voice_announcements: true                       # Background results wait for a pause in the call (see below)
   voice_announcement_offers: true                 # Mid-conversation, a result is offered in one line (see below)
+  voice_task_check_ins: true                      # One spoken check-in for a long background task (see below)
   voice_endpoint:                 # Silence (ms) that ends a spoken utterance in a voice channel
     finished_ms: 700              # ...once it reads as a finished sentence
     unclear_ms: 1500              # ...when it can't tell (the only wait without voice.streaming_stt)
@@ -993,6 +994,12 @@ than read: the bot says one short line ("Separately, your LED rundown is ready. 
 on the game?") and posts the full result to the chat; say yes and it tells you. A result arriving in
 a quiet call is read in full, as before. Set `voice_announcement_offers: false` to read every result
 in full. Read when the bot joins a call.
+
+Background work the bot started from the call's chat gets one short spoken check-in once it has run
+for a minute ("Still working on that in the background."; one line for several due at once). It waits
+for at least three seconds of quiet, plays no chime, and is dropped if the work finishes first. Set
+`voice_task_check_ins: false` to keep the call silent until the result arrives. Read when the bot
+joins a call.
 
 Background work you asked the bot to stop says nothing more: when every task in it was stopped on
 request (not by the stall monitor), the reply to its completion plays no chime and no speech in the

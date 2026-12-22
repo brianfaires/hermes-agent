@@ -13,6 +13,8 @@ Modules:
 - ``announcements``: results that arrive mid-call wait, in order, for a pause before they are spoken;
   a request nobody has answered yet is not a pause (:class:`CallRequests`), and in an active
   conversation a result is offered in one line (:func:`offer_line`).
+- ``task_check_ins``: one short spoken check-in for a background task still running a minute in
+  (:class:`TaskCheckIns`).
 - ``trace``: the per-call timing and spend record (one log line per spoken turn, one per call).
 - ``trace_wiring``: the gateway's side of a call's trace: made at join, handed to the adapter, fed
   the gateway's own marks, closed with the session cost at leave.
@@ -27,6 +29,7 @@ from gateway.call_policy.announcements import offer_line
 from gateway.call_policy.command_replies import SpokenReply, spoken_line
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy, Utterance, classify
 from gateway.call_policy.split_requests import SplitRequests
+from gateway.call_policy.task_check_ins import TaskCheckIns, check_in_line
 from gateway.call_policy.trace import TURN_MARKS, CallTrace
 from gateway.call_policy.trace_wiring import (
     call_trace_for,
@@ -43,8 +46,10 @@ __all__ = [
     "ListenPolicy",
     "SplitRequests",
     "SpokenReply",
+    "TaskCheckIns",
     "Utterance",
     "call_trace_for",
+    "check_in_line",
     "classify",
     "mark_call",
     "note_tts_chars",

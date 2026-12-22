@@ -1575,6 +1575,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # line ("Separately, your rundown is ready. Want it now?"), its full text posted to the chat;
         # false reads every result in full.
         "voice_announcement_offers": True,
+        # A background task still running a minute into a call gets one short spoken check-in
+        # ("Still working on that in the background.") at a pause; false keeps the call silent about it.
+        "voice_task_check_ins": True,
         # Voice-channel end of utterance: milliseconds of silence after someone stops talking before
         # the bot takes what they said. With live transcription (voice.streaming_stt) the wait follows
         # how the live transcript ends: finished_ms for a finished sentence, a question or a command,

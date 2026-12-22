@@ -288,6 +288,7 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
         if hasattr(adapter, "_voice_sources"):
             adapter._voice_sources[guild_id] = event.source.to_dict()
         start_call_trace(self, adapter, guild_id, event.source)
+        self._start_voice_task_check_ins(adapter, guild_id, event.source)
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "all")
         play_voice_event_ack(self, event.source, self._voice_join_event(event.source, "join"))

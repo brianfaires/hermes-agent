@@ -133,6 +133,19 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         """A background result arriving now is offered in one spoken line rather than read in full."""
         return self.voice_announcer.offers_results(guild_id)
 
+    async def voice_task_check_in(self, guild_id: int, phrase: str, still_wanted: Callable[[], bool]) -> bool:
+        """Say ``phrase`` about background work still running, at the call's next longer pause
+        (``voice/announcer.py``). False when this call speaks no check-ins or the phrase could not
+        be synthesized."""
+        if not self.voice_announcer.checks_in(guild_id):
+            return False  # switched off for this call: nothing synthesized
+        async with self._owner_scope():
+            pcm, why_not = await self.voice_ack_audio.pcm(guild_id, phrase)
+        if pcm is None:
+            self._voice_log.info("Voice task check-in skipped (guild=%d): %s", guild_id, why_not)
+            return False
+        return self.voice_announcer.check_in(guild_id, pcm, still_wanted)
+
     async def yield_voice_to_reply(self, guild_id: int) -> None:
         """A reply is about to play in the call: progress lines and announcements make way."""
         await self.voice_progress_lines.yield_to_reply(guild_id)
@@ -169,7 +182,8 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         self.voice_mic_guard.join(guild_id, discord_cfg)
         self.voice_streamed_speech.join(guild_id, discord_cfg)
         self.voice_announcer.join(guild_id, discord_cfg.get("voice_announcements", True) is not False,
-                                  offers=discord_cfg.get("voice_announcement_offers", True) is not False)
+                                  offers=discord_cfg.get("voice_announcement_offers", True) is not False,
+                                  check_ins=discord_cfg.get("voice_task_check_ins", True) is not False)
         if discord_cfg.get("voice_ack_cache", True) is not False and self.voice_mixer_active(guild_id):
             fx = getattr(self, "_voice_fx_cfg", None) or {}
             self.voice_ack_audio.join(guild_id, call_phrases(fx, _default_ack_phrases()), self._owner_scope)

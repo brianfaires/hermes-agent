@@ -15,6 +15,10 @@ A request the call took and no reply has answered yet holds results too (``CallR
 adapter reports each utterance taken (:meth:`VoiceAnnouncer.heard`), the gateway each one it got a
 transcript for (:meth:`VoiceAnnouncer.taken`), and the delivery ledger each reply that ended
 (:meth:`VoiceAnnouncer.answered`); a streamed reply still being written counts as the bot speaking.
+
+A background task's one check-in ("Still working on that in the background.",
+``gateway/call_policy/task_check_ins.py``) queues the same way (:meth:`VoiceAnnouncer.check_in`),
+with no chime and a longer quiet, and is dropped if its task finished before it could play.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from gateway.call_policy.announcements import AnnouncementQueue, CallRequests
+from gateway.call_policy.task_check_ins import CHECK_IN_QUIET_SECONDS
 from plugins.platforms.discord.voice.delivery import REPLY, record_spoken
 from plugins.platforms.discord.voice.streamed_reply import TALKED_OVER, MixerSpeech
 
@@ -44,12 +49,15 @@ class _Result:
     pcm: bytes
     speaker: Optional[str]
     started: asyncio.Future  # True once it plays; False when it never will (the call ended)
+    cue: bool = True
+    still_wanted: Optional[Callable[[], bool]] = None  # asked as it is about to play
 
 
 @dataclass
 class _CallAnnouncements:
     queue: AnnouncementQueue[_Result]
     offers: bool
+    check_ins: bool = True
     requests: CallRequests = field(default_factory=CallRequests)
     task: Optional[asyncio.Task] = None
     playing: Optional[MixerSpeech] = None
@@ -92,12 +100,31 @@ class VoiceAnnouncer:
         self._adapter, self._voice_mixer = adapter, voice_mixer
         self._calls: dict[int, _CallAnnouncements] = {}
 
-    def join(self, guild_id: int, enabled: bool, offers: bool = True) -> None:
-        """The bot joined a call: hold results for its pauses (``discord.voice_announcements``) and
-        offer them while the conversation is active (``discord.voice_announcement_offers``)."""
+    def join(self, guild_id: int, enabled: bool, offers: bool = True, check_ins: bool = True) -> None:
+        """The bot joined a call: hold results for its pauses (``discord.voice_announcements``),
+        offer them while the conversation is active (``discord.voice_announcement_offers``) and
+        speak long tasks' check-ins (``discord.voice_task_check_ins``)."""
         self.forget(guild_id)
         if enabled:
-            self._calls[guild_id] = _CallAnnouncements(AnnouncementQueue(), offers)
+            self._calls[guild_id] = _CallAnnouncements(AnnouncementQueue(), offers, check_ins)
+
+    def checks_in(self, guild_id: int) -> bool:
+        """True when this call speaks background tasks' check-ins."""
+        call = self._calls.get(guild_id)
+        return call is not None and call.check_ins and self._adapter._voice_mixers.get(guild_id) is not None
+
+    def check_in(self, guild_id: int, pcm: bytes, still_wanted: Callable[[], bool]) -> bool:
+        """Queue a task's check-in for a longer pause, with no chime; it is dropped if
+        ``still_wanted()`` is false when its turn comes. False when this call speaks none."""
+        call = self._calls.get(guild_id)
+        if call is None or not self.checks_in(guild_id):
+            return False
+        started = asyncio.get_running_loop().create_future()
+        call.queue.add(_Result(pcm, None, started, cue=False, still_wanted=still_wanted), CHECK_IN_QUIET_SECONDS)
+        logger.info("Voice task check-in waiting for a pause in the call (guild=%d)", guild_id)
+        if call.task is None or call.task.done():
+            call.task = asyncio.ensure_future(self._run(guild_id, call))
+        return True
 
     def heard(self, guild_id: int) -> None:
         """The call took an utterance: results wait while it is transcribed."""
@@ -183,13 +210,17 @@ class VoiceAnnouncer:
             if result is None:
                 await asyncio.sleep(TICK_SECONDS)
                 continue
+            if result.still_wanted is not None and not result.still_wanted():
+                result.started.set_result(False)  # its task finished meanwhile: nothing to say
+                continue
             await self._play(guild_id, call, mixer, result)
 
     async def _play(self, guild_id: int, call: _CallAnnouncements, mixer: Any, result: _Result) -> None:
         adapter = self._adapter
         speech: Optional[MixerSpeech] = None
         async with adapter.voice_mic_guard.bot_speaking(guild_id, lambda: speech is not None and speech.abort()) as hold:
-            speech = MixerSpeech.open(self._voice_mixer(), mixer, adapter._lead_silence_bytes() + cue_pcm() + result.pcm,
+            cue = cue_pcm() if result.cue else b""
+            speech = MixerSpeech.open(self._voice_mixer(), mixer, adapter._lead_silence_bytes() + cue + result.pcm,
                                       gain=float(adapter._voice_fx_cfg.get("speech_gain", 1.0)), name="announcement")
             if speech is None:
                 if not result.started.done():

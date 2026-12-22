@@ -76,14 +76,15 @@ def offer_line(text: str) -> str:
 class AnnouncementQueue(Generic[T]):
     def __init__(self, quiet_seconds: float = QUIET_SECONDS):
         self.quiet_seconds = quiet_seconds
-        self._waiting: deque[T] = deque()
+        self._waiting: deque[tuple[T, float]] = deque()
         self._quiet_since: Optional[float] = None
 
     def __len__(self) -> int:
         return len(self._waiting)
 
-    def add(self, item: T) -> None:
-        self._waiting.append(item)
+    def add(self, item: T, quiet_seconds: Optional[float] = None) -> None:
+        """Queue ``item``; it waits for ``quiet_seconds`` of quiet (default: the queue's)."""
+        self._waiting.append((item, self.quiet_seconds if quiet_seconds is None else quiet_seconds))
 
     def next_ready(self, now: float, *, bot_speaking: bool, someone_talking: bool,
                    awaiting_reply: bool = False) -> Optional[T]:
@@ -95,13 +96,13 @@ class AnnouncementQueue(Generic[T]):
             return None
         if self._quiet_since is None:
             self._quiet_since = now
-        if not self._waiting or round(now - self._quiet_since, 6) < self.quiet_seconds:
+        if not self._waiting or round(now - self._quiet_since, 6) < self._waiting[0][1]:
             return None
         self._quiet_since = None
-        return self._waiting.popleft()
+        return self._waiting.popleft()[0]
 
     def drain(self) -> list[T]:
         """Everything still waiting, oldest first; the queue is left empty."""
-        items = list(self._waiting)
+        items = [item for item, _quiet in self._waiting]
         self._waiting.clear()
         return items

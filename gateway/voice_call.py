@@ -11,15 +11,16 @@ import logging
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Callable
 
 from agent.i18n import t
 from agent.turn_failure_copy import FAILED_TURN_NOTICE
-from gateway.call_policy import SpokenReply, start_call_trace
+from gateway.call_policy import SpokenReply, TaskCheckIns, check_in_line, start_call_trace
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
 from gateway.call_policy.split_requests import SplitRequests
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.session import SessionSource
+from gateway.session import SessionSource, parse_session_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.slash_commands_status import history_unreadable
 
@@ -38,6 +39,7 @@ _OFFER_NOTE = (
 _JOIN_ACK_PUBLISH_WAIT_SECONDS = 180.0
 
 _event_ack_tasks: set[asyncio.Task] = set()
+_CHECK_IN_POLL_SECONDS = 5.0
 _captured_event_acks: ContextVar[list | None] = ContextVar("captured_voice_event_acks", default=None)
 _transcript_echo_tasks: set[asyncio.Task] = set()
 
@@ -48,6 +50,32 @@ async def _send_transcript_echo(channel, text: str) -> None:
         await channel.send(text)
     except Exception:  # the turn already started; a lost echo only costs the channel its transcript line
         logger.debug("voice transcript echo failed", exc_info=True)
+
+
+def _running_tasks_for_chat(chat_id: str, profile: object) -> dict[str, float]:
+    """Background delegations still running for the call's text channel, by id -> start time."""
+    from agent.subagents.background import list_async_delegations
+    running = {}
+    for record in list_async_delegations():
+        origin = parse_session_key(str(record.get("session_key") or "")) or {}
+        if (record.get("status") == "running" and origin.get("platform") == Platform.DISCORD.value
+                and origin.get("chat_id") == chat_id and origin.get("profile") == profile):
+            running[str(record["delegation_id"])] = float(record.get("dispatched_at") or 0.0)
+    return running
+
+
+async def _task_check_in_loop(adapter, guild_id: int, chat_id: str, profile: object) -> None:
+    """While the call stays bound to ``chat_id``: each background task started from that chat gets
+    one spoken check-in once it has run a minute (``call_policy.task_check_ins``)."""
+    check_ins = TaskCheckIns()
+
+    def any_running(ids: frozenset) -> Callable[[], bool]:
+        return lambda: bool(ids & _running_tasks_for_chat(chat_id, profile).keys())
+
+    while adapter.is_in_voice_channel(guild_id) and str(adapter._voice_text_channels.get(guild_id)) == chat_id:
+        if due := frozenset(check_ins.due(_running_tasks_for_chat(chat_id, profile), time.time())):
+            await adapter.voice_task_check_in(guild_id, check_in_line(len(due)), any_running(due))
+        await asyncio.sleep(_CHECK_IN_POLL_SECONDS)
 
 
 def _track_echo(task: asyncio.Task) -> None:
@@ -155,6 +183,7 @@ class GatewayVoiceCallMixin:
                                 origin.chat_id, guild_id)
         self._wire_voice_session(adapter, origin)
         start_call_trace(self, adapter, guild_id, origin)
+        self._start_voice_task_check_ins(adapter, guild_id, origin)
         self._apply_voice_mode(adapter, self._voice_key_for_source(origin), origin.chat_id, "all")
         return await self._speak_voice_join_ack(origin, guild_id, event)
 
@@ -314,6 +343,19 @@ class GatewayVoiceCallMixin:
             return []
         event._voice_offer = True
         return [_OFFER_NOTE]
+
+    def _start_voice_task_check_ins(self, adapter, guild_id: int, source: SessionSource) -> None:
+        """The call in ``guild_id`` just joined for ``source``'s chat: watch its background tasks
+        for their one check-in each (``discord.voice_task_check_ins``, read by the adapter at join).
+        A rejoin replaces the previous watch."""
+        if not callable(getattr(adapter, "voice_task_check_in", None)):
+            return
+        profile = (parse_session_key(self._session_key_for_source(source)) or {}).get("profile")
+        watches = self.__dict__.setdefault("_voice_task_check_in_watches", {})
+        if (previous := watches.pop((id(adapter), guild_id), None)) is not None:
+            previous.cancel()
+        watches[(id(adapter), guild_id)] = asyncio.get_running_loop().create_task(
+            _task_check_in_loop(adapter, guild_id, str(source.chat_id), profile))
 
     def _voice_reply_started(self, source: SessionSource) -> None:
         """A reply to *source*'s speaker started playing in the call: their request is answered."""
