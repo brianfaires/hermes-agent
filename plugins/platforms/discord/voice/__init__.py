@@ -6,6 +6,7 @@ Discord has not sent SPEAKING for it: the per-packet roster decision and how it 
 ``streamed_reply`` (a call reply spoken clip by clip as it synthesizes, on one mixer speech stream);
 ``progress_lines`` (the queue that speaks a turn's short mid-turn commentary in the call);
 ``idle_nudges`` (spoken check-ins in a silent call before the inactivity timer leaves it);
+``live_listen`` (how a call listens: the end-of-utterance wait from the gateway's listening policy);
 ``delivery`` (the ledger of what the call actually heard of each spoken item, read by the next
 model request).
 """

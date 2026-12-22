@@ -1561,6 +1561,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A finished background task's spoken result waits for a pause in the call (the bot silent,
         # nobody talking), then plays after a short chime; false speaks it the moment it arrives.
         "voice_announcements": True,
+        # Voice-channel end of utterance: milliseconds of silence after someone stops talking before
+        # the bot takes what they said. finished_ms / unfinished_ms apply once live transcription
+        # tells a finished sentence from one trailing off; until then every utterance waits unclear_ms.
+        "voice_endpoint": {"finished_ms": 700, "unclear_ms": 1500, "unfinished_ms": 5000},
         # Voice-channel software mixer (plugins/platforms/discord/voice_mixer.py): ambient
         # "thinking" bed, verbal acks and TTS OVERLAP (ambient ducked) vs stop-and-swap.
         "voice_fx": {

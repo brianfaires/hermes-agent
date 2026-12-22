@@ -1,6 +1,7 @@
 """Fork-owned half of a gateway voice call: spoken event acknowledgements, plugin-join adoption, the
-STT profile scope, the transcript echo, ``/voice repeat`` and ``/voice speakers``. ``gateway/run_voice.py`` composes
-:class:`GatewayVoiceCallMixin`; ``gateway.run`` internals are imported inside bodies (import cycle)."""
+STT profile scope, the call's listening policy, the transcript echo, ``/voice repeat`` and
+``/voice speakers``. ``gateway/run_voice.py`` composes :class:`GatewayVoiceCallMixin`; ``gateway.run``
+internals are imported inside bodies (import cycle)."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from contextvars import ContextVar
 
 from agent.i18n import t
 from gateway.call_policy import start_call_trace
+from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
@@ -209,6 +211,14 @@ class GatewayVoiceCallMixin:
         if guild_id is None or not callable(set_mode) or not set_mode(guild_id, choice == ["on"]):
             return t("gateway.voice.channel_not_joined")
         return t("gateway.voice.speakers_on" if choice == ["on"] else "gateway.voice.speakers_off")
+    async def _voice_listen_policy(self, adapter) -> ListenPolicy:
+        """How a call on *adapter* listens (``discord.voice_endpoint``), read when the call starts in
+        its owner profile's scope, the one its STT already runs under."""
+        from hermes_cli.config import load_config_readonly
+        async with self._voice_capture_scope(adapter):
+            discord = (await asyncio.to_thread(load_config_readonly)).get("discord")
+        return ListenPolicy(EndpointWaits.from_config(
+            discord.get("voice_endpoint") if isinstance(discord, dict) else None))
 
     async def _voice_repeat_last_reply(self, event: MessageEvent) -> str:
         """``/voice repeat``: the session's last assistant reply, returned as this command's reply,

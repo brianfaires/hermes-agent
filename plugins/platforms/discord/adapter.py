@@ -293,7 +293,7 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
-from plugins.platforms.discord.voice import delivery as voice_delivery
+from plugins.platforms.discord.voice import delivery as voice_delivery, live_listen
 from plugins.platforms.discord.voice.idle_nudges import DEFAULT_CYCLES as VOICE_IDLE_CYCLES, wait_out_silence
 from plugins.platforms.discord.voice.progress_lines import VoiceProgressLines
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
@@ -3294,10 +3294,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     async def _voice_listen_loop(self, guild_id: int):
         """Periodically check for completed utterances and process them."""
-        receiver = self._voice_receivers.get(guild_id)
-        if not receiver:
+        if not (receiver := self._voice_receivers.get(guild_id)):
             return
-        last_keepalive = time.monotonic()
+        listening, last_keepalive = live_listen.CallListening(self, guild_id, receiver), time.monotonic()
         try:
             while receiver._running:
                 calls = getattr(self, "_voice_live_calls", None)
@@ -3323,7 +3322,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if rt is not None:
                     self.voice_call_transport.feed(guild_id, receiver)
                     continue
-
+                await listening.tick()
                 completed = receiver.check_silence()
                 # Each utterance keeps the binding it was collected under, not one set during an earlier STT.
                 captured_for = self._voice_text_channels.get(guild_id)

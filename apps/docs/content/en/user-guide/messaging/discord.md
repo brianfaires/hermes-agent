@@ -400,6 +400,10 @@ discord:
   voice_barge_in_duck_gain: 0.3                   # The bot's voice level while ducked (0.0-1.0)
   voice_ack_cache: true                           # Synthesize acknowledgements once per call (see below)
   voice_announcements: true                       # Background results wait for a pause in the call (see below)
+  voice_endpoint:                 # Silence (ms) that ends a spoken utterance in a voice channel
+    finished_ms: 700              # ...once it reads as a finished sentence
+    unclear_ms: 1500              # ...when it can't tell (the only wait without live transcription)
+    unfinished_ms: 5000           # ...when it trails off ("and", "um", a comma)
   allow_mentions:                 # What the bot is allowed to ping (safe defaults)
     everyone: false               # @everyone / @here pings (default: false)
     roles: false                  # @role pings (default: false)
@@ -961,6 +965,20 @@ the call ends first, results still waiting post as text only, at once, and a rep
 the call ended never arrives as an audio file. Set `voice_announcements: false` to speak each result
 the moment it arrives, as before. Read when the bot joins a call.
 
+
+### Voice Channel Listening
+
+In a voice channel the bot takes what you said once you have been quiet for a moment. How long it waits is `discord.voice_endpoint`, in milliseconds:
+
+```yaml
+discord:
+  voice_endpoint:
+    finished_ms: 700      # you finished a sentence or asked a question
+    unclear_ms: 1500      # the bot can't tell
+    unfinished_ms: 5000   # you trailed off mid-thought ("and", "um", "the", a comma)
+```
+
+Without live transcription every utterance waits `unclear_ms`, so raise it if the bot answers while you are still thinking. The settings are read when the bot joins a call; rejoin after changing them.
 
 ## Forum Channels
 

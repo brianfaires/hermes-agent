@@ -87,11 +87,12 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
 
     def _bind_voice_input_callback(self, adapter) -> None:
         """Route voice transcripts back through the adapter that captured them, and give its
-        receive path the profile scope its STT runs under."""
+        receive path the profile scope its STT runs under and the policy its calls listen with."""
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = functools.partial(
                 self._handle_voice_channel_input, adapter=adapter)
             adapter._voice_stt_scope = functools.partial(self._voice_capture_scope, adapter)
+            adapter._voice_listen_policy = functools.partial(self._voice_listen_policy, adapter)
         # Grok Voice calls: the adapter offers its side (audio, roster, text channel) as a
         # transport; the session owner lives here in core. Bound once, so a re-bind keeps the calls.
         transport = getattr(adapter, "voice_call_transport", None)
