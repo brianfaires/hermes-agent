@@ -995,7 +995,7 @@ Once upstream is healthy, `/platforms resume <name>` clears the breaker and re-a
 
 When the gateway restarts or shuts down, it sends a one-shot "restarting" / "shutting down" notice, and a "back online" notice when it starts again. One gateway can serve several profiles, but the notices go only to:
 
-- the **Telegram home channel of the profile that initiated the stop**: the profile whose chat sent `/restart`, or the one `hermes gateway restart` ran as (`--initiator` overrides it). When the initiator is unknown (the service manager, a host reboot) the launch profile's Telegram home is used;
+- the **Telegram home channel of the profile that initiated the stop**: the profile whose chat sent `/restart`, or the one `hermes gateway restart` ran as (`--initiator` overrides it). When the initiator is unknown (the service manager, a host reboot), the launch profile's Telegram home is told only if no active chat below was, so a person mid-conversation gets one notice, not two;
 - **every chat where a person took a turn in the last 20 minutes**, on any served profile and platform. Messages from bots, internal events (kanban pings, background-process notices) and webhooks don't count.
 
 Other home channels and idle chats get nothing, and a crash sends nothing at all. The chat that sent `/restart` gets its own acknowledgement and a "restarted successfully" reply instead. Each platform can still opt out with the `gateway_restart_notification` flag (read from the launch profile's `config.yaml` for active chats and the "back online" notice, from the initiating profile's for its home channel), which defaults to `true`:

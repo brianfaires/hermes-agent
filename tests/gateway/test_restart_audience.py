@@ -2,8 +2,8 @@
 
 A host restart used to post "restarting"/"online" into every served profile's home channel on every
 platform. The audience is now (``gateway/restart_audience.py``): the initiating profile's Telegram
-home (the launch profile's when the initiator is unknown) plus every chat with a human turn in the last
-20 minutes. Bot authors, internal events and stale chats get nothing; the next boot says "back online"
+home plus every chat with a human turn in the last 20 minutes. An unknown initiator (supervisor, host
+stop) has no home of its own: the launch profile's Telegram home is told only when no active chat was. Bot authors, internal events and stale chats get nothing; the next boot says "back online"
 to exactly the chats the stop told.
 """
 
@@ -102,6 +102,32 @@ async def test_unknown_initiator_falls_back_to_the_launch_telegram_home(host):
     await runner._notify_active_sessions_of_shutdown()
 
     assert _sends(bots) == [("default", "telegram", "launch-tg")]
+
+
+@pytest.mark.asyncio
+async def test_unknown_initiator_tells_active_chats_and_skips_the_launch_telegram_home(host):
+    """systemd or a host stop names nobody: the person mid-conversation gets one notice, and the launch
+    profile's Telegram stays quiet; the next boot owes "back online" to that chat alone."""
+    runner, bots = host
+    runner._note_human_turn(_person("coder-thread"))
+
+    await runner._notify_active_sessions_of_shutdown()
+
+    assert _sends(bots) == [("coder", "discord", "coder-thread")]
+    fields = runner._restart_marker_fields()
+    assert fields["initiator"] is None
+    assert [t["chat_id"] for t in fields["targets"]] == ["coder-thread"]
+
+
+@pytest.mark.asyncio
+async def test_known_launch_initiator_still_tells_its_telegram_beside_active_chats(host, tmp_path):
+    runner, bots = host
+    runner._note_human_turn(_person("coder-thread"))
+    restart_audience.record_restart_initiator("default", tmp_path)
+
+    await runner._notify_active_sessions_of_shutdown()
+
+    assert _sends(bots) == [("coder", "discord", "coder-thread"), ("default", "telegram", "launch-tg")]
 
 
 @pytest.mark.asyncio

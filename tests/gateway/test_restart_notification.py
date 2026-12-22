@@ -340,6 +340,8 @@ async def test_shutdown_home_channel_broadcast_carries_interim_marker():
         name="Ops Home",
     )
     adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="m"))
+    # A known initiator: an unknown one leaves its home quiet while an active chat was told.
+    runner._resolve_restart_initiator = lambda restart_source: "default"
 
     await runner._notify_active_sessions_of_shutdown()
 
