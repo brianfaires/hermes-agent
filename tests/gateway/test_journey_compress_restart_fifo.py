@@ -49,8 +49,10 @@ class CompactingModel(BaseHTTPRequestHandler):
             self.server.blocked.set()
             self.server.release.wait(60)
         # Only the pressure turns are large: the followers must not trigger a second compaction.
+        # PRESSURE_3 stays ~1,350 tokens under threshold_tokens and PRESSURE_4 ~1,700 over, so a longer temp
+        # path in the system prompt cannot compact a turn early, with PRESSURE_1 still in the kept tail.
         reply = 'SUMMARY_RETAINED_FACTS' if body.get('model') == 'summary' else (
-            'ACK_' + str(text)[:40] + (' ' + 'historical detail ' * 700 if str(text).startswith('PRESSURE_') else ''))
+            'ACK_' + str(text)[:40] + (' ' + 'historical detail ' * 600 if str(text).startswith('PRESSURE_') else ''))
         message = {'role': 'assistant', 'content': reply}
         payload = json.dumps({'id': 'local', 'model': body.get('model'), 'choices': [
             {'index': 0, 'message': message, 'finish_reason': 'stop'}],
