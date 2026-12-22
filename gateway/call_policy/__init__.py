@@ -7,15 +7,16 @@ Modules:
 
 - ``barge_in``: when someone talking over the bot ducks the bot's speech, stops it, or is only a
   backchannel ("mm-hmm") that leaves it playing.
-- ``endpointing``: when a speaker's utterance has ended: the configured waits
-  (``discord.voice_endpoint``) and the :class:`ListenPolicy` a call listens with.
+- ``endpointing``: when a speaker's utterance has ended: how its live transcript ends
+  (:func:`classify`), the configured wait for each class (``discord.voice_endpoint``) and the
+  :class:`ListenPolicy` a call listens with.
 - ``announcements``: results that arrive mid-call wait, in order, for a pause before they are spoken.
 - ``trace``: the per-call timing and spend record (one log line per spoken turn, one per call).
 - ``trace_wiring``: the gateway's side of a call's trace: made at join, handed to the adapter, fed
   the gateway's own marks, closed with the session cost at leave.
 """
 
-from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
+from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy, Utterance, classify
 from gateway.call_policy.trace import TURN_MARKS, CallTrace
 from gateway.call_policy.trace_wiring import (
     call_trace_for,
@@ -30,7 +31,9 @@ __all__ = [
     "CallTrace",
     "EndpointWaits",
     "ListenPolicy",
+    "Utterance",
     "call_trace_for",
+    "classify",
     "mark_call",
     "note_tts_chars",
     "note_turn_start",

@@ -2,15 +2,68 @@
 
 A call hears no "end of turn" from the platform, only that audio stopped arriving; the adapter ends
 an utterance after a stretch of silence. :class:`EndpointWaits` holds the three configured stretches
-(``discord.voice_endpoint``, milliseconds): ``finished_ms`` for an utterance that reads as finished,
-``unfinished_ms`` for one that trails off mid-thought, ``unclear_ms`` otherwise. Without a live
-transcript the call cannot tell which, so every utterance waits ``unclear_ms``.
+(``discord.voice_endpoint``, milliseconds), one per :class:`Utterance` class that :func:`classify`
+reads off the live transcript: ``finished_ms`` for a finished sentence, a question or a command,
+``unfinished_ms`` for one that trails off ("and", "um", "the", a comma, a dash, "..."),
+``unclear_ms`` otherwise.
+Without a live transcript the call cannot tell which, so every utterance waits ``unclear_ms``.
+The rule is the desktop Voice Chat's (``apps/desktop/src/lib/voice-endpointing.ts``).
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+from enum import Enum
+
+
+class Utterance(Enum):
+    FINISHED = "finished"
+    UNCLEAR = "unclear"
+    UNFINISHED = "unfinished"
+
+
+# A last word that promises more: conjunctions, fillers, articles, prepositions and possessives
+# never end a thought.
+TRAILING_WORDS = frozenset({
+    "a", "about", "actually", "after", "ah", "an", "and", "as", "at", "because", "before", "but",
+    "by", "cause", "er", "erm", "for", "from", "hmm", "if", "in", "into", "is", "like", "mm", "my",
+    "of", "on", "or", "our", "so", "than", "that", "the", "their", "then", "to", "uh", "um",
+    "unless", "until", "was", "what", "when", "where", "which", "while", "with", "your",
+})
+
+# First words of a question or a command: such an utterance is usually whole once the speaker
+# pauses, even while the live transcript has no punctuation yet.
+OPENING_WORDS = frozenset({
+    "are", "call", "can", "check", "could", "did", "do", "does", "find", "give", "how", "is", "open",
+    "play", "read", "remind", "search", "send", "set", "should", "show", "start", "tell", "turn",
+    "was", "what", "when", "where", "which", "who", "why", "will", "would",
+})
+
+_SENTENCE_END = re.compile(r"[.!?\u3002\uff01\uff1f][\"'\u201d\u2019)\]]*$")
+# A comma, dash or ellipsis (one character or typed dots) at the very end: more is coming.
+_TRAILING_CONTINUATION = re.compile(r"(?:[,;:\-\u2013\u2014\u2026]|\.\.)$")
+_POSSESSIVE = re.compile(r"['\u2019]s\b")
+_WORD_SPLIT = re.compile(r"[^\w']+")
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in _WORD_SPLIT.split(_POSSESSIVE.sub("", text.lower())) if w]
+
+
+def classify(transcript: str) -> Utterance:
+    """How a live transcript ends. A trailing word or continuation mark wins over sentence
+    punctuation: "I went to the." still trails off."""
+    text = transcript.strip()
+    spoken = _words(text)
+    if not spoken:
+        return Utterance.UNCLEAR
+    if _TRAILING_CONTINUATION.search(text) or spoken[-1] in TRAILING_WORDS:
+        return Utterance.UNFINISHED
+    if _SENTENCE_END.search(text) or spoken[0] in OPENING_WORDS:
+        return Utterance.FINISHED
+    return Utterance.UNCLEAR
 
 
 @dataclass(frozen=True)
@@ -33,6 +86,11 @@ class EndpointWaits:
             return value if value > 0 else default
 
         return cls(**{f.name: ms(f.name, f.default) for f in fields(cls)})
+
+    def wait_ms(self, utterance: Utterance) -> int:
+        """The silence (ms) that ends an utterance of this class."""
+        return {Utterance.FINISHED: self.finished_ms, Utterance.UNCLEAR: self.unclear_ms,
+                Utterance.UNFINISHED: self.unfinished_ms}[utterance]
 
 
 @dataclass(frozen=True)
