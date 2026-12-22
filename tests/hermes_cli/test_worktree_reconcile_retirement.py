@@ -547,6 +547,23 @@ def test_report_never_retries_the_default_for_an_open_card(inventory, tmp_path, 
     assert get_checkout(conn, task).physical == "retain"
 
 
+def test_report_leaves_a_finished_card_whose_checkout_is_gone(inventory, tmp_path, monkeypatch, capsys, caplog):
+    """Git cannot run in a removed directory; every report retried it and logged a false
+    "Cannot establish noninteractive Git environment" for the same finished cards."""
+    import shutil
+    repo, _trees, checkout, conn, task = inventory
+    monkeypatch.setattr(worktree_reconcile, "_process_consumers", lambda paths: {p: [] for p in paths})
+    land(repo, checkout, "squash")
+    adopt_checkout(conn, task, checkout)
+    (checkout / "scratch.txt").write_text("left over\n")
+    assert kb.complete_task(conn, task, result="Shipped", fire_lifecycle_hook=False)
+    shutil.rmtree(checkout)
+    caplog.clear()
+    saved_report(inventory, tmp_path / "gone.json", capsys)
+    assert "keeps its retain disposition" not in caplog.text
+    assert get_checkout(conn, task).physical == "retain"
+
+
 @pytest.mark.parametrize("branch,eligible", [
     ("feat/feature", True), ("fix/feature", True), ("perf/feature", True), ("dev/feature", False)])
 def test_delivery_pr_branch_prefixes_are_retirable(inventory, tmp_path, monkeypatch, capsys, branch, eligible):

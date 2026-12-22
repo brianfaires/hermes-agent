@@ -891,6 +891,8 @@ def retry_shipped_defaults(scope: ReconcileScope) -> list[str]:
                 or not db.is_absolute() or db.is_symlink() or not db.is_file()):  # never create a board
             continue
         try:
+            if not _path_present(Path(record.path)):  # the checkout is gone: Git cannot inspect it
+                continue
             # Read status without the init/migration path; write only for an eligible card.
             with contextlib.closing(connect_tracked(db.resolve().as_uri() + "?mode=ro", tracking_path=db,
                                                     connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
