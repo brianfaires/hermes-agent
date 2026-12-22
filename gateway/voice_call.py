@@ -13,11 +13,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from agent.i18n import t
+from agent.turn_failure_copy import FAILED_TURN_NOTICE
 from gateway.call_policy import SpokenReply, start_call_trace
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
 from gateway.call_policy.split_requests import SplitRequests
 from gateway.config import Platform
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_transcript import TranscriptReadError
 from gateway.slash_commands_status import history_unreadable
@@ -258,7 +259,30 @@ class GatewayVoiceCallMixin:
         if text != transcript:
             logger.info("Voice request continued before its reply (%d + %d chars): one turn on both",
                         len(text) - len(transcript) - 1, len(transcript))
+            self._note_superseded_voice_turn(session_key, source)
         return text
+
+    def _note_superseded_voice_turn(self, session_key: str, source: SessionSource) -> None:
+        """The speaker's running turn is about to be interrupted and re-run on the joined request:
+        remember its run generation, so the notice it ends with is dropped (``_voice_turn_superseded``)."""
+        state = self._peek_session_state(session_key)
+        running = state.turn.running_event() if state is not None else None
+        if running is not None and str(getattr(running.source, "user_id", "")) == str(source.user_id):
+            superseded = self.__dict__.setdefault("_voice_superseded_turns", {})
+            superseded[session_key] = self._current_session_run_generation(session_key)
+
+    def _voice_turn_superseded(self, event: MessageEvent, run_generation, agent_result: dict) -> bool:
+        """True for a spoken turn its speaker's next utterance cancelled before it replied, having run
+        no tool: that utterance re-runs this request joined to it, so the turn's "not processed, send
+        it again" notice is neither spoken nor posted. A typed turn keeps its notice."""
+        if event.message_type != MessageType.VOICE or not (agent_result.get("interrupted") or agent_result.get("failed")):
+            return False
+        superseded = self.__dict__.get("_voice_superseded_turns") or {}
+        session_key = self._session_key_for_source(event.source)
+        if run_generation is None or superseded.get(session_key) != run_generation:
+            return False
+        del superseded[session_key]
+        return self._hmwa_failed_turn_notice(agent_result) == FAILED_TURN_NOTICE
 
     def _voice_reply_started(self, source: SessionSource) -> None:
         """A reply to *source*'s speaker started playing in the call: their request is answered."""

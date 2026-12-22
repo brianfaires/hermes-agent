@@ -836,6 +836,10 @@ class GatewayTurnPersistenceMixin:
         if _intentional_silence:
             logger.info("Suppressing intentional silence marker for session %s", session_entry.session_id)
             response = ""
+        elif self._voice_turn_superseded(event, run_generation, agent_result):  # ty: ignore[missing-attribute]
+            logger.info("Voice turn cancelled by its speaker's next utterance before replying; no notice "
+                        "(session %s)", session_entry.session_id)
+            response = ""
 
         adapter = self._delivery_adapter_for(source)
         # Realtime supervisor consult: hand the result back to the voice model (it speaks its

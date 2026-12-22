@@ -997,7 +997,7 @@ With live transcription the bot transcribes each speaker while they talk and pic
 
 Without live transcription every utterance waits `unclear_ms`, so raise it if the bot answers while you are still thinking. The settings are read when the bot joins a call; rejoin after changing them. The gateway log has one line per utterance with the class and wait it ended on (no transcript text).
 
-If the bot ends your utterance at a pause and you go on before its reply starts playing, the two parts run as one request: the turn on the first part is interrupted and restarts on both, joined. The text channel still shows each part as it was heard. This follows `busy_input_mode: interrupt` (the default); under `queue` or `steer` each part is handled as that mode handles any message sent while the bot is busy.
+If the bot ends your utterance at a pause and you go on before its reply starts playing, the two parts run as one request: the turn on the first part is interrupted and restarts on both, joined, and the interrupted turn neither says nor posts a "send it again" notice. A reply spoken while the model is still writing it counts as started once its first audio plays. The text channel still shows each part as it was heard. This follows `busy_input_mode: interrupt` (the default); under `queue` or `steer` each part is handled as that mode handles any message sent while the bot is busy.
 
 ## Forum Channels
 

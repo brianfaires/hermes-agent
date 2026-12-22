@@ -573,10 +573,11 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
                 adapter=_stts_adapter, chat_id=source.chat_id, tts_config=_load_tts_config(),
                 loop=self._gateway_loop or asyncio.get_event_loop(),
                 metadata=_status_thread_metadata,
+                on_audible=functools.partial(self._voice_reply_started, source),  # answered once heard
             )
             if _stts_consumer.active:
                 streaming_tts_consumer_holder[0] = _stts_consumer
-                with reply_speaker_scope(_stts_adapter, source):  # its task keeps whom the speech answers
+                with reply_speaker_scope(_stts_adapter, source, answers=False):  # its task keeps whom it answers
                     _stts_consumer.start()
         except Exception as _stts_err:
             logger.debug("Could not set up streaming TTS consumer: %s", _stts_err)

@@ -17,7 +17,7 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from gateway.platforms.base import AudioFormat, StreamingTTSHandle
 
@@ -35,11 +35,15 @@ class _HandleDeclined(Exception):
 class StreamingTTSConsumer:
     """Consumes LLM text deltas and produces streaming PCM audio for an adapter."""
 
+    _on_audible: Optional[Callable[[], None]] = None  # class default: tests build consumers bare
+
     def __init__(self, adapter: Any, chat_id: str, tts_config: dict[str, Any],
                  loop: asyncio.AbstractEventLoop, *, metadata: Optional[dict[str, Any]] = None,
-                 audio_format: Optional[AudioFormat] = None) -> None:
+                 audio_format: Optional[AudioFormat] = None,
+                 on_audible: Optional[Callable[[], None]] = None) -> None:
         from speech.synthesis.streaming import SentenceChunker, resolve_streaming_provider
         self._adapter, self._chat_id, self._loop, self._metadata = adapter, chat_id, loop, metadata
+        self._on_audible = on_audible  # called once, when the first audio is written
         # Resolved once; None => inactive, gateway falls back to whole-file TTS.
         self._streamer = resolve_streaming_provider(tts_config)
         self._chunker = SentenceChunker.from_config(tts_config)
@@ -230,6 +234,8 @@ class StreamingTTSConsumer:
             self._note_audio(len(chunk))
             if not was_audible:
                 handle.audible = self._suppress_whole_file = True
+                if self._on_audible is not None:
+                    self._on_audible()
 
     async def _safe_abort(self, reason: str) -> None:
         """Abort the adapter stream, swallowing errors (idempotent)."""

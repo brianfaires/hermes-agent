@@ -42,11 +42,12 @@ async def voice_ack_played(response) -> bool:
     return any(not task.cancelled() and task.exception() is None and task.result() is True for task in done)
 
 
-def reply_speaker_scope(adapter, source) -> contextlib.AbstractContextManager:
+def reply_speaker_scope(adapter, source, *, answers: bool = True) -> contextlib.AbstractContextManager:
     """The adapter's context naming who a reply being played answers (Discord's voice delivery
-    ledger keeps its outcome for that person); a no-op elsewhere. Every reply opens one as it starts
-    to play, so opening it also tells the runner that person's spoken request is answered."""
-    if callable(started := getattr(getattr(adapter, "gateway_runner", None), "_voice_reply_started", None)):
+    ledger keeps its outcome for that person); a no-op elsewhere. A reply opens one as it starts to
+    play, so opening it also tells the runner that person's spoken request is answered; ``answers``
+    False for one opened before any audio (a streamed reply, which says so when first audible)."""
+    if answers and callable(started := getattr(getattr(adapter, "gateway_runner", None), "_voice_reply_started", None)):
         started(source)
     enter = getattr(adapter, "voice_reply_speaker", None)
     return enter(source) if callable(enter) else contextlib.nullcontext()
