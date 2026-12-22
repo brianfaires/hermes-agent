@@ -6,7 +6,8 @@ an utterance after a stretch of silence. :class:`EndpointWaits` holds the three 
 reads off the live transcript: ``finished_ms`` for a finished sentence, a question or a command,
 ``unfinished_ms`` for one that trails off ("and", "um", "the", a comma, a dash, "...") or whose
 last sentence is only a lead-in ("Oh, and one other thing.", "Actually, no.", "Hold on."),
-``unclear_ms`` otherwise. An utterance that talked over the bot never gets the finished wait:
+``unclear_ms`` otherwise. Only a backchannel ("Mm-hmm.", "Yeah.", "Got it.", :data:`BACKCHANNELS`)
+is whole, never unfinished, though "mm" and "hmm" trail off elsewhere. An utterance that talked over the bot never gets the finished wait:
 people who cut in pause to think, so it waits at least ``unclear_ms``.
 Without a live transcript the call cannot tell which, so every utterance waits ``unclear_ms``.
 The trailing-word rule is the desktop Voice Chat's (``apps/desktop/src/lib/voice-endpointing.ts``);
@@ -56,6 +57,17 @@ LEAD_INS = frozenset({
     ("wait",),
 })
 
+# What a listener says to show they are following, not to take the floor (spoken over the bot, it
+# never stops it: ``barge_in``). An utterance made only of these, in any order and number
+# ("Mm-hmm.", "Yeah, okay.", "Oh, got it."), is a backchannel (:func:`only_backchannel`).
+BACKCHANNELS = frozenset({
+    ("ah",), ("alright",), ("all", "right"), ("cool",), ("exactly",), ("got", "it"), ("i", "see"),
+    ("mhm",), ("mm",), ("mm", "hmm"), ("mmhmm",), ("mm", "mm"), ("nice",), ("oh",), ("ok",), ("okay",),
+    ("right",), ("sure",), ("totally",), ("true",), ("uh", "huh"), ("uhhuh",), ("yeah",), ("yep",),
+    ("yup",),
+})
+_LONGEST_BACKCHANNEL = max(len(phrase) for phrase in BACKCHANNELS)
+
 _SENTENCE_BREAK = re.compile(r"[.!?\u3002\uff01\uff1f]+(?=\s|$)")
 _SENTENCE_END = re.compile(r"[.!?\u3002\uff01\uff1f][\"'\u201d\u2019)\]]*$")
 # A comma, dash or ellipsis (one character or typed dots) at the very end: more is coming.
@@ -66,6 +78,24 @@ _WORD_SPLIT = re.compile(r"[^\w']+")
 
 def _words(text: str) -> list[str]:
     return [w for w in _WORD_SPLIT.split(_POSSESSIVE.sub("", text.lower())) if w]
+
+
+def only_backchannel(transcript: str) -> bool:
+    """True when *transcript* has words and every one belongs to a :data:`BACKCHANNELS` phrase."""
+    spoken, at = _words(transcript), 0
+    while at < len(spoken):
+        for size in range(min(_LONGEST_BACKCHANNEL, len(spoken) - at), 0, -1):
+            if tuple(spoken[at:at + size]) in BACKCHANNELS:
+                at += size
+                break
+        else:
+            return False
+    return bool(spoken)
+
+
+def holds_real_word(transcript: str) -> bool:
+    """True when *transcript* says something besides a backchannel: a word that takes the floor."""
+    return bool(_words(transcript)) and not only_backchannel(transcript)
 
 
 def _ends_in_lead_in(text: str) -> bool:
@@ -86,6 +116,8 @@ def classify(transcript: str) -> Utterance:
     spoken = _words(text)
     if not spoken:
         return Utterance.UNCLEAR
+    if only_backchannel(text):
+        return Utterance.FINISHED
     if _TRAILING_CONTINUATION.search(text) or spoken[-1] in TRAILING_WORDS or _ends_in_lead_in(text):
         return Utterance.UNFINISHED
     if _SENTENCE_END.search(text) or spoken[0] in OPENING_WORDS:

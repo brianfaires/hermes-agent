@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import pytest
-from hypothesis import given
+from hypothesis import assume, given
 from hypothesis import strategies as st
 
-from gateway.call_policy.endpointing import TRAILING_WORDS, EndpointWaits, ListenPolicy, Utterance, classify
+from gateway.call_policy.endpointing import (
+    TRAILING_WORDS, EndpointWaits, ListenPolicy, Utterance, classify, holds_real_word, only_backchannel,
+)
 
 FINISHED, UNCLEAR, UNFINISHED = Utterance.FINISHED, Utterance.UNCLEAR, Utterance.UNFINISHED
 
@@ -42,6 +44,13 @@ FINISHED, UNCLEAR, UNFINISHED = Utterance.FINISHED, Utterance.UNCLEAR, Utterance
     ("Tell him to wait.", FINISHED),
     ("No.", FINISHED),
     ("Okay.", FINISHED),
+    # Only a backchannel is whole, though "mm" trails off elsewhere (live call 2026-12-21: "Mm-hmm."
+    # waited 5 s as unfinished, then went to the model as a turn).
+    ("Mm-hmm.", FINISHED),
+    ("mm", FINISHED),
+    ("Uh-huh, got it.", FINISHED),
+    ("Yeah yeah, okay", FINISHED),
+    ("Mm, and", UNFINISHED),
 ])
 def test_classify(transcript, expected):
     assert classify(transcript) is expected
@@ -51,6 +60,7 @@ def test_classify(transcript, expected):
        end=st.sampled_from(["", ".", "?", "!", ",", " "]), upper=st.booleans())
 def test_any_text_ending_in_a_trailing_word_is_unfinished(prefix, word, end, upper):
     word = word.upper() if upper else word
+    assume(not only_backchannel(f"{prefix} {word}{end}"))  # "mm" alone is a backchannel: whole
     assert classify(f"{prefix} {word}{end}") is UNFINISHED
 
 
@@ -67,3 +77,13 @@ def test_an_utterance_that_cut_in_never_gets_the_finished_wait():
     assert policy.wait_for("That's wrong.", cut_in=True) == (FINISHED, 1.5)
     assert policy.wait_for("and then", cut_in=True) == (UNFINISHED, 5.0)  # never shortened
     assert policy.wait_for(None, cut_in=True) == (UNCLEAR, 1.5)
+
+
+@pytest.mark.parametrize("transcript,real", [
+    ("Mm-hmm.", False), ("Uh-huh.", False), ("Yeah.", False), ("Okay, right.", False), ("Sure.", False),
+    ("Got it.", False), ("Oh, I see.", False), ("", False), ("...", False),
+    ("Wait.", True), ("No.", True), ("Yeah, but stop.", True), ("Mm-hmm, and the other one?", True),
+])
+def test_a_real_word_is_anything_but_a_backchannel(transcript, real):
+    assert holds_real_word(transcript) is real
+    assert only_backchannel(transcript) is (bool(transcript.strip(" .")) and not real)

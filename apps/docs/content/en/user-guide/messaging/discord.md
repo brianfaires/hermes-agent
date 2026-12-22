@@ -398,6 +398,7 @@ discord:
   voice_barge_in_stop_ms: 600                     # Continuous speech that stops it
   voice_barge_in_gap_ms: 250                      # A pause this long ends a run of speech
   voice_barge_in_duck_gain: 0.3                   # The bot's voice level while ducked (0.0-1.0)
+  voice_barge_in_needs_words: true                # With live transcription, only a real word stops it
   voice_ack_cache: true                           # Synthesize acknowledgements once per call (see below)
   voice_announcements: true                       # Background results wait for a pause in the call (see below)
   voice_endpoint:                 # Silence (ms) that ends a spoken utterance in a voice channel
@@ -949,6 +950,12 @@ voice returns to full volume and those words are dropped, never answered. A paus
 `voice_barge_in_gap_ms` (250 ms) ends a run of speech. This covers the spoken reply, progress
 lines and acknowledgements alike, and the agent is told how much of a cut-off reply you heard.
 
+With live transcription on (`voice.streaming_stt`, see "Voice Channel Listening" below), duration alone
+never stops the bot: your speech ducks it, and it stops only once the live transcript holds a real
+word. Background talk, a laugh, or "mm-hmm", "uh-huh", "yeah", "okay", "right", "sure" or "got it"
+only duck it; when that speech ends the bot's voice returns to full volume and nothing you said
+becomes a turn. Set `voice_barge_in_needs_words: false` to keep the duration rule.
+
 On open speakers the bot would hear its own voice. Say or type `/voice speakers on` for the current
 call: the microphone then closes while the bot talks, as it did before barge-in, so it cannot answer
 itself (and cannot be interrupted). `/voice speakers off` reopens it. The setting ends with the call.
@@ -993,7 +1000,7 @@ discord:
     unfinished_ms: 5000   # you trailed off mid-thought ("and", "um", "the", a comma)
 ```
 
-With live transcription the bot transcribes each speaker while they talk and picks the wait from how the words so far end: `finished_ms` after a sentence, a question or a command ("check the logs"), `unfinished_ms` while you trail off or have only said a lead-in ("Oh, and one other thing.", "Actually, no.", "Hold on."), `unclear_ms` otherwise. Words you say over the bot, stopping it, never get the `finished_ms` wait: they wait at least `unclear_ms`, since people who cut in pause to think. The transcript is ready when the wait ends, so a finished question is answered sooner and a pause mid-thought is not cut off. Live transcription follows `voice.streaming_stt`, the same switch as Desktop Voice Chat (default `auto`: on whenever the STT provider has a live wire and credentials, which `openai`, `xai` and `elevenlabs` do); `off` turns it off for both. Only allowed speakers are transcribed live. An utterance whose live session cannot open or fails, or hears nothing, is transcribed from its recording as before.
+With live transcription the bot transcribes each speaker while they talk and picks the wait from how the words so far end: `finished_ms` after a sentence, a question or a command ("check the logs"), `unfinished_ms` while you trail off or have only said a lead-in ("Oh, and one other thing.", "Actually, no.", "Hold on."), `unclear_ms` otherwise. A reply that is only a backchannel ("Mm-hmm.", "Yeah.", "Got it.") is finished, never trailing off. Words you say over the bot, ducking or stopping it, never get the `finished_ms` wait: they wait at least `unclear_ms`, since people who cut in pause to think. The transcript is ready when the wait ends, so a finished question is answered sooner and a pause mid-thought is not cut off. Live transcription follows `voice.streaming_stt`, the same switch as Desktop Voice Chat (default `auto`: on whenever the STT provider has a live wire and credentials, which `openai`, `xai` and `elevenlabs` do); `off` turns it off for both. Only allowed speakers are transcribed live. An utterance whose live session cannot open or fails, or hears nothing, is transcribed from its recording as before.
 
 Without live transcription every utterance waits `unclear_ms`, so raise it if the bot answers while you are still thinking. The settings are read when the bot joins a call; rejoin after changing them. The gateway log has one line per utterance with the class and wait it ended on (no transcript text).
 

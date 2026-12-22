@@ -12,7 +12,10 @@ guard does depends on the call, as configured when the bot joined it:
   volume after a backchannel, whose audio (only the backchannelling speakers') is dropped so it
   never becomes a turn. Speech that stops
   the bot keeps buffering and ends as a normal turn, with at least the unclear end-of-utterance wait
-  (``live_listen.note_cut_in``): people who cut in pause to think.
+  (``live_listen.note_cut_in``): people who cut in pause to think. With live transcription the
+  watcher also asks whether the run's transcript holds a real word (``live_listen.heard_real_words``)
+  and only a real word stops the bot (``voice_barge_in_needs_words``); speech that ducks it is
+  marked (``live_listen.note_over_bot``) so a wordless or "mm-hmm" utterance is dropped.
 - **Speaker mode** (``/voice speakers on`` for the current call), barge-in off, or no mixer: the
   receiver is paused while the bot talks, so the call's speakers never feed the bot's own voice back
   as a new turn.
@@ -28,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Optional
 
 from gateway.call_policy.barge_in import BargeInAction, BargeInDetector, BargeInThresholds
-from plugins.platforms.discord.voice.live_listen import note_cut_in
+from plugins.platforms.discord.voice.live_listen import heard_real_words, note_cut_in, note_over_bot
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +158,11 @@ class MicGuard:
         try:
             while episode.holds:
                 talking = self._allowed_sources(guild_id, episode, receiver)
-                action = episode.detector.feed(time.monotonic(), bool(talking))
+                sources = episode.run_sources | talking
+                words = heard_real_words(self._adapter, guild_id, sources) if th.needs_words and sources else None
+                action = episode.detector.feed(time.monotonic(), bool(talking), words)
+                if words is not None and episode.detector.ducked:
+                    note_over_bot(self._adapter, guild_id, sources)
                 if action is BargeInAction.BACKCHANNEL:
                     receiver.discard_pending(episode.run_sources)  # "mm-hmm" never becomes a turn
                     episode.run_sources = set()

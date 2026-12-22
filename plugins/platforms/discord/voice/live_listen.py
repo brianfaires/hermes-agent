@@ -16,6 +16,11 @@ long to wait for each speaker; the policy answers from the class of the latest l
 utterance that talked over the bot, :func:`note_cut_in`, never gets the finished wait). When
 the utterance ends its session is finalized and the transcript takes the usual path. An utterance
 whose session never opened, failed, or heard nothing has its retained clip uploaded instead.
+
+Barge-in (``mic_guard``) asks :func:`heard_real_words` whether the speech over the bot has said a
+real word yet, and marks speech that ducked the bot (:func:`note_over_bot`): such an utterance
+waits at least the unclear wait, and if it ends having said nothing or only a backchannel
+("mm-hmm") without stopping the bot, it is dropped, never uploaded or taken as a turn.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ from array import array
 from contextlib import nullcontext
 from typing import Any, Optional
 
+from gateway.call_policy.endpointing import holds_real_word, only_backchannel
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 logger = logging.getLogger(__name__)
@@ -59,6 +65,7 @@ class _Stream:
         self.kind: Any = None  # the class and wait the receiver last asked about
         self.wait = 0.0
         self.cut_in = False  # this utterance talked over the bot and stopped it
+        self.over_bot = False  # this utterance talked over the bot and ducked it
 
     def transcript(self) -> Optional[str]:
         """The live transcript so far; None while this utterance has no live session."""
@@ -178,7 +185,7 @@ class CallListening:
         with self._lock:
             stream = self._streams.get(ssrc)
         transcript = stream.transcript() if stream is not None and not stream.failed else None
-        kind, seconds = self._policy.wait_for(transcript, cut_in=stream is not None and stream.cut_in)
+        kind, seconds = self._policy.wait_for(transcript, cut_in=stream is not None and (stream.cut_in or stream.over_bot))
         if stream is not None:
             stream.kind, stream.wait = kind, seconds
         return seconds
@@ -189,6 +196,29 @@ class CallListening:
             for ssrc in ssrcs:
                 if (stream := self._streams.get(ssrc)) is not None:
                     stream.cut_in = True
+
+    def over_bot(self, ssrcs) -> None:
+        """These speakers' utterances in progress are talking over the bot (it is ducked)."""
+        with self._lock:
+            for ssrc in ssrcs:
+                if (stream := self._streams.get(ssrc)) is not None:
+                    stream.over_bot = True
+
+    def real_words(self, ssrcs) -> Optional[bool]:
+        """Whether these speakers' live transcripts hold a real word (not only a backchannel); None
+        when none of them has a live transcript coming (no live transcription, or it failed)."""
+        if getattr(self._receiver, "endpoint", None) is not self:
+            return None
+        with self._lock:
+            streams = [self._streams.get(ssrc) for ssrc in ssrcs]
+        coming = False
+        for stream in streams:
+            if stream is not None and stream.failed:
+                continue
+            coming = True  # no audio tapped yet, or the session is opening: it may still say one
+            if stream is not None and holds_real_word(stream.transcript() or ""):
+                return True
+        return False if coming else None
 
     def ended(self, ssrc: int, user_id: int) -> None:
         with self._lock:
@@ -227,11 +257,26 @@ class CallListening:
             calls.pop(self._guild_id)
 
 
+def _listening(adapter: Any, guild_id: int) -> Optional[CallListening]:
+    return (adapter.__dict__.get("_voice_listening") or {}).get(guild_id)
+
+
 def note_cut_in(adapter: Any, guild_id: int, ssrcs) -> None:
     """Barge-in stopped the bot: the utterances of ``ssrcs`` in progress cut in (``mic_guard``)."""
-    listening = (adapter.__dict__.get("_voice_listening") or {}).get(guild_id)
-    if listening is not None:
+    if (listening := _listening(adapter, guild_id)) is not None:
         listening.cut_in(ssrcs)
+
+
+def note_over_bot(adapter: Any, guild_id: int, ssrcs) -> None:
+    """Barge-in ducked the bot: the utterances of ``ssrcs`` in progress talk over it (``mic_guard``)."""
+    if (listening := _listening(adapter, guild_id)) is not None:
+        listening.over_bot(ssrcs)
+
+
+def heard_real_words(adapter: Any, guild_id: int, ssrcs) -> Optional[bool]:
+    """:meth:`CallListening.real_words` for the call in ``guild_id``; None when it has no listener."""
+    listening = _listening(adapter, guild_id)
+    return listening.real_words(ssrcs) if listening is not None else None
 
 
 async def _finalize(guild_id: int, stream: _Stream) -> Optional[dict]:
@@ -241,7 +286,12 @@ async def _finalize(guild_id: int, stream: _Stream) -> Optional[dict]:
         logger.info("Voice utterance (guild=%d): no live session; uploading the clip", guild_id)
         return None
     result = await asyncio.to_thread(session.finalize, _FINALIZE_TIMEOUT_S)
-    heard = len(str(result.get("transcript") or "").strip())
+    said = str(result.get("transcript") or "").strip()
+    heard = len(said)
+    if result.get("success") and stream.over_bot and not stream.cut_in and (not said or only_backchannel(said)):
+        logger.info("Voice utterance (guild=%d): only %s over the bot's speech; dropped", guild_id,
+                    "a backchannel" if said else "sound")
+        return {**result, "transcript": ""}
     if not result.get("success") or not heard:
         logger.warning("Voice utterance (guild=%d): live transcription %s; uploading the clip", guild_id,
                        f"failed ({result.get('error')})" if not result.get("success") else "heard nothing")
@@ -274,11 +324,11 @@ async def _upload(adapter: Any, pcm_data: bytes) -> dict:
 async def transcribe(adapter: Any, guild_id: int, user_id: int, pcm_data: bytes) -> dict:
     """The transcription envelope (``success`` / ``transcript``) for one ended utterance: its live
     session's final transcript when it has one, else the uploaded clip's."""
-    listening = (adapter.__dict__.get("_voice_listening") or {}).get(guild_id)
+    listening = _listening(adapter, guild_id)
     stream = listening.take(user_id) if listening is not None else None
     if stream is not None and (result := await _finalize(guild_id, stream)) is not None:
         return result
     return await _upload(adapter, pcm_data)
 
 
-__all__ = ["CallListening", "note_cut_in", "transcribe"]
+__all__ = ["CallListening", "heard_real_words", "note_cut_in", "note_over_bot", "transcribe"]

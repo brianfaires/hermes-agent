@@ -195,3 +195,85 @@ async def test_words_that_cut_in_get_at_least_the_unclear_wait_before_they_end()
     assert receiver.check_silence() == []  # past the 0.7 s finished wait: still theirs
     receiver._last_packet_time[7] = time.monotonic() - 1.6
     assert [user for user, _pcm in receiver.check_silence()] == [int(SPEAKER)]  # the 1.5 s unclear wait
+
+
+class _LiveSession:
+    """A live STT session that has heard ``heard`` so far and finalizes on it."""
+
+    def __init__(self, heard):
+        self.heard, self.cancelled = heard, False
+
+    def partial_transcript(self):
+        return self.heard
+
+    def push_audio(self, pcm):
+        pass
+
+    def finalize(self, timeout=20.0):
+        return {"success": True, "transcript": self.heard, "provider": "fake"}
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def _live_transcript(adapter, receiver, heard, ssrc=7):
+    """Live transcription on for the call, with ``ssrc``'s utterance in progress heard as ``heard``."""
+    from unittest.mock import AsyncMock
+
+    from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
+    from plugins.platforms.discord.voice.live_listen import CallListening, _Stream
+    listening = CallListening(adapter, GID, receiver)
+    listening._policy = ListenPolicy(EndpointWaits(), AsyncMock())
+    receiver.endpoint = listening
+    stream = listening._streams[ssrc] = _Stream()
+    stream.session = _LiveSession(heard)
+    return listening
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heard", ["", "Mm-hmm."])
+async def test_with_live_transcription_speech_without_a_real_word_only_ducks_the_reply(heard):
+    """Live call 2026-12-21: background talk (no words) and a long "Mm-hmm." each stopped a reply."""
+    adapter, receiver, mixer = _call()
+    _live_transcript(adapter, receiver, heard)
+    reply = asyncio.ensure_future(_reply(adapter, mixer, 3.0))
+    await async_wait_until(lambda: mixer.speech_active, what="reply playing")
+    await _talk(receiver, 1.2)  # well past the 0.6 s that stops it by duration
+    assert await asyncio.wait_for(reply, 5) is True
+    assert "HEARD in full" in adapter.take_voice_delivery_notice(GID, CHAT, SPEAKER)
+    assert 0.3 in mixer.levels and mixer.levels[-1] == 1.0  # ducked, then back to full volume
+    assert not any(receiver._buffers.values())  # never becomes a turn
+
+
+@pytest.mark.asyncio
+async def test_with_live_transcription_a_real_word_stops_the_reply():
+    adapter, receiver, mixer = _call()
+    _live_transcript(adapter, receiver, "Wait, that's the wrong one")
+    reply = asyncio.ensure_future(_reply(adapter, mixer, 20.0))
+    await async_wait_until(lambda: mixer.speech_active, what="reply playing")
+    talking = asyncio.ensure_future(_talk(receiver, 1.5))
+    assert await asyncio.wait_for(reply, 5) is True
+    assert "CUT OFF" in adapter.take_voice_delivery_notice(GID, CHAT, SPEAKER)
+    await talking
+    assert receiver._buffers[7]  # their words stay, to become a turn
+
+
+@pytest.mark.asyncio
+async def test_a_backchannel_over_the_end_of_a_reply_never_becomes_a_turn():
+    """Speech that ducked the bot and said only "mm-hmm" is dropped even when the reply ends first."""
+    from unittest.mock import AsyncMock
+    adapter, receiver, mixer = _call()
+    adapter._voice_input_callback = AsyncMock()
+    _live_transcript(adapter, receiver, "Mm-hmm.")
+    reply = asyncio.ensure_future(_reply(adapter, mixer, 0.8))
+    await async_wait_until(lambda: mixer.speech_active, what="reply playing")
+    await asyncio.sleep(0.3)
+    await _talk(receiver, 1.0)  # ducks it, and it ends meanwhile
+    assert await asyncio.wait_for(reply, 5) is True
+    with receiver._lock:
+        receiver._last_packet_time[7] -= 2.0
+    utterances = receiver.check_silence()
+    assert utterances  # the receiver ended it as an utterance...
+    for user_id, pcm in utterances:
+        await adapter._process_voice_input(GID, user_id, pcm, CHAT)
+    adapter._voice_input_callback.assert_not_awaited()  # ...but it was only a backchannel

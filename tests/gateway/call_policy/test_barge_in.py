@@ -88,3 +88,36 @@ def test_thresholds_come_from_config_and_bad_values_keep_defaults():
     assert BargeInThresholds.from_config(None) == BargeInThresholds()
     # Ducking never comes after stopping.
     assert BargeInThresholds.from_config({"voice_barge_in_duck_ms": 800}).duck_seconds == 0.6
+
+
+def _feed_words(samples, words_at) -> list[tuple[int, BargeInAction]]:
+    """Feed with a live transcript: ``words_at(ms)`` is whether it holds a real word by then."""
+    detector = BargeInDetector(TH)
+    return [(ms, a) for ms, speech in samples if (a := detector.feed(ms / 1000, speech, words_at(ms))) is not None]
+
+
+@given(st.integers(min_value=31, max_value=400), st.integers(min_value=0, max_value=12))
+def test_with_a_live_transcript_wordless_speech_only_ducks_however_long(run_ticks, pause_ticks):
+    """Live call 2026-12-21: background talk and a long "mm-hmm" ran past 0.6 s and stopped the bot."""
+    samples = _ticks([(run_ticks, pause_ticks), (run_ticks, 60)])
+    actions = [a for _, a in _feed_words(samples, lambda ms: False)]
+    assert actions == [BargeInAction.DUCK, BargeInAction.BACKCHANNEL]  # one run: ducked, then dropped
+
+
+def test_a_real_word_in_the_live_transcript_stops_the_ducked_bot():
+    samples = _ticks([(50, 0)])
+    actions = _feed_words(samples, lambda ms: ms >= 700)  # the transcript shows a word at 0.7 s
+    assert actions == [(200, BargeInAction.DUCK), (700, BargeInAction.STOP)]
+
+
+def test_a_word_the_transcript_shows_after_the_speech_ends_still_stops_it():
+    samples = _ticks([(20, 60)])  # 380 ms of speech; its word lands 0.5 s after it ends
+    actions = _feed_words(samples, lambda ms: ms >= 880)
+    assert actions == [(200, BargeInAction.DUCK), (880, BargeInAction.STOP)]
+
+
+def test_needs_words_off_keeps_the_duration_rule():
+    th = BargeInThresholds.from_config({"voice_barge_in_needs_words": False})
+    detector = BargeInDetector(th)
+    actions = [a for ms, s in _ticks([(31, 0)]) if (a := detector.feed(ms / 1000, s, False)) is not None]
+    assert actions == [BargeInAction.DUCK, BargeInAction.STOP]

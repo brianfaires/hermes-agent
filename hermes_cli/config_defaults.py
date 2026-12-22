@@ -1555,6 +1555,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "voice_barge_in_stop_ms": 600,
         "voice_barge_in_gap_ms": 250,
         "voice_barge_in_duck_gain": 0.3,
+        # With live transcription (voice.streaming_stt), speech over the bot only ducks it until its
+        # live transcript holds a real word: background talk, a laugh or a long "mm-hmm" never stops
+        # it, and such an utterance is dropped. false keeps the stop_ms duration rule.
+        "voice_barge_in_needs_words": True,
         # Synthesize every acknowledgement phrase once when the bot joins a call and keep the audio
         # for the call, so acks play at once (a few dozen short TTS requests per join with a big catalog).
         "voice_ack_cache": True,
