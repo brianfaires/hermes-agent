@@ -17,6 +17,7 @@ from agent.redact import redact_sensitive_text
 PROGRESS_UPDATE_MODELS = (
     "claude-fable", "claude-mythos-5-1", "claude-mythos-5.1", "claude-mythos-5-2", "claude-mythos-5.2",
     "claude-opus-5-5", "claude-opus-5.5", "claude-sonnet-5-5", "claude-sonnet-5.5",
+    "claude-opus-5-6", "claude-opus-5.6", "claude-sonnet-5-6", "claude-sonnet-5.6",
 )
 # Enables ``thinking.display: "updates"`` (without it the value 400s like an unknown one).
 THINKING_UPDATES_BETA = "thinking-display-updates-2026-08-18"
@@ -26,8 +27,10 @@ PROGRESS_UPDATES = "progress_updates"  # normalized-message and display-metadata
 def wants_progress_updates(agent: Any) -> bool:
     """Whether this turn shows the notes as interim messages rather than reasoning: interim commentary is
     wired, ``display.show_commentary`` is on, and nothing streams reasoning (a viewer reading the
-    reasoning pane keeps the summarized display, where the notes still appear)."""
+    reasoning pane keeps the summarized display, where the notes still appear). Never in a live voice
+    call (``voice_call_turn``): each note would ding in the chat and be spoken over the wait."""
     return (getattr(agent, "interim_assistant_callback", None) is not None
+            and not getattr(agent, "voice_call_turn", False)
             and getattr(agent, "reasoning_callback", None) is None
             and bool(getattr(agent, "show_commentary", True)))
 

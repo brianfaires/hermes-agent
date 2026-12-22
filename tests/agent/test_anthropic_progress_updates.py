@@ -42,22 +42,31 @@ def _betas(kwargs: dict) -> list[str]:
 # Request side ---------------------------------------------------------------
 
 
-def _build(model, *, commentary=True, base_url=None, is_oauth=False, **params) -> dict:
+def _build(model, *, commentary=True, in_call=False, base_url=None, is_oauth=False, **params) -> dict:
     kwargs = build_anthropic_kwargs(model, _MESSAGES, None, 4096, _REASONING, base_url=base_url, is_oauth=is_oauth,
                                     **params)
     request_agent_progress_updates(
-        SimpleNamespace(model=model, _anthropic_base_url=base_url, _is_anthropic_oauth=is_oauth,
+        SimpleNamespace(model=model, _anthropic_base_url=base_url, _is_anthropic_oauth=is_oauth, voice_call_turn=in_call,
                         interim_assistant_callback=print if commentary else None), kwargs)
     return kwargs
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5.5", "claude-fable-5-2", "claude-mythos-5-1"])
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5.5", "claude-opus-5-6", "claude-sonnet-5.6",
+                                   "claude-fable-5-2", "claude-mythos-5-1"])
 def test_progress_update_models_request_updates_display_with_its_beta(model):
     kwargs = _build(model)
 
     assert kwargs["thinking"] == {"type": "adaptive", "display": "updates"}
     # Per-request extra_headers replace the client's anthropic-beta header, so the common set rides along.
     assert _betas(kwargs) == [*_COMMON_BETAS, THINKING_UPDATES_BETA]
+
+
+def test_a_voice_call_turn_keeps_its_notes_out_of_the_chat():
+    """A note would sound a new-message ding and be spoken in the call."""
+    kwargs = _build("claude-sonnet-5-6", in_call=True)
+
+    assert kwargs["thinking"]["display"] == "summarized"
+    assert THINKING_UPDATES_BETA not in _betas(kwargs)
 
 
 def test_oauth_and_fast_mode_betas_survive_the_rebuilt_header():
