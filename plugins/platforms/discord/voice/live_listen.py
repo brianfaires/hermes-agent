@@ -323,12 +323,19 @@ async def _upload(adapter: Any, pcm_data: bytes) -> dict:
 
 async def transcribe(adapter: Any, guild_id: int, user_id: int, pcm_data: bytes) -> dict:
     """The transcription envelope (``success`` / ``transcript``) for one ended utterance: its live
-    session's final transcript when it has one, else the uploaded clip's."""
+    session's final transcript when it has one, else the uploaded clip's. In speaker mode a
+    transcript that is the bot's own recent words (``MicGuard.heard_itself``) comes back empty."""
     listening = _listening(adapter, guild_id)
     stream = listening.take(user_id) if listening is not None else None
-    if stream is not None and (result := await _finalize(guild_id, stream)) is not None:
-        return result
-    return await _upload(adapter, pcm_data)
+    result = await _finalize(guild_id, stream) if stream is not None else None
+    if result is None:
+        result = await _upload(adapter, pcm_data)
+    guard = getattr(adapter, "voice_mic_guard", None)
+    if guard is not None and result.get("success") and guard.heard_itself(guild_id, str(result.get("transcript") or "")):
+        logger.info("Voice utterance (guild=%d): the bot's own voice heard back through open speakers; dropped",
+                    guild_id)
+        return {**result, "transcript": ""}
+    return result
 
 
 __all__ = ["CallListening", "heard_real_words", "note_cut_in", "note_over_bot", "transcribe"]

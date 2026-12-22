@@ -691,3 +691,27 @@ class TestEndpointReportedRate:
             assert len(adapter.written_chunks) == 2
 
         _run_test(run)
+
+
+def test_each_streamed_clause_is_noted_as_spoken_for_the_call():
+    """A call on open speakers drops the bot's own words heard back (``call_policy/echo.py``): the
+    consumer tells the adapter every clause it is about to speak, as spoken (no markdown)."""
+
+    class NotingAdapter(FakeVoiceAdapter):
+        def __init__(self):
+            super().__init__()
+            self.noted = []
+
+        def note_voice_spoken(self, chat_id, text):
+            self.noted.append((chat_id, text))
+
+    async def run(loop):
+        adapter = NotingAdapter()
+        consumer = _make_consumer(adapter, "voice", loop, FakeStreamer(chunks_per_clause=1))
+        consumer.start()
+        consumer.on_delta("I can hear you **just fine**. Your words are coming through. ")
+        consumer.finish()
+        assert await consumer.wait_complete(timeout=5.0)
+        assert adapter.noted == [("voice", "I can hear you just fine."), ("voice", "Your words are coming through.")]
+
+    _run_test(run)

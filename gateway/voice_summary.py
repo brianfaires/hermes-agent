@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from agent import auxiliary_client
+from gateway.call_policy.echo import note_spoken
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +228,7 @@ async def speak_summary(runner, adapter, source, turn, text, metadata, reply_to)
             spoken = await _generate_summary(text)
         if not turn.current(runner):
             return
+        note_spoken(adapter, source.chat_id, spoken)
         synthesis = asyncio.create_task(adapter._synthesize_auto_tts(spoken, source))
         try:
             result = await asyncio.shield(synthesis)

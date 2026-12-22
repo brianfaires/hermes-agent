@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
 from gateway.call_policy import mark_call, start_call_trace
+from gateway.call_policy.echo import note_spoken
 from gateway.config import Platform
 from gateway.platforms.base import build_auto_tts_output_path
 from gateway.platforms.base_auto_tts import report_voice_reply
@@ -658,6 +659,7 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
             tts_text = _strip_markdown_for_tts(text)
             if not tts_text:
                 return
+            note_spoken(self._delivery_adapter_for(event.source), event.source.chat_id, tts_text)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             # Platforms whose native voice bubbles require Ogg/Opus (OPUS_VOICE_PLATFORMS) get an
             # explicit .ogg path; the TTS tool's container repair guarantees real Ogg/Opus bytes.
             audio_path = build_auto_tts_output_path(event.source.platform)

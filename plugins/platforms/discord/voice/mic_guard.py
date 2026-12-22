@@ -18,7 +18,12 @@ guard does depends on the call, as configured when the bot joined it:
   marked (``live_listen.note_over_bot``) so a wordless or "mm-hmm" utterance is dropped.
 - **Speaker mode** (``/voice speakers on`` for the current call), barge-in off, or no mixer: the
   receiver is paused while the bot talks, so the call's speakers never feed the bot's own voice back
-  as a new turn.
+  as a new turn. In speaker mode the tail of the bot's speech still plays after its hold ends
+  (Discord's network and the listener's playback buffer), so the mic stays closed for
+  ``discord.voice_speakers_tail_ms`` more, and an utterance whose transcript is mostly what the bot
+  said lately (``gateway/call_policy/echo.py``: every speech path notes its text through
+  :meth:`MicGuard.note_spoken`) is dropped (``discord.voice_speakers_drop_echo``, checked by
+  ``live_listen.transcribe`` through :meth:`MicGuard.heard_itself`).
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Optional
 
 from gateway.call_policy.barge_in import BargeInAction, BargeInDetector, BargeInThresholds
+from gateway.call_policy.echo import SpokenEcho
 from plugins.platforms.discord.voice.live_listen import heard_real_words, note_cut_in, note_over_bot
 
 logger = logging.getLogger(__name__)
@@ -39,6 +45,8 @@ logger = logging.getLogger(__name__)
 TICK_SECONDS = 0.02
 # Audio this recent counts as "someone is talking now".
 PRESENT_WINDOW_SECONDS = 0.1
+# Speaker mode: how long the mic stays closed after the bot's speech ends (``voice_speakers_tail_ms``).
+SPEAKERS_TAIL_MS = 800
 
 
 @dataclass
@@ -81,12 +89,30 @@ class _Call:
     thresholds: BargeInThresholds
     speakers: bool = False
     episode: Optional[_Episode] = None
+    speakers_tail: float = SPEAKERS_TAIL_MS / 1000  # speaker mode: mic closed this long after speech
+    drop_echo: bool = True  # speaker mode: drop an utterance that is the bot's own recent words
+
+
+def _switch(discord_cfg: Any, key: str) -> bool:
+    """A default-on ``discord`` switch; only an explicit false turns it off."""
+    raw = discord_cfg.get(key, True) if isinstance(discord_cfg, dict) else True
+    return str(raw).strip().lower() not in {"false", "0", "no", "off"}
 
 
 def barge_in_enabled(discord_cfg: Any) -> bool:
     """``discord.voice_barge_in`` (default on); only an explicit false turns it off."""
-    raw = discord_cfg.get("voice_barge_in", True) if isinstance(discord_cfg, dict) else True
-    return str(raw).strip().lower() not in {"false", "0", "no", "off"}
+    return _switch(discord_cfg, "voice_barge_in")
+
+
+def speakers_tail_seconds(discord_cfg: Any) -> float:
+    """``discord.voice_speakers_tail_ms`` in seconds; a missing, unreadable or negative value keeps
+    the default."""
+    raw = discord_cfg.get("voice_speakers_tail_ms", SPEAKERS_TAIL_MS) if isinstance(discord_cfg, dict) else None
+    try:
+        ms = int(raw)
+    except (TypeError, ValueError):
+        ms = SPEAKERS_TAIL_MS
+    return (ms if ms >= 0 else SPEAKERS_TAIL_MS) / 1000
 
 
 class MicGuard:
@@ -95,16 +121,21 @@ class MicGuard:
     def __init__(self, adapter: Any):
         self._adapter = adapter
         self._calls: dict[int, _Call] = {}
+        self._spoken: dict[int, SpokenEcho] = {}  # guild -> what the bot said lately
 
     def join(self, guild_id: int, discord_cfg: Any) -> None:
-        """The bot joined a call: fix its barge-in settings from config for the call's lifetime."""
+        """The bot joined a call: fix its barge-in and speaker-mode settings from config for the
+        call's lifetime."""
         receiver = self._adapter._voice_receivers.get(guild_id)
         self._calls[guild_id] = _Call(receiver, barge_in_enabled(discord_cfg),
-                                      BargeInThresholds.from_config(discord_cfg))
+                                      BargeInThresholds.from_config(discord_cfg),
+                                      speakers_tail=speakers_tail_seconds(discord_cfg),
+                                      drop_echo=_switch(discord_cfg, "voice_speakers_drop_echo"))
         logger.info("Voice barge-in %s for this call (guild=%d)",
                     "on" if self._calls[guild_id].barge_in else "off", guild_id)
 
     def forget(self, guild_id: int) -> None:
+        self._spoken.pop(guild_id, None)
         call = self._calls.pop(guild_id, None)
         if call is not None and call.episode is not None and call.episode.task is not None:
             call.episode.task.cancel()
@@ -123,6 +154,21 @@ class MicGuard:
         receiver = self._adapter._voice_receivers.get(guild_id)
         return call if call is not None and receiver is not None and call.receiver is receiver else None
 
+    def note_spoken(self, guild_id: int, text: str) -> None:
+        """The bot is about to say ``text`` in this guild's call."""
+        self._spoken.setdefault(guild_id, SpokenEcho()).note(time.monotonic(), text)
+
+    def heard_itself(self, guild_id: int, transcript: str) -> bool:
+        """True when the call is in speaker mode and ``transcript`` is mostly what the bot said
+        lately: its own voice, heard back through open speakers."""
+        call, spoken = self._current(guild_id), self._spoken.get(guild_id)
+        return bool(call is not None and call.speakers and call.drop_echo and spoken is not None
+                    and spoken.heard_back(time.monotonic(), transcript))
+
+    def _spoke(self, guild_id: int) -> None:
+        if (spoken := self._spoken.get(guild_id)) is not None:
+            spoken.played(time.monotonic())
+
     def mute(self, guild_id: int) -> _Muted:
         """Close the mic now, whatever the call's mode (speech with no mixer to duck or stop)."""
         return _Muted(self._adapter._voice_receivers.get(guild_id))
@@ -139,7 +185,12 @@ class MicGuard:
             try:
                 yield hold
             finally:
-                muted.release()
+                self._spoke(guild_id)
+                tail = call.speakers_tail if call is not None and call.speakers else 0.0
+                if tail > 0:  # the tail of the speech still plays from the listener's speakers
+                    asyncio.get_running_loop().call_later(tail, muted.release)
+                else:
+                    muted.release()
             return
         episode = call.episode
         if episode is None:
@@ -149,6 +200,7 @@ class MicGuard:
         try:
             yield hold
         finally:
+            self._spoke(guild_id)
             episode.holds.remove(hold)
             if not episode.holds and call.episode is episode:
                 call.episode = None  # its watcher sees no holds and ends

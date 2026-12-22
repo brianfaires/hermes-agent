@@ -20,6 +20,7 @@ import time
 from typing import Any, Callable, Optional
 
 from gateway.call_policy import note_tts_chars, note_turn_start
+from gateway.call_policy.echo import note_spoken
 from gateway.platforms.base_auto_tts import _profile_scope, _synthesize
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,7 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
                         requested = build_auto_tts_output_path(adapter.platform)
                         paths, _error = await asyncio.to_thread(_synthesize, adapter, line, requested)
                         note_tts_chars(adapter, source.chat_id, len(line) if paths else 0)
+                        note_spoken(adapter, source.chat_id, line if paths else "")
         except Exception:  # a line that fails to synthesize still releases its place below
             logger.warning("[%s] Voice progress line synthesis failed", adapter.name, exc_info=True)
         spoken = await lines.play(ticket, paths[0] if paths else None,

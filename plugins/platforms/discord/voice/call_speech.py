@@ -173,6 +173,13 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         when the bot is not in a call there."""
         return self.voice_mic_guard.set_speakers(guild_id, on)
 
+    def note_voice_spoken(self, chat_id: Any, text: str) -> None:
+        """``text`` is about to be spoken in the call bound to ``chat_id`` (``gateway/call_policy/echo.py``):
+        in speaker mode the call drops it when the open speakers feed it back."""
+        for gid, text_ch_id in list(self._voice_text_channels.items()):
+            if str(text_ch_id) == str(chat_id):
+                self.voice_mic_guard.note_spoken(gid, text)
+
     def _streaming_voice_guild(self, chat_id: str) -> Optional[int]:
         """Guild whose connected call is bound to ``chat_id`` and plays through a mixer, else None."""
         for gid, text_ch_id in self._voice_text_channels.items():
@@ -268,6 +275,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
                 return skip("a progress line started during synthesis")
             timeout = max(float(self._playback_timeout_limit()),
                           len(pcm) / _PCM_BYTES_PER_SECOND + float(self.PLAYBACK_TIMEOUT_PADDING))
+            self.voice_mic_guard.note_spoken(guild_id, phrase)
             clip = await self._speak_on_mixer(guild_id, mixer, pcm, timeout)
             self._record_clip_delivery(guild_id, voice_delivery.ACK, phrase, clip, speaker)
             self._reset_voice_timeout(guild_id)

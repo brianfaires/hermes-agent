@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
+from gateway.call_policy.echo import note_spoken
 from gateway.platforms.base import AudioFormat, StreamingTTSHandle
 
 logger = logging.getLogger("gateway.streaming_tts_consumer")
@@ -214,6 +215,7 @@ class StreamingTTSConsumer:
                 self._strip_markdown = lambda t: t
         if not (cleaned := self._strip_markdown(clause).strip()):
             return
+        note_spoken(self._adapter, self._chat_id, cleaned)  # a call on open speakers drops its echo
         iterator = iter(self._streamer.stream(cleaned))
         while True:
             # next() runs in a thread so a blocking provider never stalls the loop.

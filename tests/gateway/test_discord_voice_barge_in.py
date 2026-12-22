@@ -96,7 +96,7 @@ async def test_speaker_mode_drops_mic_audio_while_the_bot_talks():
     receiver._on_packet(b"\x80\x78" + b"\x00" * 30)
     assert not receiver._buffers and receiver._packet_debug_count == 0
     assert await asyncio.wait_for(reply, 5) is True
-    assert not receiver._paused  # open again once the bot stops talking
+    await async_wait_until(lambda: not receiver._paused, what="mic open again")  # after the speech's tail
     assert "HEARD in full" in adapter.take_voice_delivery_notice(GID, CHAT, SPEAKER)
     assert adapter.set_voice_speaker_mode(GID, False) and not adapter.set_voice_speaker_mode(999, True)
 
@@ -277,3 +277,64 @@ async def test_a_backchannel_over_the_end_of_a_reply_never_becomes_a_turn():
     for user_id, pcm in utterances:
         await adapter._process_voice_input(GID, user_id, pcm, CHAT)
     adapter._voice_input_callback.assert_not_awaited()  # ...but it was only a backchannel
+
+
+@pytest.mark.asyncio
+async def test_speaker_mode_keeps_the_mic_closed_while_the_speech_tail_plays():
+    """Live call 2026-12-21: on open speakers the end of a reply came back as a new utterance."""
+    adapter, receiver, mixer = _call(speakers=True)
+    reply = asyncio.ensure_future(_reply(adapter, mixer, 0.3))
+    assert await asyncio.wait_for(reply, 5) is True
+    ended = time.monotonic()
+    assert receiver._paused  # the tail still plays from the listener's speakers
+    await async_wait_until(lambda: not receiver._paused, what="mic open again", timeout=3)
+    assert 0.6 <= time.monotonic() - ended <= 1.5  # voice_speakers_tail_ms: 800
+
+
+@pytest.mark.asyncio
+async def test_speaker_mode_tail_follows_config():
+    from plugins.platforms.discord.voice.mic_guard import speakers_tail_seconds
+    assert speakers_tail_seconds({"voice_speakers_tail_ms": 0}) == 0.0
+    assert speakers_tail_seconds({"voice_speakers_tail_ms": "soon"}) == speakers_tail_seconds({}) == 0.8
+    adapter, receiver, mixer = _call()
+    adapter.voice_mic_guard.join(GID, {"voice_speakers_tail_ms": 0})
+    assert adapter.set_voice_speaker_mode(GID, True)
+    assert await asyncio.wait_for(_reply(adapter, mixer, 0.2), 5) is True
+    assert not receiver._paused  # no tail: open at once, as before
+
+
+async def _heard_after_reply(speakers, heard, said="I can hear you just fine. Your words are coming through to me."):
+    """The bot says ``said`` in the call, then the mic hears ``heard``: what reaches the gateway."""
+    from unittest.mock import AsyncMock
+    adapter, receiver, mixer = _call(speakers=speakers)
+    adapter._voice_input_callback = AsyncMock()
+    adapter.note_voice_spoken(str(CHAT), said)
+    assert await asyncio.wait_for(_reply(adapter, mixer, 0.2), 5) is True
+    await async_wait_until(lambda: not receiver._paused, what="mic open again", timeout=3)
+    _live_transcript(adapter, receiver, heard)
+    await _talk(receiver, 0.6)
+    with receiver._lock:
+        receiver._last_packet_time[7] -= 2.0
+    utterances = receiver.check_silence()
+    assert utterances
+    for user_id, pcm in utterances:
+        await adapter._process_voice_input(GID, user_id, pcm, CHAT)
+    return adapter._voice_input_callback
+
+
+@pytest.mark.asyncio
+async def test_speaker_mode_drops_the_bots_own_words_heard_back():
+    """Live call 2026-12-21, 22:07:48: "... Are coming through to me." was the reply's own tail."""
+    callback = await _heard_after_reply(True, "... Are coming through to me.")
+    callback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speakers,heard", [
+    (True, "You can't hear me?"),  # the person's own words still get through between replies
+    (False, "... Are coming through to me."),  # headphones: nothing is dropped as an echo
+])
+async def test_speech_that_is_not_an_echo_on_speakers_still_becomes_a_turn(speakers, heard):
+    callback = await _heard_after_reply(speakers, heard)
+    callback.assert_awaited_once()
+    assert callback.await_args.kwargs["transcript"] == heard

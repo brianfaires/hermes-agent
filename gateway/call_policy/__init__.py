@@ -15,6 +15,8 @@ Modules:
 - ``trace_wiring``: the gateway's side of a call's trace: made at join, handed to the adapter, fed
   the gateway's own marks, closed with the session cost at leave.
 - ``split_requests``: a request said in two breaths runs as one (:class:`SplitRequests`).
+- ``echo``: the bot's own voice heard back through open speakers: what it said lately
+  (:class:`SpokenEcho`) and the gateway's hand-off of each line it will say (``note_spoken``).
 - ``command_replies``: a spoken command's reply is heard as one short line (:func:`spoken_line`)
   unless it names its own spoken form (:class:`SpokenReply`).
 """

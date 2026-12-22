@@ -1559,6 +1559,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # live transcript holds a real word: background talk, a laugh or a long "mm-hmm" never stops
         # it, and such an utterance is dropped. false keeps the stop_ms duration rule.
         "voice_barge_in_needs_words": True,
+        # Speaker mode (`/voice speakers on`): the tail of the bot's speech still plays from your
+        # speakers after it finishes, so the mic stays closed this much longer (0 = reopen at once),
+        # and an utterance that is mostly what the bot said in the last ~20 s is dropped as its own
+        # echo (false keeps it).
+        "voice_speakers_tail_ms": 800,
+        "voice_speakers_drop_echo": True,
         # Synthesize every acknowledgement phrase once when the bot joins a call and keep the audio
         # for the call, so acks play at once (a few dozen short TTS requests per join with a big catalog).
         "voice_ack_cache": True,

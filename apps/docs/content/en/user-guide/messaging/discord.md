@@ -399,6 +399,8 @@ discord:
   voice_barge_in_gap_ms: 250                      # A pause this long ends a run of speech
   voice_barge_in_duck_gain: 0.3                   # The bot's voice level while ducked (0.0-1.0)
   voice_barge_in_needs_words: true                # With live transcription, only a real word stops it
+  voice_speakers_tail_ms: 800                     # Speaker mode: mic stays closed this long after the bot stops
+  voice_speakers_drop_echo: true                  # Speaker mode: drop the bot's own words heard back
   voice_ack_cache: true                           # Synthesize acknowledgements once per call (see below)
   voice_announcements: true                       # Background results wait for a pause in the call (see below)
   voice_endpoint:                 # Silence (ms) that ends a spoken utterance in a voice channel
@@ -959,6 +961,11 @@ becomes a turn. Set `voice_barge_in_needs_words: false` to keep the duration rul
 On open speakers the bot would hear its own voice. Say or type `/voice speakers on` for the current
 call: the microphone then closes while the bot talks, as it did before barge-in, so it cannot answer
 itself (and cannot be interrupted). `/voice speakers off` reopens it. The setting ends with the call.
+The end of the bot's speech still plays from your speakers after it finishes, so in speaker mode the
+microphone stays closed `voice_speakers_tail_ms` (800 ms) longer, and anything it then hears that is
+mostly what the bot said in the last 20 seconds is dropped as its own echo
+(`voice_speakers_drop_echo: false` keeps it). Repeating two or more of the bot's words back to it
+word for word ("Tuesday morning") is dropped too while speaker mode is on.
 
 These settings are read when the bot joins a call: edit them, then have it leave and rejoin. Set
 `voice_barge_in: false` to keep the microphone closed while the bot talks in every call.
