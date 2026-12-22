@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -650,6 +651,40 @@ def gateway_lifecycle_block(
             "error",
         )
     return None
+
+
+@dataclass
+class _ApprovalVerdict:
+    """Outcome of the pre-exec guard pass.
+
+    ``note`` is the audit note attached to the result. ``approved_run`` is True
+    when a human approved it or its caller vetted it via ``force``; it drives
+    the clean-interrupt-slate clear before ``env.execute`` so an approved command
+    can't be SIGINT-killed by a bit that landed during the approval-wait.
+    """
+    note: Optional[str] = None
+    approved_run: bool = False
+
+
+def script_delete_block(
+    *,
+    command: str,
+    env: Any,
+    env_type: str,
+    cwd: str,
+    workdir: Optional[str],
+    session_key: str,
+) -> Optional[str]:
+    """Recursive deletes inside the scripts an approved unattended command runs (``approval.script_scan``).
+    Returns the JSON error string when ``approvals.script_delete_scan: block`` refuses it, else None."""
+    # health: allow PLC0415 -- cron, which the scan reads scripts through, imports the tools package
+    from approval.script_scan import command_block
+    # health: allow PLC0415 -- tools.terminal_tool imports this module at its top, as in self_repo_block
+    from tools.terminal_tool import _resolve_command_cwd
+
+    message = command_block(command, env_type, _resolve_command_cwd(
+        workdir=workdir, default_cwd=getattr(env, "cwd", None) or cwd, session_key=session_key, env_type=env_type))
+    return _blocked_json(message, "blocked") if message else None
 
 
 def self_repo_block(

@@ -784,6 +784,10 @@ def execute_code(
     if not _guard.get("approved", False):
         return _error_result(_guard.get("message") or "execute_code blocked by approval guard.",
                              user_summary=_guard.get("user_summary"))
+    # health: allow PLC0415 -- cron, which the scan reads scripts through, imports the tools package
+    from approval.script_scan import code_block
+    if (_delete_block := code_block(code, env_type)) is not None:
+        return _error_result(_delete_block)
     # Clear a stale interrupt bit that landed during the blocking approval-wait so it can't
     # kill the just-approved run on the first poll. A genuine post-clear interrupt re-sets it.
     if _guard.get("user_approved"):

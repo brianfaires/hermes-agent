@@ -3,6 +3,7 @@
 - ``gate``: the command gate flow and per-session approval state.
 - ``context``: who is asking, from where, under which ``approvals.*`` policy.
 - ``floors``: pre-gate floors, decisions that never reach a prompt.
+- ``script_scan``: recursive deletes inside the scripts an unattended command runs.
 - ``smart``: the auxiliary-LLM risk verdict.
 - ``prompt``: the CLI prompt and the plugin approval transport.
 - ``gateway_wait``: the blocking gateway approval wait.

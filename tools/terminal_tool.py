@@ -1113,8 +1113,9 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 
 
 from tools.terminal_tool_guards import (
-    _foreground_background_guidance, _safe_command_preview, _validate_workdir,
-    gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
+    _ApprovalVerdict, _foreground_background_guidance, _safe_command_preview, _validate_workdir,
+    gateway_lifecycle_block, locked_skill_block, script_delete_block, self_repo_block,
+    trailing_amp_background_command,
 )
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
 from tools.terminal_tool_result import _cwd_fallback_note, finalize_foreground_result
@@ -1279,19 +1280,6 @@ class _Rejected(Exception):
     def __init__(self, result_json: str):
         super().__init__(result_json)
         self.result_json = result_json
-
-
-@dataclass
-class _ApprovalVerdict:
-    """Outcome of the pre-exec guard pass.
-
-    ``note`` is the audit note attached to the result. ``approved_run`` is True
-    when a human approved it or its caller vetted it via ``force``; it drives
-    the clean-interrupt-slate clear before ``env.execute`` so an approved command
-    can't be SIGINT-killed by a bit that landed during the approval-wait.
-    """
-    note: Optional[str] = None
-    approved_run: bool = False
 
 
 def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool) -> _ApprovalVerdict:
@@ -1779,6 +1767,9 @@ def terminal_tool(
             # Pre-exec security checks (floors + dangerous command detection);
             # force: the caller already vetted the command; the floor still runs.
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+            if not force and (blocked := script_delete_block(
+                    command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=cwd_key)):
+                raise _Rejected(blocked)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:

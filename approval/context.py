@@ -496,6 +496,15 @@ def _get_unattended_approval_mode() -> str:
     return _binary_approval_mode("unattended_mode")
 
 
+def _get_script_delete_scan_mode() -> str:
+    """Read ``approvals.script_delete_scan`` as 'off', 'log' or 'block' (default and fallback: log)."""
+    value = _get_approval_config().get("script_delete_scan", "log")
+    if value is False:  # YAML reads a bare ``off`` as a boolean
+        return "off"
+    mode = str(value).lower().strip()
+    return mode if mode in {"off", "block"} else "log"
+
+
 def _get_approval_transport_config() -> tuple[str, str | None]:
     """Return explicitly selected transport and fail-closed fallback mode."""
     try:
