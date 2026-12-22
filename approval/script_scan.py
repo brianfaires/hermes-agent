@@ -11,7 +11,9 @@ and looks for literal recursive deletes. ``approvals.script_delete_scan`` decide
 - ``block``: logged the same way, and the command is refused.
 
 It catches cooperative mistakes and is not a boundary (SECURITY.md 2.4): computed commands, imports,
-build targets (``make``, ``npm run``) and compiled tools are not seen. A script tracked in git is
+build targets (``make``, ``npm run``), scripts behind a launcher it does not know (``npx``, ``xargs``)
+and compiled tools are not seen. A record names the session and tool call, not the command or code,
+which can hold secrets. A script tracked in git is
 skipped. A script that cannot be found or read is logged and never blocked, and an error in the scan
 never stops a command. Callers import this module lazily: ``cron`` imports the approval gate.
 """
@@ -23,6 +25,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -33,10 +36,10 @@ from agent.redact import redact_approval_display
 from approval import context as approval_context
 from approval.detection.shell_heredoc import heredoc_body_spans, iter_heredoc_bodies
 from approval.floors import _command_matches_permanent_allowlist
-from approval.gate import DELETE_ADVICE, _is_permanently_approved, unattended_denial
+from approval.gate import FILE_DELETE_ADVICE, _is_permanently_approved, unattended_denial
 from cron.lifecycle_guard import (
     _executable_name, _executed_command_index, _heredoc_write_targets, _read_referenced_script_checked,
-    _resolve_lenient, _resolved_or_nothing, _shlex_tokens, _split_logical_lines, _split_segments,
+    _resolve_lenient, _resolved_or_nothing, _shlex_tokens, _split_segments,
 )
 from hermes_constants import apply_subprocess_home_env, get_hermes_home
 
@@ -47,12 +50,13 @@ RULE_KEY = "recursive delete in a script"
 LOG_NAME = "script-delete-scan.jsonl"
 _MAX_LOG_BYTES = 5 * 1024 * 1024
 _MAX_SCRIPTS = 16  # per command
+_MAX_SECONDS = 5   # per command; checked between scripts
 _MAX_NESTING = 3   # shell text inside shell text (`bash -c "bash -c ..."`), not script files
 
 
 # --- what counts as a recursive delete --------------------------------------------------------
 
-_RM_FLAG = r"-(?:[dfiIvrR]*[rR][dfiIvrR]*|-recursive)"
+_RM_FLAG = r"-(?:[dfiIvrR]{0,16}[rR][dfiIvrR]{0,16}|-recursive)"
 _QUOTED = r"""(?:"[^"\n]{0,200}"|'[^'\n]{0,200}')"""
 # Shell deletes are looked up one simple command at a time (``_shell_deletes``): one pattern spanning
 # "rm ... -r" retries from every ``rm`` and takes seconds on a long line.
@@ -74,12 +78,12 @@ _CODE_RULES = (
 )
 _COMMENT_LINE_RE = re.compile(r"^[ \t]*(?:#|//).*$", re.MULTILINE)
 _MAX_HITS = 10  # recorded per script
-_MAX_EXCERPT_LINE = 2000  # a longer line is not shown: cutting it could split a secret the redactor knows
+_MAX_EXCERPT = 2000  # a longer delete is not shown: cutting it could split a secret the redactor knows
 
 
 @dataclass(frozen=True)
 class Hit:
-    """One recursive delete: its rule, 1-based line and the redacted line text."""
+    """One recursive delete: its rule, 1-based line and redacted text."""
     rule: str
     line: int
     excerpt: str
@@ -109,13 +113,16 @@ def find_deletes(text: str) -> list[Hit]:
     found = list(islice(_shell_deletes(joined), _MAX_HITS))
     for rule, pattern in _CODE_RULES:
         found += islice(_code_deletes(code, rule, pattern), _MAX_HITS)
-    hits = []
-    for offset, rule in sorted(found)[:_MAX_HITS]:
-        end = code.find("\n", offset)
-        line = code[code.rfind("\n", 0, offset) + 1:end if end != -1 else len(code)].strip()
-        shown = redact_approval_display(line)[:200] if len(line) <= _MAX_EXCERPT_LINE else "(line too long to show)"
-        hits.append(Hit(rule, code.count("\n", 0, offset) + 1, shown))
-    return hits
+    return [Hit(rule, code.count("\n", 0, offset) + 1, _excerpt(code, offset))
+            for offset, rule in sorted(found)[:_MAX_HITS]]
+
+
+def _excerpt(code: str, offset: int) -> str:
+    """The delete at *offset* without the rest of its line, which can hold a password. Redacted
+    whatever ``security.redact_secrets`` says."""
+    match = _SIMPLE_COMMAND_RE.match(code, offset)
+    text = match[0].strip() if match else ""
+    return redact_approval_display(text, force=True)[:200] if len(text) <= _MAX_EXCERPT else "(too long to show)"
 
 
 # --- which scripts a command runs -------------------------------------------------------------
@@ -142,7 +149,7 @@ class _Interpreter:
 
 _INTERPRETERS = (
     _Interpreter(re.compile(r"(?:ba|da|k|z)?sh"), re.compile(r"-[a-zA-Z]*c"),
-                 value_options=frozenset({"-O", "+O", "-o", "+o", "--rcfile", "--init-file"}), is_shell=True),
+                 value_options=frozenset({"--rcfile", "--init-file"}), is_shell=True),
     _Interpreter(re.compile(r"(?:python|pypy)[\d.]*"), re.compile(r"-[a-zA-Z]*c"), re.compile(r"-[a-zA-Z]*m"),
                  value_options=frozenset({"-W", "-X", "--check-hash-based-pycs"})),
     _Interpreter(re.compile(r"node(?:js)?|deno|bun|tsx|ts-node"), re.compile(r"-e|-p|-pe|--eval|--print"),
@@ -153,7 +160,9 @@ _UV_VALUE_OPTIONS = frozenset({
     "--with", "--with-requirements", "--with-editable", "-p", "--python", "--project", "--directory",
     "--extra", "--group", "--env-file", "--index-url", "--package",
 })
+_SHELL_VALUE_CLUSTER_RE = re.compile(r"[-+][a-zA-Z]*[oO]")  # `-o pipefail`, `-euo pipefail`
 _SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"})
+_APPEND_RE = re.compile(r">>|\btee\s+(?:-\w*a|--append)")
 _ASSIGNMENT_RE = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
 _VARIABLE_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 _SCRIPT_SUFFIXES = (".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts")
@@ -167,13 +176,63 @@ def _command_env() -> dict[str, str]:
     return env
 
 
+def _logical_lines(text: str) -> Iterator[tuple[str, list[str]]]:
+    """``(line, substitutions)`` per shell line: comments dropped, continued lines joined, newlines in
+    quotes kept. *substitutions* holds the commands inside ``"$(...)"`` and backticks, which the
+    tokenizer sees as one word."""
+    line: list[str] = []
+    substitutions: list[str] = []
+    quote, index = "", 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and quote != "'":
+            if text[index + 1:index + 2] != "\n":
+                line.append(text[index:index + 2])
+            index += 2
+            continue
+        if char == "#" and not quote and (not line or line[-1] in " \t;&|()"):
+            end = text.find("\n", index)
+            index = len(text) if end == -1 else end
+            continue
+        if char == "\n" and not quote:
+            yield "".join(line), substitutions
+            line, substitutions = [], []
+            index += 1
+            continue
+        if char == quote:
+            quote = ""
+        elif char in "'\"" and not quote:
+            quote = char
+        elif quote != "'" and (char == "`" or (quote and text.startswith("$(", index))):
+            end = text.find("`", index + 1) if char == "`" else _closing_paren(text, index + 2)
+            if end != -1:
+                substitutions.append(text[index + (1 if char == "`" else 2):end])
+                line.append("$_")  # its output is unknown here
+                index = end + 1
+                continue
+        line.append(char)
+        index += 1
+    yield "".join(line), substitutions
+
+
+def _closing_paren(text: str, start: int) -> int:
+    depth = 1
+    for index in range(start, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[index], 0)
+        if depth == 0:
+            return index
+    return -1
+
+
 class _Walk:
     """Finds the scripts one command runs, following its ``cd`` and plain variable assignments."""
 
     def __init__(self, cwd: str) -> None:
         self.cwd: str | None = cwd
         self.variables = _command_env()
-        self.written: dict[Path, list[str]] = {}  # files this command's heredocs write before running them
+        self.variables.pop("_", None)  # `$_` stands for unknown output, see _logical_lines
+        # Files this command's heredocs write before running them: their text, and whether the old text stays.
+        self.written: dict[Path, tuple[str, bool]] = {}
 
     def scripts(self, command: str, depth: int = 0) -> Iterator[Script]:
         """Scripts *command* runs, in order."""
@@ -184,7 +243,10 @@ class _Walk:
             visible.append(command[end:start])
             end = stop
         visible.append(command[end:])
-        for line in _split_logical_lines("".join(visible).replace("\\\n", "")):
+        for line, substitutions in _logical_lines("".join(visible)):
+            for inner in substitutions:
+                if depth < _MAX_NESTING:
+                    yield from self._child().scripts(inner, depth + 1)
             try:
                 tokens = _shlex_tokens(line, ";&|()<>")
             except ValueError:
@@ -197,10 +259,19 @@ class _Walk:
             yield from self._line(tokens, body, depth)
 
     def _note_written(self, unit: str, body: str) -> None:
+        appends = _APPEND_RE.search(unit) is not None
         for target in _heredoc_write_targets(unit):
             path = self._path(target)
             if path is not None:
-                self.written.setdefault(_resolve_lenient(path), []).append(body)
+                key = _resolve_lenient(path)
+                before, keeps_old = self.written.get(key, ("", True)) if appends else ("", False)
+                self.written[key] = (before + body + "\n", keeps_old)
+
+    def _child(self) -> _Walk:
+        """A subshell: it starts from this state, and its ``cd`` and assignments end with it."""
+        child = _Walk("")
+        child.cwd, child.variables, child.written = self.cwd, dict(self.variables), self.written
+        return child
 
     def _line(self, tokens: list[str], body: str | None, depth: int) -> Iterator[Script]:
         outer: list[str | None] = []
@@ -237,6 +308,12 @@ class _Walk:
         if index is None:
             return
         words = words[index:]
+        if "$" in words[0]:  # `P=.venv/bin/python; $P script.py`
+            expanded = (self._expand(words[0]) or "").split()
+            index = _executed_command_index(expanded)
+            if index is None:
+                return
+            words = expanded[index:] + words[1:]
         name = _executable_name(words[0])
         if name in ("cd", "pushd"):
             target = next((word for word in words[1:] if not word.startswith("-")), "~")
@@ -249,47 +326,50 @@ class _Walk:
                 return
             name = _executable_name(words[0])
             if name.endswith(".py"):
-                yield self._file(words[0], "file")
+                yield from self._file(words[0], "file")
                 return
         interpreter = next((spec for spec in _INTERPRETERS if spec.name.fullmatch(name)), None)
         if interpreter is not None:
             yield from self._interpreted(interpreter, words[1:], stdin, piped, body, depth)
         elif name in (".", "source") and len(words) > 1:
-            yield self._file(words[1], "file")
+            yield from self._file(words[1], "file")
         elif words[0].strip("/") and ("/" in words[0] or name.endswith(_SCRIPT_SUFFIXES)):
-            yield self._file(words[0], "direct")
+            yield from self._file(words[0], "direct")
 
     def _interpreted(self, spec: _Interpreter, args: list[str], stdin: str | None, piped: list[str] | None,
                      body: str | None, depth: int) -> Iterator[Script]:
         if spec.subcommand and args[:1] == [spec.subcommand]:
             args = args[1:]
-        for position, arg in enumerate(args):
-            operand = args[position + 1] if position + 1 < len(args) else None
+        index = 0
+        while index < len(args) and args[index] != "-" and args[index].startswith(("-", "+")):
+            arg, operand = args[index], args[index + 1] if index + 1 < len(args) else None
+            if arg == "--":
+                index += 1
+                break
             if spec.code_flag.fullmatch(arg) and operand is not None:
                 yield from self._inline(operand, "inline", spec, depth)
                 return
             if spec.module_flag and spec.module_flag.fullmatch(arg) and operand is not None:
                 yield from self._module(operand)
                 return
-            if arg == "-" or not arg.startswith(("-", "+")):
-                break
-        rest = _drop_options(args, spec.value_options)
+            takes_value = arg in spec.value_options or (spec.is_shell and _SHELL_VALUE_CLUSTER_RE.fullmatch(arg))
+            index += 2 if takes_value else 1
+        rest = args[index:]
         if rest and rest[0] != "-":
-            yield self._file(rest[0], "file")
+            yield from self._file(rest[0], "file")
         elif body is not None:
             yield from self._inline(body, "heredoc", spec, depth)
         elif stdin is not None:
-            yield self._file(stdin, "file")
+            yield from self._file(stdin, "file")
         elif piped and piped[0] == "cat":
-            yield from (self._file(word, "file") for word in piped[1:] if not word.startswith("-"))
+            for word in piped[1:]:
+                if not word.startswith("-"):
+                    yield from self._file(word, "file")
 
     def _inline(self, text: str, kind: str, spec: _Interpreter, depth: int) -> Iterator[Script]:
         yield Script(kind, text=text)
         if spec.is_shell and depth < _MAX_NESTING:
-            # A child shell's `cd` and assignments end with it.
-            child = _Walk("")
-            child.cwd, child.variables, child.written = self.cwd, dict(self.variables), self.written
-            yield from child.scripts(text, depth + 1)
+            yield from self._child().scripts(text, depth + 1)
 
     def _module(self, name: str) -> Iterator[Script]:
         base = self._path(name.replace(".", "/"))
@@ -300,12 +380,18 @@ class _Walk:
                 yield Script("module", path=path)
                 return
 
-    def _file(self, word: str, kind: str) -> Script:
+    def _file(self, word: str, kind: str) -> Iterator[Script]:
         path = self._path(word)
         if path is None:
-            return Script(kind, problem=f"cannot tell which file {word!r} is")
-        bodies = self.written.get(_resolve_lenient(path))
-        return Script(kind, path=path, text="\n".join(bodies) if bodies else None)
+            yield Script(kind, problem="its path is only known when the command runs")
+            return
+        if (path / "__main__.py").is_file():  # `python3 package_dir`
+            path /= "__main__.py"
+        text, keeps_old = self.written.get(_resolve_lenient(path), (None, True))
+        if keeps_old and (text is None or path.exists()):
+            yield Script(kind, path=path)
+        if text is not None:
+            yield Script(kind, path=path, text=text)
 
     def _expand(self, word: str) -> str | None:
         """*word* with its variables filled in, or None when one is unknown here."""
@@ -386,6 +472,8 @@ def _examine(script: Script) -> _Finding | None:
     if text is None and script.path is not None:
         if script.path.exists():
             text, _unsafe, problem = _read_referenced_script_checked(script.path)
+            if text is None:
+                problem = problem or "could not be read"
         else:
             problem = "not found"
     if problem is not None:
@@ -411,14 +499,18 @@ def _append(records: list[dict]) -> None:
         os.close(fd)
 
 
-def _judge(tool: str, shown: str, scripts: Iterator[Script], context, mode: str) -> str | None:
+def _judge(tool: str, scripts: Iterator[Script], context, mode: str) -> str | None:
     """Log what *scripts* contain; the refusal text when *mode* blocks a hit."""
     findings, seen = [], set()
+    deadline = time.monotonic() + _MAX_SECONDS
     for script in scripts:
         if script in seen:
             continue
         if len(seen) >= _MAX_SCRIPTS:
             findings.append(_Finding("limit", problem=f"only the first {_MAX_SCRIPTS} scripts were read"))
+            break
+        if time.monotonic() > deadline:
+            findings.append(_Finding("limit", problem=f"the scan stopped after {_MAX_SECONDS} s"))
             break
         seen.add(script)
         if (finding := _examine(script)) is not None:
@@ -430,20 +522,23 @@ def _judge(tool: str, shown: str, scripts: Iterator[Script], context, mode: str)
     shared = {
         "time": datetime.now(UTC).isoformat(timespec="seconds"), "mode": mode, "tool": tool,
         "context": context.name, "session": approval_context._approval_session_id.get(),
-        "card": os.environ.get("HERMES_KANBAN_TASK", ""), "command": redact_approval_display(shown)[:500],
+        "tool_call": approval_context._approval_tool_call_id.get(), "card": os.environ.get("HERMES_KANBAN_TASK", ""),
     }
-    _append([
-        {**shared, "result": "unread" if not finding.hits else "blocked" if blocked else "would_block",
-         **asdict(finding)} for finding in findings])
+    try:
+        _append([
+            {**shared, "result": "unread" if not finding.hits else "blocked" if blocked else "would_block",
+             **asdict(finding)} for finding in findings])
+    except OSError:  # a refusal does not depend on its record
+        logger.warning("script delete scan could not write %s", LOG_NAME, exc_info=True)
     if not blocked or hit is None:
         return None
     where = hit.path or ("the script" if tool == "execute_code" else "the inline script")
     return context.block_message(
         f"{where} contains a recursive delete ({hit.hits[0].rule}, line {hit.hits[0].line})",
-        noun="deletes inside scripts", advice=DELETE_ADVICE)
+        noun="deletes inside scripts", advice=FILE_DELETE_ADVICE)
 
 
-def _guarded(tool: str, shown: str, env_type: str, scripts) -> str | None:
+def _guarded(tool: str, env_type: str, scripts) -> str | None:
     if env_type != "local":  # a remote backend's scripts are not on this host
         return None
     try:
@@ -451,7 +546,7 @@ def _guarded(tool: str, shown: str, env_type: str, scripts) -> str | None:
         if mode == "off" or _is_permanently_approved(RULE_KEY):
             return None
         context = unattended_denial(env_type)
-        return None if context is None else _judge(tool, shown, scripts(), context, mode)
+        return None if context is None else _judge(tool, scripts(), context, mode)
     except Exception:
         # Advisory check on a command every other guard already allowed: never the reason it fails.
         logger.warning("script delete scan failed; the %s call runs unscanned", tool, exc_info=True)
@@ -462,9 +557,9 @@ def command_block(command: str, env_type: str, cwd: str) -> str | None:
     """Scan the scripts terminal *command* runs from *cwd*; refusal text, or None to run it."""
     if _command_matches_permanent_allowlist(command):
         return None
-    return _guarded("terminal", command, env_type, lambda: _Walk(cwd).scripts(command))
+    return _guarded("terminal", env_type, lambda: _Walk(cwd).scripts(command))
 
 
 def code_block(code: str, env_type: str) -> str | None:
     """Scan an ``execute_code`` script; refusal text, or None to run it."""
-    return _guarded("execute_code", code, env_type, lambda: iter([Script("inline", text=code)]))
+    return _guarded("execute_code", env_type, lambda: iter([Script("inline", text=code)]))

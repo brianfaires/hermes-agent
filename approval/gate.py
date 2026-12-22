@@ -921,11 +921,24 @@ def _allowlisted(command: str) -> dict:
 
 # A refused delete must not send the agent looking for another way to run it: a delete inside a
 # script passes a guard that reads only the command text.
-DELETE_ADVICE = (
-    "Do not run this delete another way (script, interpreter or other tool). If the task allows it, use "
-    "`gio trash`. Otherwise block the card with the exact paths, or report them if you have no card."
-)
+_DELETE_ADVICE = "Do not run this delete another way (script, interpreter or other tool). "
+FILE_DELETE_ADVICE = _DELETE_ADVICE + (
+    "If the task allows it, use `gio trash`. Otherwise block the card with the exact paths, or report "
+    "them if you have no card.")
+_OTHER_DELETE_ADVICE = _DELETE_ADVICE + (
+    "Block the card with exactly what needs deleting, or report it if you have no card.")
 _DELETE_FINDING_RE = re.compile(r"\bdelet|\brm\b|\bwipe\b", re.IGNORECASE)
+# Deletes of files; the other matches are containers, branches, database rows and services.
+_FILE_DELETE_FINDING_RE = re.compile(
+    r"recursive delete|destructive delete|delete in root path|xargs with rm|\bfind -|delete/move/wipe|untracked files",
+    re.IGNORECASE)
+
+
+def _refusal_advice(description: str) -> dict[str, str]:
+    """``advice`` for a refused command; empty (the default advice) when it deletes nothing."""
+    if not _DELETE_FINDING_RE.search(description):
+        return {}
+    return {"advice": FILE_DELETE_ADVICE if _FILE_DELETE_FINDING_RE.search(description) else _OTHER_DELETE_ADVICE}
 
 
 def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
@@ -940,8 +953,7 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
     pending = _unapproved_findings(command, _is_permanently_approved)
     if pending is not None:
         keys, description = pending
-        subject = f"Command flagged as dangerous ({description})"
-        result = block(subject, advice=DELETE_ADVICE) if _DELETE_FINDING_RE.search(description) else block(subject)
+        result = block(f"Command flagged as dangerous ({description})", **_refusal_advice(description))
         if ctx.name == "single_query":
             result.update(pattern_key=keys[0], description=description)
         return result

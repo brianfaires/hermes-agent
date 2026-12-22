@@ -299,16 +299,19 @@ dangerous command, `approvals.script_delete_scan` also covers the code the comma
 | `block` | The delete is recorded, and the command is refused. |
 
 Records go to `logs/script-delete-scan.jsonl` in the profile's Hermes home, one JSON object per script: the
-time, command, script path, matching lines and `result` (`would_block`, `blocked`, or `unread` for a script
-that could not be found or read). At 5 MB the file is renamed to `script-delete-scan.jsonl.1`, replacing the previous one.
+time, session, tool call, script path, matching deletes and `result` (`would_block`, `blocked`, or `unread` for a
+script that could not be found or read). The command itself is not recorded, because it can hold secrets; look it up by
+session and tool call. At 5 MB the file is renamed to `script-delete-scan.jsonl.1`, replacing the previous one.
 
 The scan reads shell, Python and Node script files, inline code (`-c`, `-e`, heredocs) and `execute_code`
-scripts on the `local` backend. It looks for `rm -r`, `find -delete`, `shutil.rmtree` and Node's recursive
-`fs.rm`. It skips scripts tracked in git, and a script it cannot read never blocks a command. To trust script
-deletes on a profile, add `recursive delete in a script` to `command_allowlist`.
+scripts. It looks for `rm -r`, `find -delete`, `shutil.rmtree` and Node's recursive `fs.rm`. It skips scripts
+tracked in git, and a script it cannot read never blocks a command. To trust script deletes on a profile, add
+`recursive delete in a script` to `command_allowlist`. A command that an allowlist pattern already covers, such as
+`python3 *`, is not scanned.
 
-It catches mistakes and is not a boundary: it does not follow imports, scripts started by other scripts,
-`make` or `npm run` targets, or a command built at run time.
+It catches mistakes and is not a boundary. It does not follow imports, scripts started by other scripts, `make` or
+`npm run` targets, launchers such as `npx`, `poetry run`, `xargs` or `flock`, or a command built at run time. It covers
+only the `local` backend, not Docker with host mounts.
 
 ### `execute_code` Scripts [#execute-code-scripts]
 
