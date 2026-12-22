@@ -715,3 +715,25 @@ def test_each_streamed_clause_is_noted_as_spoken_for_the_call():
         assert adapter.noted == [("voice", "I can hear you just fine."), ("voice", "Your words are coming through.")]
 
     _run_test(run)
+
+
+def test_streamed_speech_counts_toward_the_calls_synthesized_characters():
+    """The call line's ``tts_chars`` is what the call bought from the TTS provider, streamed replies included."""
+    from gateway.call_policy.trace import CallTrace
+    lines = []
+    trace = CallTrace("guild=1", emit=lines.append)
+
+    class TracedAdapter(FakeVoiceAdapter):
+        def voice_call_trace_for_chat(self, chat_id):
+            return trace if chat_id == "voice" else None
+
+    async def run(loop):
+        consumer = _make_consumer(TracedAdapter(), "voice", loop, FakeStreamer(chunks_per_clause=1))
+        consumer.start()
+        consumer.on_delta("I can hear you **just fine**. ")
+        consumer.finish()
+        assert await consumer.wait_complete(timeout=5.0)
+
+    _run_test(run)
+    trace.finish(None)
+    assert f"tts_chars={len('I can hear you just fine.')} " in lines[-1]
