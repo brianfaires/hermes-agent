@@ -393,6 +393,11 @@ discord:
   voice_channel_inactivity_timeout_seconds: 300  # Set 0 to stay in VC until explicit /voice leave
   voice_channel_inactivity_cycles: 3              # Silent intervals until leaving; a spoken check-in after each but the last
   voice_playback_timeout_seconds: 120             # Minimum playback watchdog; long clips get duration+padding
+  voice_barge_in: true                            # Talking over the bot ducks, then stops it (see "Talking over the bot")
+  voice_barge_in_duck_ms: 200                     # Speech that ducks the bot's voice
+  voice_barge_in_stop_ms: 600                     # Continuous speech that stops it
+  voice_barge_in_gap_ms: 250                      # A pause this long ends a run of speech
+  voice_barge_in_duck_gain: 0.3                   # The bot's voice level while ducked (0.0-1.0)
   allow_mentions:                 # What the bot is allowed to ping (safe defaults)
     everyone: false               # @everyone / @here pings (default: false)
     roles: false                  # @role pings (default: false)
@@ -922,6 +927,23 @@ Notes:
 - `ambient_path` accepts any file `ffmpeg` can decode; it's looped seamlessly. Leave it empty to use the built-in synthesised pad (no asset needed).
 - All settings live in `config.yaml` (not `.env`) — they're behavioral, not secrets.
 - When `voice_fx.enabled` is `false`, voice playback uses the original one-shot path and nothing changes.
+
+### Talking over the bot (barge-in)
+
+With the mixer on, the bot keeps listening while it talks, so you can interrupt it. Once you have
+been talking for `voice_barge_in_duck_ms` (200 ms) its voice drops to `voice_barge_in_duck_gain`;
+after `voice_barge_in_stop_ms` (600 ms) of continuous speech it stops, and what you say becomes a
+normal turn. Speech that ends sooner, such as "mm-hmm" or "yeah", is a backchannel: the bot's
+voice returns to full volume and those words are dropped, never answered. A pause longer than
+`voice_barge_in_gap_ms` (250 ms) ends a run of speech. This covers the spoken reply, progress
+lines and acknowledgements alike, and the agent is told how much of a cut-off reply you heard.
+
+On open speakers the bot would hear its own voice. Say or type `/voice speakers on` for the current
+call: the microphone then closes while the bot talks, as it did before barge-in, so it cannot answer
+itself (and cannot be interrupted). `/voice speakers off` reopens it. The setting ends with the call.
+
+These settings are read when the bot joins a call: edit them, then have it leave and rejoin. Set
+`voice_barge_in: false` to keep the microphone closed while the bot talks in every call.
 
 
 ## Forum Channels

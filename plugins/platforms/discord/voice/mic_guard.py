@@ -1,0 +1,170 @@
+"""The call's microphone while the bot talks: closed (echo prevention) or open for barge-in.
+
+Every place a Discord call speaks (the whole-file reply and acks, the streamed reply, progress lines,
+announcements) holds :meth:`MicGuard.bot_speaking` for as long as its speech can play. What the
+guard does depends on the call, as configured when the bot joined it:
+
+- **Barge-in** (``discord.voice_barge_in``, the default, with the mixer installed): the mic stays
+  open. A watcher samples whether anyone's audio is arriving and feeds the barge-in rule
+  (``gateway/call_policy/barge_in.py``): the bot's speech ducks, stops (every holder's ``stop`` runs
+  and its :attr:`SpeechHold.stopped` is set, so the speaker reports the cut), or returns to full
+  volume after a backchannel, whose audio is dropped so it never becomes a turn. Speech that stops
+  the bot keeps buffering and ends as a normal turn.
+- **Speaker mode** (``/voice speakers on`` for the current call), barge-in off, or no mixer: the
+  receiver is paused while the bot talks, so the call's speakers never feed the bot's own voice back
+  as a new turn.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Callable, Optional
+
+from gateway.call_policy.barge_in import BargeInAction, BargeInDetector, BargeInThresholds
+
+logger = logging.getLogger(__name__)
+
+# How often the watcher samples the call while the bot talks (Discord sends a packet per 20 ms).
+TICK_SECONDS = 0.02
+# Audio this recent counts as "someone is talking now".
+PRESENT_WINDOW_SECONDS = 0.1
+
+
+@dataclass
+class SpeechHold:
+    """One speaker's hold on the mic. ``stopped`` once a barge-in stopped its speech."""
+
+    stop: Callable[[], Any]
+    stopped: bool = False
+
+
+class _Muted:
+    """A paused receiver, resumed once by :meth:`release`."""
+
+    def __init__(self, receiver: Any):
+        self._receiver = receiver
+        if receiver is not None:
+            receiver.pause()
+
+    def release(self) -> None:
+        receiver, self._receiver = self._receiver, None
+        if receiver is not None:
+            receiver.resume()
+
+
+@dataclass
+class _Episode:
+    """One stretch of bot speech in a barge-in call, from the first hold to the last."""
+
+    detector: BargeInDetector
+    holds: list[SpeechHold] = field(default_factory=list)
+    task: Optional[asyncio.Task] = None
+
+
+@dataclass
+class _Call:
+    receiver: Any  # the call this state belongs to: a rejoin has a new receiver
+    barge_in: bool
+    thresholds: BargeInThresholds
+    speakers: bool = False
+    episode: Optional[_Episode] = None
+
+
+def barge_in_enabled(discord_cfg: Any) -> bool:
+    """``discord.voice_barge_in`` (default on); only an explicit false turns it off."""
+    raw = discord_cfg.get("voice_barge_in", True) if isinstance(discord_cfg, dict) else True
+    return str(raw).strip().lower() not in {"false", "0", "no", "off"}
+
+
+class MicGuard:
+    """One adapter's mic policy, per guild call."""
+
+    def __init__(self, adapter: Any):
+        self._adapter = adapter
+        self._calls: dict[int, _Call] = {}
+
+    def join(self, guild_id: int, discord_cfg: Any) -> None:
+        """The bot joined a call: fix its barge-in settings from config for the call's lifetime."""
+        receiver = self._adapter._voice_receivers.get(guild_id)
+        self._calls[guild_id] = _Call(receiver, barge_in_enabled(discord_cfg),
+                                      BargeInThresholds.from_config(discord_cfg))
+        logger.info("Voice barge-in %s for this call (guild=%d)",
+                    "on" if self._calls[guild_id].barge_in else "off", guild_id)
+
+    def forget(self, guild_id: int) -> None:
+        call = self._calls.pop(guild_id, None)
+        if call is not None and call.episode is not None and call.episode.task is not None:
+            call.episode.task.cancel()
+
+    def set_speakers(self, guild_id: int, on: bool) -> bool:
+        """Speaker mode for the current call; False when the bot is in no call there."""
+        call = self._current(guild_id)
+        if call is None:
+            return False
+        call.speakers = bool(on)
+        logger.info("Voice speaker mode %s (guild=%d)", "on" if on else "off", guild_id)
+        return True
+
+    def _current(self, guild_id: int) -> Optional[_Call]:
+        call = self._calls.get(guild_id)
+        receiver = self._adapter._voice_receivers.get(guild_id)
+        return call if call is not None and receiver is not None and call.receiver is receiver else None
+
+    def mute(self, guild_id: int) -> _Muted:
+        """Close the mic now, whatever the call's mode (speech with no mixer to duck or stop)."""
+        return _Muted(self._adapter._voice_receivers.get(guild_id))
+
+    @contextlib.asynccontextmanager
+    async def bot_speaking(self, guild_id: int, stop: Callable[[], Any]) -> AsyncIterator[SpeechHold]:
+        """Hold the mic while the bot's speech can play; ``stop`` ends that speech on a barge-in."""
+        hold = SpeechHold(stop)
+        call = self._current(guild_id)
+        listening = call is not None and call.barge_in and not call.speakers
+        mixer = self._adapter._voice_mixers.get(guild_id) if listening else None
+        if call is None or mixer is None:
+            muted = self.mute(guild_id)
+            try:
+                yield hold
+            finally:
+                muted.release()
+            return
+        episode = call.episode
+        if episode is None:
+            episode = call.episode = _Episode(BargeInDetector(call.thresholds))
+            episode.task = asyncio.ensure_future(self._watch(guild_id, call, episode, mixer))
+        episode.holds.append(hold)
+        try:
+            yield hold
+        finally:
+            episode.holds.remove(hold)
+            if not episode.holds and call.episode is episode:
+                call.episode = None  # its watcher sees no holds and ends
+
+    async def _watch(self, guild_id: int, call: _Call, episode: _Episode, mixer: Any) -> None:
+        receiver, th = call.receiver, call.thresholds
+        try:
+            while episode.holds:
+                talking = receiver.someone_speaking(window=PRESENT_WINDOW_SECONDS, min_speech=0.0)
+                action = episode.detector.feed(time.monotonic(), talking)
+                if action is BargeInAction.DUCK:
+                    mixer.set_speech_level(th.duck_gain)
+                elif action is BargeInAction.BACKCHANNEL:
+                    mixer.set_speech_level(1.0)
+                    receiver.discard_pending()  # "mm-hmm" never becomes a turn
+                    logger.info("Voice barge-in: a short interjection was ignored (guild=%d)", guild_id)
+                elif action is BargeInAction.STOP:
+                    logger.info("Voice barge-in: someone talked over the bot; its speech stopped (guild=%d)",
+                                guild_id)
+                    if call.episode is episode:
+                        call.episode = None  # speech after this starts a fresh episode
+                    for hold in list(episode.holds):
+                        hold.stopped = True
+                        hold.stop()
+                    return
+                await asyncio.sleep(TICK_SECONDS)
+        finally:
+            mixer.set_speech_level(1.0)

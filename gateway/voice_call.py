@@ -1,5 +1,5 @@
 """Fork-owned half of a gateway voice call: spoken event acknowledgements, plugin-join adoption, the
-STT profile scope, the transcript echo and ``/voice repeat``. ``gateway/run_voice.py`` composes
+STT profile scope, the transcript echo, ``/voice repeat`` and ``/voice speakers``. ``gateway/run_voice.py`` composes
 :class:`GatewayVoiceCallMixin`; ``gateway.run`` internals are imported inside bodies (import cycle)."""
 
 from __future__ import annotations
@@ -195,6 +195,18 @@ class GatewayVoiceCallMixin:
         owner = getattr(adapter, "_owner_profile", None)
         home = lifecycle._routed_profile_home(owner) if isinstance(owner, str) and owner else None
         return lifecycle._async_scope_or_null(_async_profile_runtime_scope, home)
+
+    def _voice_speakers_command(self, event: MessageEvent, choice: list[str]) -> str:
+        """``/voice speakers on|off``: speaker mode for the call bound to this chat, until it ends.
+        On, the mic closes while the bot talks (open speakers would feed it its own voice); off,
+        talking over the bot interrupts it again (barge-in)."""
+        if choice not in (["on"], ["off"]):
+            return t("gateway.voice.speakers_usage")
+        guild_id = self._voice_ack_guild_for(event.source)
+        set_mode = getattr(self._delivery_adapter_for(event.source), "set_voice_speaker_mode", None)
+        if guild_id is None or not callable(set_mode) or not set_mode(guild_id, choice == ["on"]):
+            return t("gateway.voice.channel_not_joined")
+        return t("gateway.voice.speakers_on" if choice == ["on"] else "gateway.voice.speakers_off")
 
     async def _voice_repeat_last_reply(self, event: MessageEvent) -> str:
         """``/voice repeat``: the session's last assistant reply, returned as this command's reply,

@@ -9,6 +9,7 @@ back: the mixer module and the logger come from the adapter itself (``_mixer_mod
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -17,9 +18,16 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional
 
 from agent.i18n import t
 from gateway.platforms.base import SendResult
+from hermes_cli.config import read_raw_config
 from plugins.platforms.discord.voice import delivery as voice_delivery
+from plugins.platforms.discord.voice.mic_guard import MicGuard
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 from plugins.platforms.discord.voice_acknowledgements import select_phrase
+
+
+def _discord_config() -> dict[str, Any]:
+    discord_cfg = (read_raw_config() or {}).get("discord")
+    return discord_cfg if isinstance(discord_cfg, dict) else {}
 
 
 class DiscordCallSpeechMixin:
@@ -37,6 +45,31 @@ class DiscordCallSpeechMixin:
 
     # How long a started reply may sit silent on a stalled clip synthesis before it ends there.
     STREAMED_TTS_STALL_SECONDS = 12.0
+
+    @property
+    def voice_mic_guard(self) -> MicGuard:
+        """The call mic policy (``voice/mic_guard.py``), created on first use."""
+        guard = self.__dict__.get("_voice_mic_guard")
+        return guard if guard is not None else self.__dict__.setdefault("_voice_mic_guard", MicGuard(self))
+
+    async def _voice_call_joined(self, guild_id: int) -> None:
+        """The bot just joined a call (receiver and mixer installed): read the call's switches from
+        the owner profile's config, so an edit takes effect at the next join."""
+        scope = getattr(self, "_voice_stt_scope", None)
+        async with (scope() if callable(scope) else contextlib.nullcontext()):
+            discord_cfg = await asyncio.to_thread(_discord_config)
+        self.voice_mic_guard.join(guild_id, discord_cfg)
+
+    def _forget_voice_call(self, guild_id: int) -> None:
+        """The call ended: drop its per-call state."""
+        self.voice_progress_lines.forget(guild_id)
+        voice_delivery.ledger_for(self).clear(guild_id)
+        self.voice_mic_guard.forget(guild_id)
+
+    def set_voice_speaker_mode(self, guild_id: int, on: bool) -> bool:
+        """``/voice speakers on|off``: close the mic while the bot talks, for this call only. False
+        when the bot is not in a call there."""
+        return self.voice_mic_guard.set_speakers(guild_id, on)
 
     def _streaming_voice_guild(self, chat_id: str) -> Optional[int]:
         """Guild whose connected call is bound to ``chat_id`` and plays through a mixer, else None."""

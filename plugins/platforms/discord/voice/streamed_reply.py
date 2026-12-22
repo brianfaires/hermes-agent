@@ -20,6 +20,9 @@ from plugins.platforms.discord.voice.delivery import REPLY, current_reply_speake
 
 logger = logging.getLogger(__name__)
 
+# Why a spoken item stopped early when someone in the call talked over it (barge-in).
+TALKED_OVER = "someone started talking over it"
+
 
 class MixerSpeech:
     """One utterance on a call's mixer: grows clip by clip, plays silence while it waits on the
@@ -149,33 +152,37 @@ async def _wait_drained(adapter: Any, speech: MixerSpeech, guild_id: int, mixer:
                     guild_id)
 
 
-def _record_reply(adapter: Any, guild_id: int, speech: MixerSpeech, ended: list[str]) -> None:
+def _record_reply(adapter: Any, guild_id: int, speech: MixerSpeech, ended: list[str], *,
+                  talked_over: bool = False) -> None:
     """How much of the reply the call heard, for the person it answers. A producer that gave up
     partway leaves no full length to compare against."""
     cut, heard, total = speech.delivery()
+    reason = "stopped or interrupted" if cut else ended[0] if ended else ""
     record_spoken(adapter, guild_id, REPLY, "", cut or bool(ended), heard, total if cut else None,
-                  reason="stopped or interrupted" if cut else ended[0] if ended else "",
-                  speaker=current_reply_speaker())
+                  reason=TALKED_OVER if cut and talked_over else reason, speaker=current_reply_speaker())
 
 
 async def play_clips(adapter: Any, voice_mixer: Any, guild_id: int, mixer: Any,
                      clips: AsyncIterator[str], complete: Optional[Callable[[], bool]] = None) -> bool:
     """Speak ``clips`` (ordered audio files) on ``mixer`` and return once everything queued has
-    played; True when a clip played. The receiver is paused throughout (the call's speakers would
-    feed the reply back as a new turn) and the inactivity timer is held. A cancelled caller drops
-    the unplayed rest; the clip files stay the caller's to delete. ``complete`` (the producer's
-    word that every clip arrived) tells a reply that played out from one whose producer gave up
-    partway, for the delivery ledger."""
+    played; True when a clip played. The call's mic guard is held throughout (paused in speaker
+    mode, where the call's speakers would feed the reply back as a new turn; else talking over the
+    reply stops it) and the inactivity timer is held. A cancelled caller drops the unplayed rest;
+    the clip files stay the caller's to delete. ``complete`` (the producer's word that every clip
+    arrived) tells a reply that played out from one whose producer gave up partway, for the
+    delivery ledger."""
     gain = float(adapter._voice_fx_cfg.get("speech_gain", 1.0))
-    receiver = adapter._voice_receivers.get(guild_id)
     speech, played = None, 0
     ended: list[str] = []  # why the reply ended before its last clip, when it did
     adapter._cancel_voice_timeout(guild_id)
-    if receiver:
-        receiver.pause()
+    guard = contextlib.AsyncExitStack()
+    hold = await guard.enter_async_context(
+        adapter.voice_mic_guard.bot_speaking(guild_id, lambda: speech is not None and speech.abort()))
     try:
         await adapter.voice_progress_lines.yield_to_reply(guild_id)
         while (path := await _next_clip(adapter, clips, speech, ended)) is not None:
+            if hold.stopped:
+                break  # talked over before it began
             pcm = await asyncio.to_thread(voice_mixer.decode_to_pcm, path)
             if not pcm:
                 logger.warning("[%s] Streamed TTS clip did not decode; ending the reply after %d clips",
@@ -199,13 +206,12 @@ async def play_clips(adapter: Any, voice_mixer: Any, guild_id: int, mixer: Any,
         if speech is not None:
             speech.close()
             await _wait_drained(adapter, speech, guild_id, mixer)
-            _record_reply(adapter, guild_id, speech, ended)
+            _record_reply(adapter, guild_id, speech, ended, talked_over=hold.stopped)
         return played > 0
     finally:
         if speech is not None and not speech.done:
             speech.abort()  # cancelled or stalled mid-reply: drop the unplayed rest
             _record_reply(adapter, guild_id, speech, ended)
         await close_clip_source(clips)
-        if receiver:
-            receiver.resume()
+        await guard.aclose()
         adapter._reset_voice_timeout(guild_id)

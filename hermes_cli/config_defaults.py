@@ -1545,6 +1545,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Minimum seconds before force-stopping a VC playback; the adapter probes clip duration and
         # extends this floor so long TTS isn't cut off.
         "voice_playback_timeout_seconds": 120,
+        # Barge-in (read when the bot joins a call; needs voice_fx): the mic stays open while the bot
+        # talks. This long a run of your speech ducks its voice to duck_gain; stop_ms of continuous
+        # speech stops it and your words become a normal turn. Shorter speech ("mm-hmm") ends after a
+        # gap_ms pause, restores the volume and is dropped. `/voice speakers on` closes the mic while
+        # the bot talks, for the current call, so open speakers never feed it its own voice.
+        "voice_barge_in": True,
+        "voice_barge_in_duck_ms": 200,
+        "voice_barge_in_stop_ms": 600,
+        "voice_barge_in_gap_ms": 250,
+        "voice_barge_in_duck_gain": 0.3,
         # Voice-channel software mixer (plugins/platforms/discord/voice_mixer.py): ambient
         # "thinking" bed, verbal acks and TTS OVERLAP (ambient ducked) vs stop-and-swap.
         "voice_fx": {

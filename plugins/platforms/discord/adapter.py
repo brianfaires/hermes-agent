@@ -3020,14 +3020,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return b"\x00" * (_voice_mixer_module().BYTES_PER_MS * lead_ms)
 
     async def _speak_on_mixer(self, guild_id: int, mixer: Any, pcm: bytes, playback_timeout: float) -> Any:
-        """Speak ``pcm`` over the ambient bed and wait for it to drain, with the receiver paused
-        throughout: the mixer output loops back through the user's speakers as fresh input, so an
-        ack or reply heard by the receiver would start another turn. Pauses nest (ack + reply).
-        Returns the mixer's clip (``MixerChild.delivery``: how far it got), None if none queued."""
-        receiver = self._voice_receivers.get(guild_id)
-        if receiver:
-            receiver.pause()
-        try:
+        """Speak ``pcm`` over the ambient bed and wait for it to drain, holding the call's mic guard
+        (``voice/mic_guard.py``): paused in speaker mode, since the mixer output loops back through
+        the user's speakers as fresh input; open for barge-in otherwise, where talking over the bot
+        stops it. Returns the mixer's clip (``MixerChild.delivery``: how far it got), None if none queued."""
+        async with self.voice_mic_guard.bot_speaking(guild_id, mixer.stop_speech):
             clip = mixer.play_speech(self._lead_silence_bytes() + pcm,
                                      gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)))
             wait_start = time.monotonic()
@@ -3038,9 +3035,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     break
                 await asyncio.sleep(0.05)
             return clip
-        finally:
-            if receiver:
-                receiver.resume()
 
     _voice_log = logger
 
@@ -3109,7 +3103,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     await self._install_voice_mixer(guild_id, vc)
                 except Exception as e:
                     logger.warning("Voice mixer failed to start: %s", e)
-
+            await self._voice_call_joined(guild_id)
             if calls is not None and rt_cfg is not None and self._voice_receivers.get(guild_id) is not None:
                 if self._voice_mixers.get(guild_id) is None:
                     # Without the mixer the voice has no output path: it would connect but be
@@ -3164,8 +3158,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 task.cancel()
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
-            self.voice_progress_lines.forget(guild_id)
-            voice_delivery.ledger_for(self).clear(guild_id)
+            self._forget_voice_call(guild_id)
 
     async def play_in_voice_channel(self, guild_id: int, audio_path: str, *, counts_as_activity: bool = True) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
@@ -3193,10 +3186,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         logger.info("Mixer speech playback ended early: the mixer closed (voice left; guild=%d)", guild_id)
                     return True
                 logger.warning("Mixer decode failed for %s; falling back to legacy playback", audio_path)
-            # Legacy one-shot path: pause receiver while playing (echo prevention).
-            receiver = self._voice_receivers.get(guild_id)
-            if receiver:
-                receiver.pause()
+            muted = self.voice_mic_guard.mute(guild_id)  # Legacy one-shot path: no mixer to duck; echo prevention
             try:
                 wait_start = time.monotonic()
                 while vc.is_playing():
@@ -3235,8 +3225,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     vc.stop()
                 return True
             finally:
-                if receiver:
-                    receiver.resume()
+                muted.release()
         finally:
             if counts_as_activity:
                 self._reset_voice_timeout(guild_id)

@@ -223,6 +223,8 @@ class VoiceMixer(discord.AudioSource):
         self._ambient: Optional[MixerChild] = None
         self._speech: list[MixerChild] = []
         self._ambient_gain, self._duck_gain, self._speech_gain = float(ambient_gain), float(duck_gain), float(speech_gain)
+        # Level of all speech together (barge-in ducking), and the level the last frame ended on.
+        self._speech_level = self._speech_level_now = 1.0
         # When speech ends, ramp the ambient back up over this many frames instead of jumping.
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
         self._duck_release_left = 0
@@ -326,6 +328,12 @@ class VoiceMixer(discord.AudioSource):
                 if not self._speech and self._speech_active:
                     self._begin_duck_release_locked()
 
+    def set_speech_level(self, level: float) -> None:
+        """Scale all speech, not the bed, to ``level`` (1.0 = as played): someone talking over the
+        bot ducks it. Ramps over the next frame, so the change never clicks."""
+        with self._lock:
+            self._speech_level = min(1.0, max(0.0, float(level)))
+
     @property
     def speech_active(self) -> bool:
         with self._lock:
@@ -342,6 +350,14 @@ class VoiceMixer(discord.AudioSource):
             self._speech_ended_at = self._clock()
         self._speech_active = False
         self._duck_release_left = self._duck_release_frames
+
+    def _speech_level_ramp(self, size: int):
+        """Per-sample speech gain for this frame: from where the last frame ended to the target."""
+        start, self._speech_level_now = self._speech_level_now, self._speech_level
+        if start == self._speech_level:
+            return self._speech_level
+        np = _require_numpy()
+        return np.linspace(start, self._speech_level, size, dtype=np.float32)
 
     def read(self) -> bytes:
         """One 20 ms mixed PCM frame (always FRAME_SIZE bytes) — never b"", which would stop
@@ -369,6 +385,8 @@ class VoiceMixer(discord.AudioSource):
                     acc = frame if acc is None else acc + frame
                     still_live.append(child)
                 self._speech = still_live
+            if acc is not None and (self._speech_level != 1.0 or self._speech_level_now != 1.0):
+                acc = acc * self._speech_level_ramp(acc.size)
             if audible:
                 if not self._speech_active:
                     self._speech_active = True

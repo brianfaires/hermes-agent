@@ -583,6 +583,7 @@ Use these in the Discord text channel where the bot is present:
 /voice channel   Alias for /voice join
 /voice leave     Bot disconnects from voice channel
 /voice repeat    Reply again with the agent's last message (read aloud when asked by voice)
+/voice speakers on|off  Close the mic while the bot talks in this call (open speakers), or reopen it
 /voice status    Show voice mode and connected channel
 ```
 
@@ -636,6 +637,8 @@ phrases that trigger it:
 "/status" = ["status", "what model are you on"]
 "/voice leave" = ["leave the channel", "hang up"]
 "/new" = ["new session"]
+"/voice speakers on" = ["speaker mode on", "i'm on speakers"]
+"/voice speakers off" = ["speaker mode off", "i'm on headphones"]
 ```
 
 A transcript is replaced only when the whole utterance equals a phrase, ignoring case,

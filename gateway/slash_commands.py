@@ -907,7 +907,7 @@ class GatewaySlashCommandsMixin(
         return event_muted(event, self._voice_key_for_source(event.source))
 
     async def _handle_voice_command(self, event: MessageEvent) -> str:
-        """Handle /voice [on|off|tts|channel|leave|repeat|status|summary] command."""
+        """Handle /voice [on|off|tts|channel|leave|repeat|speakers|status|summary] command."""
         args = event.get_command_args().strip().lower()
         if args.split()[:1] == ["summary"]:
             return await summary_command(self, event, args)
@@ -943,6 +943,8 @@ class GatewaySlashCommandsMixin(
             return await self._handle_voice_channel_leave(event)
         if args == "repeat":
             return await self._voice_repeat_last_reply(event)
+        if args.split()[:1] == ["speakers"]:
+            return self._voice_speakers_command(event, args.split()[1:])
         if args == "status":
             mode = self._voice_mode.get(voice_key, "off")
             label = t(f"gateway.voice.label_{mode}") if mode in ("off", "voice_only", "all") else mode

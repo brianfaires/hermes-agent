@@ -4,21 +4,22 @@ A turn's short mid-turn commentary ("Checking the logs.") reaches the adapter as
 file per line. :class:`VoiceProgressLines` plays them one at a time in the order they were written,
 never over other speech (an ack, an earlier line, the reply) and never while someone in the call is
 talking; a line not yet started is dropped once the reply starts, the call changes, the turn ends or
-it goes stale. A line plays as a closed :class:`MixerSpeech`, with the receiver paused like every
-other bot utterance (the call's speakers would feed it back as a new turn). Each ticket ends up
-saying why its line was not played (``drop_reason``) or how far it got (``delivery``, ``cut_reason``),
-for the delivery ledger ``gateway/voice_progress.py`` reports it to.
+it goes stale. A line plays as a closed :class:`MixerSpeech` under the call's mic guard like every
+other bot utterance (``mic_guard``: paused in speaker mode; else someone talking over it cuts it).
+Each ticket ends up saying why its line was not played (``drop_reason``) or how far it got
+(``delivery``, ``cut_reason``), for the delivery ledger ``gateway/voice_progress.py`` reports it to.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from plugins.platforms.discord.voice.streamed_reply import MixerSpeech
+from plugins.platforms.discord.voice.streamed_reply import TALKED_OVER, MixerSpeech
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,7 @@ class VoiceProgressLines:
         adapter, gid, state = self._adapter, ticket.guild_id, ticket.state
         mixer = adapter._voice_mixers.get(gid)
         speech: Optional[MixerSpeech] = None
-        receiver = None
+        guard = contextlib.AsyncExitStack()
 
         def skip(reason: str) -> bool:
             logger.info("[%s] Voice progress line not played (guild=%d): %s", adapter.name, gid, reason)
@@ -167,9 +168,8 @@ class VoiceProgressLines:
                 if time.monotonic() > deadline:
                     return skip("other speech or a person talking did not end in time")
                 await asyncio.sleep(0.05)
-            receiver = adapter._voice_receivers.get(gid)
-            if receiver:
-                receiver.pause()
+            hold = await guard.enter_async_context(
+                adapter.voice_mic_guard.bot_speaking(gid, lambda: speech is not None and speech.abort()))
             speech = MixerSpeech.open(voice_mixer, mixer, adapter._lead_silence_bytes() + pcm,
                                       gain=float(adapter._voice_fx_cfg.get("speech_gain", 1.0)),
                                       name="progress-line")
@@ -192,6 +192,9 @@ class VoiceProgressLines:
                     ticket.cut_reason = "playback timed out"
                     break
                 await asyncio.sleep(0.05)
+            if hold.stopped:
+                logger.info("[%s] Voice progress line cut: someone started talking (guild=%d)", adapter.name, gid)
+                ticket.cut_reason = TALKED_OVER
             speech.abort()  # a no-op once it played out
             ticket.delivery = speech.delivery()
             if ticket.cut_reason is None and ticket.delivery[0]:
@@ -207,8 +210,7 @@ class VoiceProgressLines:
                 ticket.delivery = speech.delivery()
             if speech is not None and state.playing is speech:
                 state.playing = None
-            if receiver:
-                receiver.resume()
+            await guard.aclose()
             self.release(ticket)
 
     async def yield_to_reply(self, guild_id: int) -> None:
