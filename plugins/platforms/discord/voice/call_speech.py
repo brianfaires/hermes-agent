@@ -14,12 +14,13 @@ import json
 import logging
 import os
 import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional
 
 from agent.i18n import t
 from gateway.platforms.base import AudioFormat, SendResult, StreamingTTSHandle
 from hermes_cli.config import read_raw_config
-from plugins.platforms.discord.voice import delivery as voice_delivery
+from plugins.platforms.discord.voice import ack_files, delivery as voice_delivery
 from plugins.platforms.discord.voice.ack_audio import AckAudio, AckPcm
 from plugins.platforms.discord.voice.announcer import VoiceAnnouncer
 from plugins.platforms.discord.voice.call_trace import DiscordCallTraceMixin
@@ -31,9 +32,9 @@ from plugins.platforms.discord.voice.streaming_sink import StreamedSpeech
 from plugins.platforms.discord.voice_acknowledgements import ack_delay_seconds, call_phrases, select_phrase
 
 
-def _discord_config() -> dict[str, Any]:
-    discord_cfg = (read_raw_config() or {}).get("discord")
-    return discord_cfg if isinstance(discord_cfg, dict) else {}
+def _config_section(name: str) -> dict[str, Any]:
+    section = (read_raw_config() or {}).get(name)
+    return section if isinstance(section, dict) else {}
 
 
 # The mixer's native PCM: 48 kHz, stereo, 16-bit.
@@ -80,7 +81,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
     def voice_ack_audio(self) -> AckAudio:
         """Acknowledgement audio kept per call (``voice/ack_audio.py``), created on first use."""
         acks = self.__dict__.get("_voice_ack_audio")
-        return acks if acks is not None else self.__dict__.setdefault("_voice_ack_audio", AckAudio(self._synthesize_ack))
+        return acks if acks is not None else self.__dict__.setdefault("_voice_ack_audio", AckAudio(self._synthesize_ack, self._ready_ack))
 
     @property
     def voice_announcer(self) -> VoiceAnnouncer:
@@ -190,7 +191,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         the owner profile's config, so an edit takes effect at the next join, and start
         synthesizing the call's acknowledgements."""
         async with self._owner_scope():
-            discord_cfg = await asyncio.to_thread(_discord_config)
+            discord_cfg = await asyncio.to_thread(_config_section, "discord")
         self.voice_mic_guard.join(guild_id, discord_cfg)
         self.voice_streamed_speech.join(guild_id, discord_cfg)
         self.voice_quiet_progress.join(guild_id, discord_cfg)
@@ -334,9 +335,17 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
             self._voice_log.log(level, "Voice %s ack failed (guild=%s)", event, guild_id, exc_info=True)
             return False
 
-    async def _synthesize_ack(self, phrase: str) -> AckPcm:
-        """One ack phrase as decoded PCM, or None and why not. Never raises: a failure is logged and
-        the ack is skipped."""
+    async def _ready_ack(self, phrase: str) -> AckPcm:
+        """One ack phrase as decoded PCM: from its kept file, else synthesized and kept for later calls."""
+        kept = await asyncio.to_thread(lambda: ack_files.clip_path(_config_section("tts"), phrase))
+        if await asyncio.to_thread(kept.is_file) and (
+                pcm := await asyncio.to_thread(self._mixer_module().decode_to_pcm, str(kept))):
+            return pcm, ""
+        return await self._synthesize_ack(phrase, kept)
+
+    async def _synthesize_ack(self, phrase: str, kept: Optional[Path] = None) -> AckPcm:
+        """One ack phrase as decoded PCM (its file copied to ``kept``), or None and why not. Never
+        raises: a failure is logged and the ack is skipped."""
         import uuid as _uuid
         audio_path = os.path.join(
             tempfile.gettempdir(), "hermes_voice", f"ack_{_uuid.uuid4().hex[:12]}.mp3",
@@ -348,6 +357,9 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
             if not result.get("success") or not os.path.isfile(actual):  # health: allow ASYNC240 -- moved as it was: another await here would reorder the ack
                 return None, f"text-to-speech failed: {result.get('error') or 'no audio file'}"
             pcm = await asyncio.to_thread(self._mixer_module().decode_to_pcm, actual)
+            if pcm and kept is not None:
+                with contextlib.suppress(OSError):  # not kept (a full disk): this ack still plays
+                    await asyncio.to_thread(ack_files.keep, actual, kept)
             return (pcm, "") if pcm else (None, "the synthesized audio did not decode")
         except Exception:  # health: allow BLE001 -- a failed ack synthesis is logged and skips the ack; it never ends the turn
             self._voice_log.warning("Voice ack synthesis failed", exc_info=True)

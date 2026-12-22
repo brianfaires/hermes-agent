@@ -1,5 +1,5 @@
 """Instant acknowledgements in a Discord call (``voice/ack_audio.py``): joining synthesizes every
-ack phrase once and keeps the audio for the call, so later acks make no TTS request."""
+ack phrase once per voice and keeps the audio, so later acks and calls make no TTS request."""
 
 import json
 from pathlib import Path
@@ -75,10 +75,26 @@ async def test_join_synthesizes_each_phrase_once_and_later_acks_make_no_tts_call
     assert await adapter.play_ack_in_voice(GID, "Checking the build.")
     assert await adapter.play_ack_in_voice(GID, "Checking the build.")
     assert tts.count("Checking the build.") == 1
-    # Leaving drops the call's audio: the next call synthesizes afresh.
+    # Leaving drops the audio in memory; the clip files stay, so the next call buys nothing.
     adapter._forget_voice_call(GID)
+    await adapter._voice_call_joined(GID)
     assert await adapter.play_ack_in_voice(GID, "On it.")
-    assert tts.count("On it.") == 2
+    assert await adapter.play_ack_in_voice(GID, "Checking the build.")
+    assert len(tts) == 3
+    assert adapter._voice_mixers[GID].spoken[-2:] == [b"On it." * 100, b"Checking the build." * 100]
+
+
+@pytest.mark.asyncio
+async def test_a_changed_voice_makes_new_clips(call):
+    from hermes_constants import get_hermes_home
+    adapter, tts = call
+    adapter._voice_fx_cfg["ack_phrases"] = ["On it."]
+    for voice, bought in (("a", 1), ("a", 1), ("b", 2)):
+        (get_hermes_home() / "config.yaml").write_text(json.dumps({"tts": {"elevenlabs": {"voice_id": voice}}}))
+        adapter._forget_voice_call(GID)
+        await adapter._voice_call_joined(GID)
+        assert await adapter.play_ack_in_voice(GID, "On it.")
+        assert len(tts) == bought
 
 
 @pytest.mark.asyncio

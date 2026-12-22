@@ -85,7 +85,8 @@ def _adapter(delay):
     adapter._voice_text_channels, adapter._voice_mixers = {_GUILD: 555}, {_GUILD: SimpleNamespace(speech_active=False)}
     adapter._voice_fx_cfg = {"enabled": True, "ack_enabled": True, "ack_delay_seconds": delay}
     adapter._reset_voice_timeout = MagicMock()
-    adapter._voice_ack_audio = AckAudio(AsyncMock(return_value=(b"\x00" * 1920, "")))
+    clip = AsyncMock(return_value=(b"\x00" * 1920, ""))
+    adapter._voice_ack_audio = AckAudio(clip, clip)
     adapter.voice_progress_lines = SimpleNamespace(line_playing=lambda _gid: False)
     adapter._speak_on_mixer = AsyncMock(return_value=None)
     return adapter

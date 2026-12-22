@@ -1,8 +1,9 @@
 """Acknowledgement audio kept for the length of a Discord call, so an ack plays without waiting on TTS.
 
 When the bot joins a call (``discord.voice_ack_cache``, default on), every phrase the ack selector
-could pick without knowing the model is synthesized once, two at a time in the background, and kept
-as decoded PCM until the call ends. A phrase first met later (one naming the model, or one asked for
+could pick without knowing the model is made ready, two at a time in the background, and kept as
+decoded PCM until the call ends: read from its kept file (``voice/ack_files.py``), or synthesized the
+first time that voice says it. A phrase first met later (one naming the model, or one asked for
 before warming reached it) is synthesized on that first use and kept too; a use while it is still
 synthesizing waits on the same request. A failed synthesis is not kept, so the next use tries
 again. With the cache off, or outside a call, every ack is synthesized fresh as before.
@@ -32,10 +33,11 @@ class _CallAcks:
 
 
 class AckAudio:
-    """One adapter's per-call ack audio. ``synthesize(phrase)`` makes one phrase's PCM."""
+    """One adapter's per-call ack audio. ``synthesize(phrase)`` makes one phrase's PCM; ``ready(phrase)``
+    does too, from the phrase's kept file when there is one."""
 
-    def __init__(self, synthesize: Callable[[str], Awaitable[AckPcm]]):
-        self._synthesize = synthesize
+    def __init__(self, synthesize: Callable[[str], Awaitable[AckPcm]], ready: Callable[[str], Awaitable[AckPcm]]):
+        self._synthesize, self._ready = synthesize, ready
         self._calls: dict[int, _CallAcks] = {}
 
     def join(self, guild_id: int, phrases: list[str], scope: Callable[[], AsyncContextManager[Any]]) -> None:
@@ -65,7 +67,7 @@ class AckAudio:
     async def _kept(self, call: _CallAcks, phrase: str) -> AckPcm:
         future = call.audio.get(phrase)
         if future is None:
-            future = call.audio[phrase] = asyncio.ensure_future(self._synthesize(phrase))
+            future = call.audio[phrase] = asyncio.ensure_future(self._ready(phrase))
         # Shielded: an ack cancelled mid-wait must not cancel audio the next ack will want.
         pcm, why_not = await asyncio.shield(future)
         if pcm is None and call.audio.get(phrase) is future:
@@ -82,7 +84,7 @@ class AckAudio:
 
         async with scope():
             ready = await asyncio.gather(*(one(p) for p in phrases))
-        logger.info("Voice acknowledgements ready: %d of %d phrases synthesized for this call (guild=%d)",
+        logger.info("Voice acknowledgements ready: %d of %d phrases for this call (guild=%d)",
                     sum(ready), len(phrases), guild_id)
 
 

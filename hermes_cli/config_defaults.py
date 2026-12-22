@@ -1566,7 +1566,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "voice_speakers_tail_ms": 800,
         "voice_speakers_drop_echo": True,
         # Synthesize every acknowledgement phrase once when the bot joins a call and keep the audio
-        # for the call, so acks play at once (a few dozen short TTS requests per join with a big catalog).
+        # for the call, so acks play at once (clips are kept on disk, so each voice buys a phrase once).
         "voice_ack_cache": True,
         # A finished background task's spoken result waits for a pause in the call (the bot silent,
         # nobody talking), then plays after a short chime; false speaks it the moment it arrives.
