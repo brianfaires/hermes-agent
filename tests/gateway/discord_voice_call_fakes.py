@@ -89,6 +89,7 @@ def call(speakers=False, barge_in=True, announcements=True):
     adapter = object.__new__(adapter_mod.DiscordAdapter)
     adapter.platform, adapter.config = Platform.DISCORD, PlatformConfig(enabled=True, extra={})
     adapter._client, adapter.gateway_runner = MagicMock(), None
+    adapter._allowed_user_ids, adapter._allowed_role_ids = {SPEAKER}, set()  # who may talk to the bot
     adapter._voice_fx_cfg = {"enabled": True, "speech_gain": 1.0}
     adapter._voice_text_channels, adapter._voice_timeout_tasks = {GID: CHAT}, {}
     adapter._reset_voice_timeout = adapter._cancel_voice_timeout = MagicMock()
@@ -104,8 +105,9 @@ def call(speakers=False, barge_in=True, announcements=True):
     return adapter, receiver, mixer
 
 
-async def talk(receiver, seconds, ssrc=7):
-    """Someone speaking for ``seconds``: a 20 ms PCM frame lands in the receiver every 20 ms."""
+async def talk(receiver, seconds, ssrc=7, user=int(SPEAKER)):
+    """``user`` speaking for ``seconds``: a 20 ms PCM frame lands in the receiver every 20 ms."""
+    receiver.map_ssrc(ssrc, user)
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         with receiver._lock:

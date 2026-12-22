@@ -222,6 +222,14 @@ class VoiceReceiver:
             return any(now - last <= window and len(self._buffers.get(ssrc) or b"") >= min_bytes
                        for ssrc, last in self._last_packet_time.items())
 
+    def recent_speakers(self, window: float) -> dict[int, int]:
+        """SSRC -> user ID (0 when not known) of every source whose audio arrived within ``window``
+        seconds, named the way a drain names a buffer's speaker."""
+        now = time.monotonic()
+        with self._lock:
+            return {ssrc: self._ssrc_to_user.get(ssrc) or self._capture_speaker.get(ssrc, 0)
+                    for ssrc, last in self._last_packet_time.items() if now - last <= window}
+
     # --- SSRC -> user_id mapping via SPEAKING opcode hook ---
 
     def map_ssrc(self, ssrc: int, user_id: int):
@@ -565,14 +573,20 @@ class VoiceReceiver:
                 self._capture_speaker.pop(ssrc, None)
         return completed
 
-    def discard_pending(self) -> None:
-        """Drop buffered PCM that no poll or flush has emitted yet."""
+    def discard_pending(self, ssrcs=None) -> None:
+        """Drop buffered PCM that no poll or flush has emitted yet: every source's, or only ``ssrcs``'."""
         with self._lock:
-            for ssrc in self._buffers:
+            targets = list(self._buffers) if ssrcs is None else [s for s in ssrcs if s in self._buffers]
+            for ssrc in targets:
                 self._note_ended(ssrc, 0)
-            self._buffers.clear()
-            self._last_packet_time.clear()
-            self._capture_speaker.clear()
+            if ssrcs is None:
+                self._buffers.clear()
+                self._last_packet_time.clear()
+                self._capture_speaker.clear()
+            for ssrc in ssrcs or ():
+                self._buffers.pop(ssrc, None)
+                self._last_packet_time.pop(ssrc, None)
+                self._capture_speaker.pop(ssrc, None)
 
     # --- PCM -> WAV conversion (for Whisper STT) ---
 

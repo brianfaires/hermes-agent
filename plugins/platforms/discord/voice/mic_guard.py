@@ -5,10 +5,12 @@ announcements) holds :meth:`MicGuard.bot_speaking` for as long as its speech can
 guard does depends on the call, as configured when the bot joined it:
 
 - **Barge-in** (``discord.voice_barge_in``, the default, with the mixer installed): the mic stays
-  open. A watcher samples whether anyone's audio is arriving and feeds the barge-in rule
+  open. A watcher samples whether audio is arriving from anyone allowed to talk to the bot (the
+  check the receiver's turns pass; nobody else can duck or stop it) and feeds the barge-in rule
   (``gateway/call_policy/barge_in.py``): the bot's speech ducks, stops (every holder's ``stop`` runs
   and its :attr:`SpeechHold.stopped` is set, so the speaker reports the cut), or returns to full
-  volume after a backchannel, whose audio is dropped so it never becomes a turn. Speech that stops
+  volume after a backchannel, whose audio (only the backchannelling speakers') is dropped so it
+  never becomes a turn. Speech that stops
   the bot keeps buffering and ends as a normal turn.
 - **Speaker mode** (``/voice speakers on`` for the current call), barge-in off, or no mixer: the
   receiver is paused while the bot talks, so the call's speakers never feed the bot's own voice back
@@ -63,6 +65,8 @@ class _Episode:
     detector: BargeInDetector
     holds: list[SpeechHold] = field(default_factory=list)
     task: Optional[asyncio.Task] = None
+    allowed: dict[int, bool] = field(default_factory=dict)  # user ID -> may talk to the bot
+    run_sources: set[int] = field(default_factory=set)  # SSRCs heard in the current run of speech
 
 
 @dataclass
@@ -148,13 +152,16 @@ class MicGuard:
         receiver, th = call.receiver, call.thresholds
         try:
             while episode.holds:
-                talking = receiver.someone_speaking(window=PRESENT_WINDOW_SECONDS, min_speech=0.0)
-                action = episode.detector.feed(time.monotonic(), talking)
+                talking = self._allowed_sources(guild_id, episode, receiver)
+                action = episode.detector.feed(time.monotonic(), bool(talking))
+                if action is BargeInAction.BACKCHANNEL:
+                    receiver.discard_pending(episode.run_sources)  # "mm-hmm" never becomes a turn
+                    episode.run_sources = set()
+                episode.run_sources |= talking
                 if action is BargeInAction.DUCK:
                     mixer.set_speech_level(th.duck_gain)
                 elif action is BargeInAction.BACKCHANNEL:
                     mixer.set_speech_level(1.0)
-                    receiver.discard_pending()  # "mm-hmm" never becomes a turn
                     logger.info("Voice barge-in: a short interjection was ignored (guild=%d)", guild_id)
                 elif action is BargeInAction.STOP:
                     logger.info("Voice barge-in: someone talked over the bot; its speech stopped (guild=%d)",
@@ -168,3 +175,16 @@ class MicGuard:
                 await asyncio.sleep(TICK_SECONDS)
         finally:
             mixer.set_speech_level(1.0)
+
+    def _allowed_sources(self, guild_id: int, episode: _Episode, receiver: Any) -> set[int]:
+        """SSRCs whose audio is arriving now from someone allowed to talk to the bot. Each user is
+        checked once per episode: the check reads config and the pairing store."""
+        sources = set()
+        for ssrc, user_id in receiver.recent_speakers(PRESENT_WINDOW_SECONDS).items():
+            if user_id and user_id not in episode.allowed:
+                client = self._adapter._client
+                guild = client.get_guild(guild_id) if client is not None else None
+                episode.allowed[user_id] = self._adapter._is_allowed_user(str(user_id), guild=guild, is_dm=False)
+            if user_id and episode.allowed[user_id]:
+                sources.add(ssrc)
+        return sources

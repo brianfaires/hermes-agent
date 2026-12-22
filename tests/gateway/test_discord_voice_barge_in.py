@@ -11,6 +11,7 @@ The adapter runs against ``discord_voice_call_fakes``: a timed fake mixer and th
 
 import asyncio
 import logging
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -54,6 +55,33 @@ async def test_a_backchannel_only_ducks_the_reply_and_is_dropped():
     assert "HEARD in full" in adapter.take_voice_delivery_notice(GID, CHAT, SPEAKER)
     assert 0.3 in mixer.levels and mixer.levels[-1] == 1.0  # ducked, then back to full volume
     assert not any(receiver._buffers.values())  # never becomes a turn
+
+
+@pytest.mark.asyncio
+async def test_someone_not_allowed_to_talk_to_the_bot_cannot_interrupt_it():
+    adapter, receiver, mixer = _call()
+    reply = asyncio.ensure_future(_reply(adapter, mixer, 1.0))
+    await async_wait_until(lambda: mixer.speech_active, what="reply playing")
+    await _talk(receiver, 0.8, ssrc=9, user=99)  # a stranger in the channel, long enough to stop it
+    assert await asyncio.wait_for(reply, 5) is True
+    assert "HEARD in full" in adapter.take_voice_delivery_notice(GID, CHAT, SPEAKER)
+    assert 0.3 not in mixer.levels  # never even ducked
+
+
+@pytest.mark.asyncio
+async def test_a_backchannel_drops_only_that_speakers_audio():
+    adapter, receiver, mixer = _call()
+    adapter._allowed_user_ids.add("43")
+    receiver.map_ssrc(8, 43)
+    with receiver._lock:  # another speaker's words from a moment ago, not yet a turn
+        receiver._buffers[8].extend(b"\x00" * 19200)
+        receiver._last_packet_time[8] = time.monotonic() - 0.5
+    reply = asyncio.ensure_future(_reply(adapter, mixer, 2.0))
+    await async_wait_until(lambda: mixer.speech_active, what="reply playing")
+    await _talk(receiver, 0.3)  # "mm-hmm" from the first speaker
+    assert await asyncio.wait_for(reply, 5) is True
+    assert 0.3 in mixer.levels and mixer.levels[-1] == 1.0  # it was a backchannel
+    assert not receiver._buffers.get(7) and receiver._buffers[8]  # the other speaker's words stay
 
 
 @pytest.mark.asyncio
