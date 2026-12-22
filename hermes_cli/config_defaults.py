@@ -1578,6 +1578,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "Give me a sec.",
                 "On it.",
             ],
+            "heard_cue": True,  # a short tick when the call takes an utterance (no duck, no speech gap)
         },
     },
 

@@ -5,8 +5,12 @@ from __future__ import annotations
 children (looping ambient bed + one-shot speech that ducks the bed) clamped to int16. ``read`` runs on
 discord.py's sender thread while children change on the asyncio loop, hence the Lock. Outgoing only."""
 
+import array
+import functools
 import logging
+import math
 import os
+import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Callable, List, Optional
@@ -239,6 +243,8 @@ class VoiceMixer(discord.AudioSource):
         # audible after silence: a call trace's "first audio" (gateway/call_policy/trace.py).
         self.on_speech_heard: Optional[Callable[[], None]] = None
         self._speech_heard = False
+        # The cue lane (:meth:`play_cue`): a short sound played as is, outside the speech lane.
+        self._cue, self._cue_pos = b"", 0
 
     def bind_player(self, pause: Callable[[], None], resume: Callable[[], None]) -> None:
         """Hand the mixer its player's pause/resume (``VoiceClient.pause``/``resume``)."""
@@ -261,6 +267,21 @@ class VoiceMixer(discord.AudioSource):
             gain_now = self._duck_gain if self._speech_active else self._ambient_gain
             self._ambient = MixerChild(pcm, loop=True, gain=gain_now, fade_in_ms=200)
             self._wake_player_locked()
+
+    def play_cue(self, pcm: bytes) -> None:
+        """Play a short cue (the "heard you" tick) over whatever plays, replacing a cue still playing.
+        It is not speech: it neither ducks the bed nor counts as speech ending for the speech gap."""
+        with self._lock:
+            if self._closed or not pcm:
+                return
+            self._cue, self._cue_pos = pcm + b"\x00" * (-len(pcm) % FRAME_SIZE), 0
+            self._wake_player_locked()
+
+    def _cue_frame_locked(self) -> Optional[bytes]:
+        if self._cue_pos >= len(self._cue):
+            return None
+        self._cue_pos += FRAME_SIZE
+        return self._cue[self._cue_pos - FRAME_SIZE:self._cue_pos]
 
     def _gap_silence_locked(self, head: Callable[[int], bytes]) -> bytes:
         """Silence to put ahead of new speech so at least ``speech_gap_seconds`` separates it from
@@ -414,6 +435,11 @@ class VoiceMixer(discord.AudioSource):
                 amb = self._ambient.read_frame()
                 if amb is not None:
                     acc = amb if acc is None else acc + amb
+            cue = self._cue_frame_locked()
+            if acc is None and cue is not None:
+                return cue  # the cue alone, as is
+            if cue is not None:
+                acc = acc + _require_numpy().frombuffer(cue, dtype="<i2").astype("float32")
             if acc is None:
                 # Idle. A starving speech stream stays attached and keeps the player running: its
                 # feed() cannot wake a paused player. Pausing under the lock makes a concurrent
@@ -502,3 +528,22 @@ def synth_ambient_pcm(seconds: float = 4.0) -> bytes:
     mono16 = (signal * 32767.0).astype(np.int16)
     stereo16 = np.repeat(mono16[:, None], CHANNELS, axis=1).reshape(-1)
     return stereo16.tobytes()
+
+
+HEARD_CUE_MS = 80
+
+
+@functools.lru_cache(maxsize=1)
+def heard_cue_pcm() -> bytes:
+    """The "heard you" cue: an 80 ms soft tick (a 1.2 kHz tone with a 5 ms rise and an exponential
+    fall), 48 kHz stereo s16le, built in pure Python so it needs neither numpy nor an asset file."""
+    count = SAMPLE_RATE * HEARD_CUE_MS // 1000
+    rise = SAMPLE_RATE * 5 // 1000
+    frames = array.array("h")
+    for i in range(count):
+        envelope = min(1.0, i / rise) * math.exp(-5.0 * i / count)
+        sample = int(0.22 * 32767 * envelope * math.sin(2 * math.pi * 1200.0 * i / SAMPLE_RATE))
+        frames.extend((sample, sample))
+    if sys.byteorder != "little":
+        frames.byteswap()
+    return frames.tobytes()

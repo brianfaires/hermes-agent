@@ -59,6 +59,17 @@ def load_voice_fx_config(extra: dict) -> dict[str, Any]:
     return defaults
 
 
+def heard_cue_enabled(extra: dict) -> bool:
+    """``voice_fx.heard_cue`` (default on), read now: config.yaml's ``discord.voice_fx``, then the
+    platform extras', layered as :func:`load_voice_fx_config` layers them."""
+    enabled = True
+    discord = read_raw_config().get("discord")
+    for fx in ((discord or {}).get("voice_fx") if isinstance(discord, dict) else None, extra.get("voice_fx")):
+        if isinstance(fx, dict) and isinstance(fx.get("heard_cue"), bool):
+            enabled = fx["heard_cue"]
+    return enabled
+
+
 def speech_gap_seconds(fx_cfg: dict) -> float:
     """``voice_fx.speech_gap_seconds``: the silence the mixer keeps between consecutive speech
     items, a cut one included (default 1.0; 0 turns it off; an unreadable value is the default)."""

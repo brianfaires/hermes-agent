@@ -3332,8 +3332,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 for user_id, pcm_data in completed:
                     if not self._is_allowed_user(str(user_id), guild=_vc_guild, is_dm=False):
                         continue
-                    # User speech is activity too; keeps active listeners connected.
-                    self._reset_voice_timeout(guild_id)
+                    self._reset_voice_timeout(guild_id)  # user speech is activity too: keeps listeners connected
+                    self.play_heard_cue(guild_id)  # "heard you" (voice/heard_cue.py)
                     await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
         except asyncio.CancelledError:
             pass
