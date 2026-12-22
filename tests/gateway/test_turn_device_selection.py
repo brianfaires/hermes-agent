@@ -24,6 +24,7 @@ def _local_owner(tmp_path):
 def _turn(owner):
     runner = _make_runner()
     runner._idle_compact_after_for_source = lambda *_: 0
+    runner._delegation_model_for_source = lambda *_: None
     ctx = SimpleNamespace(
         session_key="desktop",
         session_id="chat",

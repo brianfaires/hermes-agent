@@ -674,6 +674,9 @@ def delegate_task(
         )
 
     cfg = delegate_tool_config._load_config()
+    # A gateway channel's ``delegation_model`` (set on the agent per turn): a pin like ``delegation.model``, on a copy.
+    if isinstance(channel_model := getattr(parent_agent, "delegation_model_override", None), str) and channel_model:
+        cfg = {**cfg, "model": channel_model}
     default_max_iter = delegate_tool_config._get_max_iterations()
     # Caller-supplied max_iterations is ignored: the config value is authoritative
     # so budgets stay predictable (kwarg kept for internal callers/tests).

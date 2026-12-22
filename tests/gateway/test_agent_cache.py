@@ -41,6 +41,7 @@ def test_cached_desktop_agent_adopts_native_settings_without_rebuilding(tmp_path
     runner = _make_runner()
     runner._refresh_fallback_model = lambda: None
     runner._idle_compact_after_for_source = lambda *_: 0
+    runner._delegation_model_for_source = lambda *_: None
     ctx = SimpleNamespace(session_key="desktop", session_id="chat", source=None, _interrupt_depth=0,
                           user_config=frozen, enabled_toolsets=[])
     turn = TurnRunner(runner, ctx)
