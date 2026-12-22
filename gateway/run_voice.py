@@ -513,6 +513,8 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
                         await echo
                     else:
                         _track_echo(asyncio.get_running_loop().create_task(echo))
+        if not consult:  # after the echo: the channel shows what was heard, the turn runs on the request
+            transcript = self._join_split_voice_request(source, transcript)
         # Bound text channel's channel_prompt and skills: voice input (consults included) gets the
         # same per-channel context, and a first spoken turn opens the session, the only point skills load.
         # A thread inherits its parent's bindings, as its typed messages do.

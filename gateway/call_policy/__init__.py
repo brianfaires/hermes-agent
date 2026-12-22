@@ -14,9 +14,11 @@ Modules:
 - ``trace``: the per-call timing and spend record (one log line per spoken turn, one per call).
 - ``trace_wiring``: the gateway's side of a call's trace: made at join, handed to the adapter, fed
   the gateway's own marks, closed with the session cost at leave.
+- ``split_requests``: a request said in two breaths runs as one (:class:`SplitRequests`).
 """
 
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy, Utterance, classify
+from gateway.call_policy.split_requests import SplitRequests
 from gateway.call_policy.trace import TURN_MARKS, CallTrace
 from gateway.call_policy.trace_wiring import (
     call_trace_for,
@@ -31,6 +33,7 @@ __all__ = [
     "CallTrace",
     "EndpointWaits",
     "ListenPolicy",
+    "SplitRequests",
     "Utterance",
     "call_trace_for",
     "classify",

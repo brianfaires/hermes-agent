@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from agent.i18n import t
 from gateway.call_policy import start_call_trace
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
+from gateway.call_policy.split_requests import SplitRequests
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
@@ -238,6 +239,30 @@ class GatewayVoiceCallMixin:
         async with self._voice_capture_scope(adapter):
             return await asyncio.to_thread(
                 functools.partial(open_streaming_session, purpose="conversation", caller_endpointed=True))
+
+    def _split_voice_requests(self) -> SplitRequests:
+        """The runner's open spoken requests, created on first use (every hop is on the gateway loop)."""
+        return self.__dict__.setdefault("_voice_split_requests", SplitRequests())
+
+    def _join_split_voice_request(self, source: SessionSource, transcript: str) -> str:
+        """The text a call utterance runs on: joined to the speaker's previous one while that one's
+        turn is still running and its reply has not started playing, so a request said in two
+        breaths restarts as one turn instead of the second half answering alone. Only under
+        ``busy_input_mode: interrupt``, where the new utterance interrupts the running turn; queue
+        and steer keep the fragment as it is."""
+        session_key = self._session_key_for_source(source)
+        unanswered = (self._effective_busy_input_mode(source) == "interrupt"
+                      and self._is_session_running(session_key))
+        text = self._split_voice_requests().text_for((session_key, source.user_id), transcript,
+                                                     unanswered=unanswered)
+        if text != transcript:
+            logger.info("Voice request continued before its reply (%d + %d chars): one turn on both",
+                        len(text) - len(transcript) - 1, len(transcript))
+        return text
+
+    def _voice_reply_started(self, source: SessionSource) -> None:
+        """A reply to *source*'s speaker started playing in the call: their request is answered."""
+        self._split_voice_requests().answered((self._session_key_for_source(source), source.user_id))
 
     async def _voice_repeat_last_reply(self, event: MessageEvent) -> str:
         """``/voice repeat``: the session's last assistant reply, returned as this command's reply,

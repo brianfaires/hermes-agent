@@ -982,6 +982,8 @@ With live transcription the bot transcribes each speaker while they talk and pic
 
 Without live transcription every utterance waits `unclear_ms`, so raise it if the bot answers while you are still thinking. The settings are read when the bot joins a call; rejoin after changing them. The gateway log has one line per utterance with the class and wait it ended on (no transcript text).
 
+If the bot ends your utterance at a pause and you go on before its reply starts playing, the two parts run as one request: the turn on the first part is interrupted and restarts on both, joined. The text channel still shows each part as it was heard. This follows `busy_input_mode: interrupt` (the default); under `queue` or `steer` each part is handled as that mode handles any message sent while the bot is busy.
+
 ## Forum Channels
 
 Discord forum channels (type 15) don't accept direct messages — every post in a forum must be a thread. Hermes auto-detects forum channels and creates a new thread post whenever it needs to send there, so text replies, TTS, images, voice messages, and file attachments all work without special handling from the agent.
