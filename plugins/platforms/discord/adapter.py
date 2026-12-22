@@ -3024,7 +3024,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         (``voice/mic_guard.py``): paused in speaker mode, since the mixer output loops back through
         the user's speakers as fresh input; open for barge-in otherwise, where talking over the bot
         stops it. Returns the mixer's clip (``MixerChild.delivery``: how far it got), None if none queued."""
-        async with self.voice_mic_guard.bot_speaking(guild_id, mixer.stop_speech):
+        async with self.voice_mic_guard.bot_speaking(guild_id, lambda: mixer.stop_speech()):
             clip = mixer.play_speech(self._lead_silence_bytes() + pcm,
                                      gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)))
             wait_start = time.monotonic()

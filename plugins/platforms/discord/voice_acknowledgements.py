@@ -165,3 +165,21 @@ def select_phrase(config: dict, event: str, user_turn_count: int | None = None,
         if isinstance(phrases, list) and phrases and all(isinstance(p, str) and p.strip() for p in phrases):
             return random.choice(phrases)
     return random.choice(defaults) if defaults else None
+
+
+def call_phrases(config: dict, defaults: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """Every phrase :func:`select_phrase` could pick in a call without knowing the model, tool-call
+    acks first: the catalog's phrases (those naming the model, ``[name]``, wait for first use) and
+    each enabled event's fallback list. Empty when acks are off."""
+    if not config.get("ack_enabled"):
+        return []
+    events = sorted(EVENTS, key=lambda e: (e != "tool_call", e)) if config.get("event_acks_enabled") is True \
+        else ["tool_call"]
+    phrases: dict[str, None] = {}
+    for event in events:
+        catalog = [text for text, *_ in (config.get("phrase_catalog") or {}).get(event) or [] if "[name]" not in text]
+        lists = [config.get(key) for key in _CONFIG_KEYS[event]] + [config.get("ack_phrases")]
+        fallback = next((p for p in lists if isinstance(p, list) and p
+                         and all(isinstance(x, str) and x.strip() for x in p)), list(defaults))
+        phrases.update(dict.fromkeys([*catalog, *fallback]))
+    return list(phrases)

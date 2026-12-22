@@ -20,14 +20,24 @@ from agent.i18n import t
 from gateway.platforms.base import SendResult
 from hermes_cli.config import read_raw_config
 from plugins.platforms.discord.voice import delivery as voice_delivery
+from plugins.platforms.discord.voice.ack_audio import AckAudio, AckPcm
 from plugins.platforms.discord.voice.mic_guard import MicGuard
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
-from plugins.platforms.discord.voice_acknowledgements import select_phrase
+from plugins.platforms.discord.voice_acknowledgements import call_phrases, select_phrase
 
 
 def _discord_config() -> dict[str, Any]:
     discord_cfg = (read_raw_config() or {}).get("discord")
     return discord_cfg if isinstance(discord_cfg, dict) else {}
+
+
+# The mixer's native PCM: 48 kHz, stereo, 16-bit.
+_PCM_BYTES_PER_SECOND = 48000 * 2 * 2
+
+
+def _default_ack_phrases() -> list[str]:
+    """The localized tool-call acks used when config and the catalog give none."""
+    return [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)]
 
 
 class DiscordCallSpeechMixin:
@@ -37,10 +47,12 @@ class DiscordCallSpeechMixin:
         _voice_text_channels: dict[int, int]
         _voice_fx_cfg: dict[str, Any]
         is_in_voice_channel: Callable[[int], bool]
+        voice_mixer_active: Callable[[int], bool]
         _mixer_module: Callable[[], Any]
         _voice_log: logging.Logger
         _speak_on_mixer: Callable[..., Any]
-        _playback_timeout_for_audio: Callable[[str], Any]
+        _playback_timeout_limit: Callable[[], int]
+        PLAYBACK_TIMEOUT_PADDING: int
         _reset_voice_timeout: Callable[[int], None]
 
     # How long a started reply may sit silent on a stalled clip synthesis before it ends there.
@@ -52,19 +64,34 @@ class DiscordCallSpeechMixin:
         guard = self.__dict__.get("_voice_mic_guard")
         return guard if guard is not None else self.__dict__.setdefault("_voice_mic_guard", MicGuard(self))
 
+    @property
+    def voice_ack_audio(self) -> AckAudio:
+        """Acknowledgement audio kept per call (``voice/ack_audio.py``), created on first use."""
+        acks = self.__dict__.get("_voice_ack_audio")
+        return acks if acks is not None else self.__dict__.setdefault("_voice_ack_audio", AckAudio(self._synthesize_ack))
+
+    def _owner_scope(self) -> Any:
+        """The owning profile's scope for work outside a turn (set by the runner), else none."""
+        scope = getattr(self, "_voice_stt_scope", None)
+        return scope() if callable(scope) else contextlib.nullcontext()
+
     async def _voice_call_joined(self, guild_id: int) -> None:
         """The bot just joined a call (receiver and mixer installed): read the call's switches from
-        the owner profile's config, so an edit takes effect at the next join."""
-        scope = getattr(self, "_voice_stt_scope", None)
-        async with (scope() if callable(scope) else contextlib.nullcontext()):
+        the owner profile's config, so an edit takes effect at the next join, and start
+        synthesizing the call's acknowledgements."""
+        async with self._owner_scope():
             discord_cfg = await asyncio.to_thread(_discord_config)
         self.voice_mic_guard.join(guild_id, discord_cfg)
+        if discord_cfg.get("voice_ack_cache", True) is not False and self.voice_mixer_active(guild_id):
+            fx = getattr(self, "_voice_fx_cfg", None) or {}
+            self.voice_ack_audio.join(guild_id, call_phrases(fx, _default_ack_phrases()), self._owner_scope)
 
     def _forget_voice_call(self, guild_id: int) -> None:
         """The call ended: drop its per-call state."""
         self.voice_progress_lines.forget(guild_id)
         voice_delivery.ledger_for(self).clear(guild_id)
         self.voice_mic_guard.forget(guild_id)
+        self.voice_ack_audio.forget(guild_id)
 
     def set_voice_speaker_mode(self, guild_id: int, on: bool) -> bool:
         """``/voice speakers on|off``: close the mic while the bot talks, for this call only. False
@@ -142,8 +169,7 @@ class DiscordCallSpeechMixin:
         if mixer is None:
             return skip("no voice mixer is installed")
         if phrase is None:
-            phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count,
-                                   [t(f"platform.discord.voice.ack_{i}") for i in range(1, 6)], model=model)
+            phrase = select_phrase(self._voice_fx_cfg, event, user_turn_count, _default_ack_phrases(), model=model)
             if phrase is None:
                 return skip("no phrase is configured or enabled for this event")
         # Event phrases never layer over live speech (e.g. the reply a /stop interrupts).
@@ -153,6 +179,29 @@ class DiscordCallSpeechMixin:
         if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
             return skip("a progress line is playing")
         binding = self._voice_text_channels.get(guild_id)
+        try:
+            pcm, why_not = await self.voice_ack_audio.pcm(guild_id, phrase)
+            if pcm is None:
+                return skip("%s", why_not)
+            if self._voice_mixers.get(guild_id) is not mixer or self._voice_text_channels.get(guild_id) != binding:
+                return skip("the voice call changed during synthesis")
+            if event != "tool_call" and mixer.speech_active:
+                return skip("speech started during synthesis")
+            if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
+                return skip("a progress line started during synthesis")
+            timeout = max(float(self._playback_timeout_limit()),
+                          len(pcm) / _PCM_BYTES_PER_SECOND + float(self.PLAYBACK_TIMEOUT_PADDING))
+            clip = await self._speak_on_mixer(guild_id, mixer, pcm, timeout)
+            self._record_clip_delivery(guild_id, voice_delivery.ACK, phrase, clip, speaker)
+            self._reset_voice_timeout(guild_id)
+            return True
+        except Exception:  # health: allow BLE001 -- moved as it was: any failure to speak an ack is logged and never ends the turn
+            self._voice_log.log(level, "Voice %s ack failed (guild=%s)", event, guild_id, exc_info=True)
+            return False
+
+    async def _synthesize_ack(self, phrase: str) -> AckPcm:
+        """One ack phrase as decoded PCM, or None and why not. Never raises: a failure is logged and
+        the ack is skipped."""
         import uuid as _uuid
         audio_path = os.path.join(
             tempfile.gettempdir(), "hermes_voice", f"ack_{_uuid.uuid4().hex[:12]}.mp3",
@@ -162,24 +211,12 @@ class DiscordCallSpeechMixin:
             result = await self._text_to_speech(phrase, audio_path)
             actual = result.get("file_path", audio_path)
             if not result.get("success") or not os.path.isfile(actual):  # health: allow ASYNC240 -- moved as it was: another await here would reorder the ack
-                return skip("text-to-speech failed: %s", result.get("error") or "no audio file")
-            decode_to_pcm = self._mixer_module().decode_to_pcm
-            pcm = await asyncio.to_thread(decode_to_pcm, actual)
-            if not pcm:
-                return skip("the synthesized audio did not decode")
-            if self._voice_mixers.get(guild_id) is not mixer or self._voice_text_channels.get(guild_id) != binding:
-                return skip("the voice call changed during synthesis")
-            if event != "tool_call" and mixer.speech_active:
-                return skip("speech started during synthesis")
-            if event == "tool_call" and self.voice_progress_lines.line_playing(guild_id):
-                return skip("a progress line started during synthesis")
-            clip = await self._speak_on_mixer(guild_id, mixer, pcm, await self._playback_timeout_for_audio(actual))
-            self._record_clip_delivery(guild_id, voice_delivery.ACK, phrase, clip, speaker)
-            self._reset_voice_timeout(guild_id)
-            return True
-        except Exception:  # health: allow BLE001 -- moved as it was: any failure to speak an ack is logged and never ends the turn
-            self._voice_log.log(level, "Voice %s ack failed (guild=%s)", event, guild_id, exc_info=True)
-            return False
+                return None, f"text-to-speech failed: {result.get('error') or 'no audio file'}"
+            pcm = await asyncio.to_thread(self._mixer_module().decode_to_pcm, actual)
+            return (pcm, "") if pcm else (None, "the synthesized audio did not decode")
+        except Exception:  # health: allow BLE001 -- a failed ack synthesis is logged and skips the ack; it never ends the turn
+            self._voice_log.warning("Voice ack synthesis failed", exc_info=True)
+            return None, "speech synthesis raised an error"
         finally:
             for p in {audio_path, locals().get("actual")}:
                 if p and os.path.isfile(p):  # health: allow ASYNC240 -- moved as it was; also runs while the ack is cancelled
