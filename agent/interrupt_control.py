@@ -38,16 +38,18 @@ def interrupt_issuer(agent) -> Optional[str]:
     return str(reason).strip().replace(" ", "_")
 
 
+def _hard_interrupt_pending(agent) -> bool:
+    """True while a hard interrupt (a Stop, or a system producer's cancel) is pending on ``agent``."""
+    hard = getattr(agent, "_hard_interrupt_requested", None)
+    is_set = getattr(hard, "is_set", None)
+    return callable(is_set) and bool(is_set())
+
+
 def is_user_stop(agent) -> bool:
     """True when the pending interrupt is the user's own Stop: a hard cancel with no system issuer.
     An incoming message (soft) and system producers (watchdogs, timeouts, shutdown, a lost lease)
     are not a Stop, so they never drop an acknowledged steer."""
-    hard = getattr(agent, "_hard_interrupt_requested", None)
-    is_set = getattr(hard, "is_set", None)
-    return (
-        callable(is_set) and bool(is_set())
-        and _interrupt_reason(agent) == _REASON_HARD_STOP
-    )
+    return _hard_interrupt_pending(agent) and _interrupt_reason(agent) == _REASON_HARD_STOP
 
 
 class TurnEndSettlement(NamedTuple):
@@ -81,9 +83,7 @@ def clear_late_soft_interrupt(agent) -> bool:
     interrupts the idle agent, and the turn end that would have cleared the flag already ran; the
     follow-up is that message, so the flag would stop it before it starts ("Stopped before this turn
     started"). A Stop (hard) is kept. True when one was cleared."""
-    hard = getattr(agent, "_hard_interrupt_requested", None)
-    if agent is None or not getattr(agent, "_interrupt_requested", False) or (
-            callable(getattr(hard, "is_set", None)) and hard.is_set()):
+    if not getattr(agent, "_interrupt_requested", False) or _hard_interrupt_pending(agent):
         return False
     agent.clear_interrupt()
     logger.info("Cleared an interrupt that arrived after the turn ended; the follow-up it queued runs now")

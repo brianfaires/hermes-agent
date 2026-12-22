@@ -1573,7 +1573,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
             self._requeue_at_depth_cap(session_key, source, pending_event, pending)
             return turn_ctx.result_holder[0] or {"final_response": response, "messages": history}
-        clear_late_soft_interrupt(turn_ctx.agent_holder[0])  # this follow-up's own, if it came after the turn
 
         # Interrupted: discard the response ("Operation interrupted." is noise).
         if not result.get("interrupted"):
@@ -2052,6 +2051,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 result, adapter, source, session_key, run_generation=turn_ctx.run_generation)
             if pending_event or pending:
                 await settle_turn_senders(progress_task, _notify_task)  # their bubble ids join this turn's cleanup
+                clear_late_soft_interrupt(turn_ctx.agent_holder[0])  # this follow-up's own, if it came after the turn
                 return await self._run_agent_queued_followup(
                     turn_ctx, adapter, pending, pending_event, response, result, stream_task,
                 )

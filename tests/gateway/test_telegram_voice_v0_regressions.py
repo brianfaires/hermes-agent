@@ -85,6 +85,9 @@ class _PendingVoiceAgent:
         self._interrupt_message = message
         self._interrupted.set()
 
+    def clear_interrupt(self):
+        self._interrupt_requested = False
+
     def run_conversation(self, message, conversation_history=None, task_id=None, **kwargs):
         type(self).messages.append(message)
         if len(type(self).messages) == 1:

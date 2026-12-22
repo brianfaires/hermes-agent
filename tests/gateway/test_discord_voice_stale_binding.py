@@ -100,6 +100,7 @@ async def _voice_join_from(adapter: DiscordAdapter, chat_id: str, tmp_path: Path
     runner._VOICE_MODE_PATH = tmp_path / "gateway_voice_mode.json"
     runner._session_db, runner.session_store = None, MagicMock()
     runner._is_user_authorized = MagicMock(return_value=True)
+    runner._session_key_for_source = MagicMock(return_value="agent:main:discord:group:1")
     platform = MagicMock()
     platform.value = "discord"
     source = SessionSource(chat_id=chat_id, user_id="owner", platform=platform)

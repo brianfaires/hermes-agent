@@ -393,7 +393,8 @@ def summary_lane():
     from types import MethodType
     from gateway.voice_call import GatewayVoiceCallMixin
     runner._session_key_for_source = lambda source: 'synthetic-key'
-    runner._voice_turn_superseded = MethodType(GatewayVoiceCallMixin._voice_turn_superseded, runner)
+    for name in ('_voice_turn_superseded', '_stopped_work_reply_in_call'):
+        setattr(runner, name, MethodType(getattr(GatewayVoiceCallMixin, name), runner))
     from gateway.run_notifications import GatewayNotificationsMixin
     runner._queued_ledger_event = MethodType(GatewayNotificationsMixin._queued_ledger_event, runner)
     runner._running_turn_reply_is_private = lambda key: False
