@@ -74,6 +74,10 @@ class Mixer:
     def set_speech_level(self, level):
         self.levels.append(level)
 
+    def cleanup(self):
+        self.stop_speech()
+        self.closed = True
+
 
 MODULE = SimpleNamespace(decode_to_pcm=lambda path: pcm_seconds(float(path)), BYTES_PER_MS=192, StreamSpeechChild=Child)
 

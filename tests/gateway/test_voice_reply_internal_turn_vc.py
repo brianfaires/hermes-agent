@@ -57,11 +57,12 @@ async def test_internal_turn_in_unbound_chat_still_sends_voice_message():
 
 
 @pytest.mark.asyncio
-async def test_internal_turn_without_live_call_sends_voice_message():
+async def test_internal_turn_whose_call_is_ending_stays_text_only():
+    """Still bound, no longer live: the bot is leaving. Speech made for the call is no voice message."""
     runner, adapter = _runner(in_vc=False, mixer_active=False)
     await runner._deliver_voice_reply(_event(), ["/tmp/a.ogg"])
     adapter.play_in_voice_channel.assert_not_awaited()
-    adapter.send_voice.assert_awaited_once()
+    adapter.send_voice.assert_not_awaited()
 
 
 @pytest.mark.asyncio

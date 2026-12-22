@@ -61,6 +61,18 @@ def cue_pcm() -> bytes:
     return bytes(frames) + b"\x00" * (_RATE * 4 * 12 // 100)  # 120 ms before the words
 
 
+def _release(guild_id: int, call: _CallAnnouncements) -> int:
+    """The call is ending: every waiting result is let go unplayed, so its text posts now."""
+    waiting = call.queue.drain()
+    for result in waiting:
+        if not result.started.done():
+            result.started.set_result(False)
+    if waiting:
+        logger.info("Voice call ended with %d announcement(s) waiting; they stay text only (guild=%d)",
+                    len(waiting), guild_id)
+    return len(waiting)
+
+
 class VoiceAnnouncer:
     """One adapter's announcement queues, one per guild call."""
 
@@ -85,18 +97,11 @@ class VoiceAnnouncer:
         call = self._calls.pop(guild_id, None)
         if call is None:
             return 0
-        waiting = call.queue.drain()
-        for result in waiting:
-            if not result.started.done():
-                result.started.set_result(False)
         if call.task is not None:
             call.task.cancel()
         if call.playing is not None:
             call.playing.abort()
-        if waiting:
-            logger.info("Voice call ended with %d announcement(s) waiting; they stay text only (guild=%d)",
-                        len(waiting), guild_id)
-        return len(waiting)
+        return _release(guild_id, call)
 
     async def announce(self, guild_id: int, audio_paths: list[str], speaker: Optional[str]) -> bool:
         """Queue a background result's audio for the call's next pause. False when this call does
@@ -104,8 +109,11 @@ class VoiceAnnouncer:
         at once, as before. True once it started playing, the call ended, or the bounded wait for
         a pause ran out; the audio files are no longer needed either way."""
         call = self._calls.get(guild_id)
-        if call is None or self._adapter._voice_mixers.get(guild_id) is None:
+        mixer = self._adapter._voice_mixers.get(guild_id)
+        if call is None or mixer is None:
             return False
+        if getattr(mixer, "closed", False):
+            return True  # the bot is leaving the call: the text posts alone
         decode = self._voice_mixer().decode_to_pcm
         pcms = [await asyncio.to_thread(decode, path) for path in audio_paths]
         if not pcms or not all(pcms) or self._calls.get(guild_id) is not call:
@@ -136,7 +144,8 @@ class VoiceAnnouncer:
         while len(call.queue):
             mixer = adapter._voice_mixers.get(guild_id)
             if mixer is None or getattr(mixer, "closed", False) or self._calls.get(guild_id) is not call:
-                return  # the call ended; forget() released what waits
+                _release(guild_id, call)  # the bot is leaving: their text posts now
+                return
             receiver = adapter._voice_receivers.get(guild_id)
             result = call.queue.next_ready(time.monotonic(), bot_speaking=mixer.speech_active,
                                            someone_talking=receiver is not None and receiver.someone_speaking())

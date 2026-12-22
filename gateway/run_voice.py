@@ -240,6 +240,11 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
         speak a reply that belongs to channel B of the same server."""
         if (guild_id := self._raw_guild_id(event)) is not None:
             return guild_id
+        return self._bound_voice_guild(source, adapter)
+
+    @staticmethod
+    def _bound_voice_guild(source: SessionSource, adapter) -> Optional[int]:
+        """Guild whose voice call is bound to this chat (or this thread's parent), live or ending."""
         bindings = getattr(adapter, "_voice_text_channels", None)
         if source.platform != Platform.DISCORD or not isinstance(bindings, dict):
             return None
@@ -677,7 +682,8 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
     async def _deliver_voice_reply(self, event: MessageEvent, audio_paths: list[str]) -> None:
         """Play the files in the connected voice channel, else send them as voice messages. A reply
         to an internal turn (a finished background worker) waits for a pause in the call
-        (``announce_in_voice``); this returns once it starts, so its text posts as it is spoken."""
+        (``announce_in_voice``); this returns once it starts, so its text posts as it is spoken. A
+        reply whose call ended while it was synthesized sends no audio: its text posts alone."""
         adapter = self._delivery_adapter_for(event.source)
         guild_id = self._voice_call_guild_for(event, event.source, adapter)
         play = getattr(adapter, "play_in_voice_channel", None)
@@ -691,6 +697,12 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
                     await play(guild_id, path)
             return
         if not callable(send_voice := getattr(adapter, "send_voice", None)):
+            return
+        if self._bound_voice_guild(event.source, adapter) is not None \
+                or str(event.source.chat_id) in getattr(adapter, _OFF_SET, ()):
+            # Synthesized for a call that ended meanwhile (leaving turns voice off): text only.
+            logger.info("Voice reply kept as text only: the chat's voice call ended (platform=%s)",
+                        event.source.platform.value)
             return
         reply_anchor = self._reply_anchor_for_event(event)
         # notify=True mirrors the final-text path in platforms/base.py so notification-gating

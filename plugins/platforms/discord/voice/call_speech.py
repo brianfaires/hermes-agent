@@ -51,6 +51,10 @@ class DiscordCallSpeechMixin:
         play_in_voice_channel: Callable[..., Any]
         send_voice: Callable[..., Any]
         name: str
+        _auto_tts_disabled_chats: set[str]
+        play_in_voice_channel: Callable[..., Any]
+        send_voice: Callable[..., Any]
+        name: str
         voice_mixer_active: Callable[[int], bool]
         _mixer_module: Callable[[], Any]
         _voice_log: logging.Logger
@@ -90,6 +94,23 @@ class DiscordCallSpeechMixin:
         """A reply is about to play in the call: progress lines and announcements make way."""
         await self.voice_progress_lines.yield_to_reply(guild_id)
         await self.voice_announcer.yield_to_reply(guild_id)
+
+    async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
+        """Play auto-TTS audio in the chat's call, else send it as a file attachment. A reply for a
+        chat whose call is ending (the bot leaving) or ended (voice now off for the chat) stays
+        text only: it was synthesized for the call, never as a voice message."""
+        for gid, text_ch_id in list(self._voice_text_channels.items()):
+            if str(text_ch_id) != str(chat_id):
+                continue
+            if not self.is_in_voice_channel(gid):
+                break
+            self._voice_log.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
+            return SendResult(success=await self.play_in_voice_channel(gid, audio_path))
+        else:
+            if str(chat_id) not in self._auto_tts_disabled_chats:
+                return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
+        self._voice_log.info("[%s] Voice reply kept as text only: this chat's voice call ended", self.name)
+        return SendResult(success=False, error="the voice call ended")
 
     def _owner_scope(self) -> Any:
         """The owning profile's scope for work outside a turn (set by the runner), else none."""
