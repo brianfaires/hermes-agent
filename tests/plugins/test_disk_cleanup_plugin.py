@@ -256,12 +256,15 @@ class TestProfileUserTreesNeverCleaned:
         dg = _load_lib()
         keep = _isolate_env / "workspace" / "watch-battery" / "data"
         keep.mkdir(parents=True)
+        refs = _isolate_env / "checkpoints" / "store" / "refs" / "heads"
+        refs.mkdir(parents=True)
         sweepable = _isolate_env / "pairing"
         sweepable.mkdir()
 
         dg._sweep_empty_dirs(_isolate_env)
 
         assert keep.exists(), "empty dir inside workspace/ must survive the sweep"
+        assert refs.exists(), "Git needs the checkpoint store's empty refs/"
         assert not sweepable.exists(), "unprotected empty dirs are still swept"
 
 

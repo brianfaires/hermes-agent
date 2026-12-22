@@ -638,6 +638,12 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
         _migrate_legacy_store(base)
 
     if (store / "HEAD").exists():
+        # Git refuses a repository without these, and an empty-directory cleanup can remove them.
+        try:
+            for name in ("objects", "refs"):
+                (store / name).mkdir(exist_ok=True)
+        except OSError as exc:
+            return f"Could not repair checkpoint store: {exc}"
         _write_default_excludes(store)  # a store made by an older build gets new excludes too
         return None
 

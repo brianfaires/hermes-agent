@@ -102,6 +102,17 @@ class TestStoreInit:
         # Idempotent.
         assert _init_store(store, str(work_dir)) is None
 
+    def test_a_store_that_lost_its_empty_ref_directories_saves_again(self, mgr, work_dir):
+        """An empty-directory cleanup removed ``refs/``; Git then called the store "not a git
+        repository" and every later checkpoint failed silently."""
+        store = _store_path(get_hermes_home() / "checkpoints")
+        assert _init_store(store, str(work_dir)) is None
+        for name in ("heads", "tags"):
+            (store / "refs" / name).rmdir()
+        (store / "refs").rmdir()
+        assert mgr.ensure_checkpoint(str(work_dir), "after the cleanup") is True
+        assert len(mgr.list_checkpoints(str(work_dir))) == 1
+
     def test_legacy_migration_archives_prev2_repos(
         self, checkpoint_base, work_dir,
     ):

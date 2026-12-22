@@ -111,7 +111,9 @@ _EMPTY_DIR_PROTECTED_TOP_LEVEL = frozenset({
     # Per-profile user trees bootstrapped by ``profiles.py::_PROFILE_DIRS`` (#112859).
     "workspace", "plans", "home",
     # Kanban owns its own lifecycle (workspaces GC'd at terminal state, attachments live with the task).
-    "kanban"})
+    "kanban",
+    # A bare Git store: Git rejects it once an empty ``refs/`` is gone, and no checkpoint is saved again.
+    "checkpoints"})
 
 _EMPTY_DIR_SWEEP_PRUNE_DIRS = frozenset({
     ".git", "node_modules", "venv", ".venv", "site-packages", "__pycache__"})
