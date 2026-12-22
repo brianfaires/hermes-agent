@@ -267,8 +267,7 @@ async def test_a_backchannel_over_the_end_of_a_reply_never_becomes_a_turn():
     _live_transcript(adapter, receiver, "Mm-hmm.")
     reply = asyncio.ensure_future(_reply(adapter, mixer, 0.8))
     await async_wait_until(lambda: mixer.speech_active, what="reply playing")
-    await asyncio.sleep(0.3)
-    await _talk(receiver, 1.0)  # ducks it, and it ends meanwhile
+    await _talk(receiver, 1.2)  # ducks the 0.8 s reply, which ends meanwhile
     assert await asyncio.wait_for(reply, 5) is True
     with receiver._lock:
         receiver._last_packet_time[7] -= 2.0
