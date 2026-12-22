@@ -14,8 +14,9 @@ delegate here.
   the next audio opens a new one once it has (never layered), so a long tool call never sits inside
   an open utterance (bed ducked, mic held). An utterance left without audio for
   ``STREAMED_TTS_STALL_SECONDS`` ends there.
-- **Finish** returns at once: the turn waits at most 10 s on the stream, so what is queued plays out
-  in the background. **Abort** drops what has not played.
+- **Finish** returns at once: what is queued plays out in the background. The turn waits on the
+  stream until 10 s pass with nothing new to hear (``StreamingTTSConsumer.wait_complete``), so a
+  provider slower than playback is never cut off mid-reply. **Abort** drops what has not played.
 - **Mic:** each utterance holds the call's mic guard (``mic_guard.py``). Talking over it stops it,
   and the rest of the turn's stream stays silent (the consumer stops synthesizing).
 

@@ -7,6 +7,7 @@ often. The call is ``discord_voice_call_fakes``: a timed fake mixer and the real
 """
 
 import asyncio
+import time
 from array import array
 from collections import Counter
 from types import SimpleNamespace
@@ -44,18 +45,21 @@ class HeardChild(Child):
 
 class SentenceVoice:
     """A streaming TTS provider: each sentence becomes ``seconds`` of 24 kHz mono at one sample
-    value (its place in ``SENTENCES``), delivered in odd-sized chunks."""
+    value (its place in ``SENTENCES``), delivered in odd-sized chunks, each sentence after
+    ``synth_seconds`` of synthesis."""
 
     sample_rate, channels, sample_width = 24000, 1, 2
 
-    def __init__(self, seconds):
-        self.seconds, self.synthesized = seconds, []
+    def __init__(self, seconds, synth_seconds=0.0):
+        self.seconds, self.synth_seconds, self.synthesized = seconds, synth_seconds, []
 
     def value(self, sentence):
         return 100 * (SENTENCES.index(sentence) + 1)
 
     def stream(self, text):
         self.synthesized.append(text)
+        if self.synth_seconds:
+            time.sleep(self.synth_seconds)  # health: allow HX013 -- a provider slower than playback is what is simulated
         pcm = array("h", [self.value(text)] * int(24000 * self.seconds)).tobytes()
         for start in range(0, len(pcm), 3001):
             yield pcm[start:start + 3001]
@@ -70,7 +74,7 @@ def times_heard(mixer, voice):
     return {s: round(counts[voice.value(s)] / per_sentence) for s in SENTENCES if counts[voice.value(s)]}
 
 
-def scripted_turn(monkeypatch, adapter, seconds):
+def scripted_turn(monkeypatch, adapter, seconds, synth_seconds=0.0):
     """A voice turn bound to the call: the runner starts its streaming TTS as a turn does, and the
     turn's real callbacks are what the model writes through."""
     from gateway import voice_progress
@@ -78,7 +82,7 @@ def scripted_turn(monkeypatch, adapter, seconds):
     from gateway.run import GatewayRunner
     from gateway.run_turn_runner import TurnRunner
 
-    voice = SentenceVoice(seconds)
+    voice = SentenceVoice(seconds, synth_seconds)
     monkeypatch.setattr("speech.synthesis.streaming.resolve_streaming_provider", lambda cfg, preferred=None: voice)
     monkeypatch.setattr("tools.tts_tool._load_tts_config", dict)
     lines = []  # progress lines a turn would speak on top of the stream
@@ -155,6 +159,25 @@ async def test_the_reply_starts_playing_before_the_model_finishes_and_is_not_spo
     assert not turn.reply_spoken_again(final)
     await async_wait_until(lambda: not mixer.speech_active, what="reply played out")
     assert times_heard(mixer, turn.voice) == {SENTENCES[1]: 1, SENTENCES[2]: 1}
+    await async_wait_until(lambda: ledger_for(adapter).has_pending(GID), what="what the call heard is recorded")
+    assert "HEARD in full" in adapter.take_voice_delivery_notice(GID, CHAT, SPEAKER)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_synthesized_slower_than_it_plays_is_spoken_to_its_end(monkeypatch):
+    """The live 2026-12-21 cut: the model had finished writing, synthesis was still going when the
+    turn's wait on the stream ran out, and the rest of the reply was dropped mid-reply. Here each
+    sentence takes 4 s to synthesize and 1 s to play, so playback drains between sentences and
+    the last one arrives about 12 s after the model finished."""
+    adapter, _receiver, mixer = _heard_call()
+    turn = scripted_turn(monkeypatch, adapter, seconds=1.0, synth_seconds=4.0)
+    for token in ANSWER[:2]:
+        turn.delta(token)
+    turn.delta(ANSWER[2] + " " + LATER)
+    await turn.finish()
+    await async_wait_until(lambda: not mixer.speech_active, timeout=10.0, what="reply played out")
+    assert times_heard(mixer, turn.voice) == {SENTENCES[1]: 1, SENTENCES[2]: 1, SENTENCES[3]: 1}
+    assert len(mixer.children) == 1  # one utterance, held open across the gaps: never two layered
     await async_wait_until(lambda: ledger_for(adapter).has_pending(GID), what="what the call heard is recorded")
     assert "HEARD in full" in adapter.take_voice_delivery_notice(GID, CHAT, SPEAKER)
 

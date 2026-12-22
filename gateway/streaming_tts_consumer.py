@@ -5,6 +5,8 @@
 PCM so playback starts mid-generation. Outcome: success -> ``completed``; failure before audible
 output -> ``suppress_whole_file=False`` (gateway falls back to whole-file TTS); failure after
 partial audio -> ``partial`` + suppress (never replay the response from the beginning).
+``wait_complete`` waits while there is still something for the listener to hear, so a provider
+slower than the model is never cut off just because the text finished first.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import contextlib
 import logging
 import queue
 import threading
+import time
 from typing import Any, Dict, Optional
 
 from gateway.platforms.base import AudioFormat, StreamingTTSHandle
@@ -50,6 +53,8 @@ class StreamingTTSConsumer:
         self._completed = self._partial = self._aborted = False
         self._finished = self._dropped = self._suppress_whole_file = False
         self._lock, self._strip_markdown = threading.Lock(), None  # stripper lazily imported
+        # A write in flight, and when the audio written so far plays out if it plays on arrival.
+        self._writing, self._heard_until = False, 0.0
 
     def _streamer_format(self) -> AudioFormat:
         return AudioFormat(**{f: int(getattr(self._streamer, f, getattr(AudioFormat, f)))
@@ -219,7 +224,10 @@ class StreamingTTSConsumer:
             if handle is None:
                 raise _HandleDeclined()
             was_audible = handle.audible
+            self._writing = True
             await self._adapter.write_streaming_tts(handle, chunk)
+            self._writing = False
+            self._note_audio(len(chunk))
             if not was_audible:
                 handle.audible = self._suppress_whole_file = True
 
@@ -247,9 +255,26 @@ class StreamingTTSConsumer:
             with contextlib.suppress(Exception):
                 self._loop.call_soon_threadsafe(asyncio.create_task, self._safe_abort(reason))
 
+    def _note_audio(self, nbytes: int) -> None:
+        fmt, now = self._audio_format, time.monotonic()
+        seconds = nbytes / max(1, fmt.sample_rate * fmt.channels * fmt.sample_width)
+        self._heard_until = max(self._heard_until, now) + seconds
+
+    def _quiet_since(self, start: float) -> float:
+        """Since when the listener has had nothing new to hear: now while a write is in flight, the
+        estimated end of the audio written so far, or ``start``. A stopped stream plays nothing."""
+        if self._aborted or (self._handle is not None and self._handle.aborted):
+            return start
+        return time.monotonic() if self._writing else max(start, self._heard_until)
+
     async def wait_complete(self, timeout: float = 10.0) -> bool:
-        """Wait for the drain task to finish. Returns True only on full success."""
-        if self._task is not None:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout)
+        """Wait for the drain task to finish while its audio keeps coming: give up once ``timeout``
+        seconds pass with nothing new to hear. Returns True only on full success."""
+        task, start = self._task, time.monotonic()
+        with contextlib.suppress(asyncio.CancelledError):
+            while task is not None and not task.done():
+                left = self._quiet_since(start) + timeout - time.monotonic()
+                if left <= 0:
+                    break
+                await asyncio.wait({task}, timeout=left)
         return self._completed
