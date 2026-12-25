@@ -87,7 +87,7 @@ def test_explicit_until_beats_a_json_release_at(conn):
 
 def test_dispatch_tick_releases_due_cards(conn):
     task = park(conn, json.dumps({"release_at": PAST}))
-    kbd.dispatch_once(conn, dry_run=True)
+    kbd.dispatch_once(conn, max_spawn=0)
     assert kb.get_task(conn, task).status == "ready"
 
 

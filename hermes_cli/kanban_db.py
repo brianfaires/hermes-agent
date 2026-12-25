@@ -184,9 +184,16 @@ def _hook_profile_name() -> str:
         return "default"
 
 
+# True while a dispatch dry run works on its private copy of the board
+# (``kanban_db_connect.dry_run_board``): no worker is signalled, no observer told.
+_DRY_RUN_PASS: ContextVar[bool] = ContextVar("kanban_dry_run_pass", default=False)
+
+
 def _kanban_observer_consumed(event: str) -> bool:
     """Hot-path short-circuit: skip payload assembly when nothing subscribes.
     Inspection failure counts as unconsumed (dropping an observer is always safe)."""
+    if _DRY_RUN_PASS.get():
+        return False  # the transition only happened on the dry run's copy
     try:
         from hermes_cli.lifecycle import has_hook
 

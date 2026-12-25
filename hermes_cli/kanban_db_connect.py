@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -823,6 +824,30 @@ def connect_closing(db_path: Optional[Path] = None, *, board: Optional[str] = No
     finally:
         with contextlib.suppress(Exception):
             conn.close()
+
+
+@contextlib.contextmanager
+def dry_run_board(conn: sqlite3.Connection):
+    """A throwaway copy of ``conn``'s board for a dry run to work on.
+
+    The pass runs its normal reclaim and promotion code against the copy, so the
+    report matches a real pass while the board itself is never written. A file,
+    not ``:memory:``: checkout receipts require a board with a path.
+    """
+    with tempfile.TemporaryDirectory(prefix="hermes-kanban-dry-run-") as scratch:
+        with contextlib.closing(
+            sqlite3.connect(Path(scratch) / "kanban.db", isolation_level=None)
+        ) as copy:
+            conn.backup(copy)
+            copy.row_factory = sqlite3.Row
+            copy.text_factory = _kb._lossy_text
+            copy.execute("PRAGMA synchronous=OFF")
+            copy.execute("PRAGMA foreign_keys=ON")
+            token = _kb._DRY_RUN_PASS.set(True)
+            try:
+                yield copy
+            finally:
+                _kb._DRY_RUN_PASS.reset(token)
 
 
 def init_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> Path:

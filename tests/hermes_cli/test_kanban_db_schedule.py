@@ -104,7 +104,7 @@ def test_reason_marker_park_wakes_on_dispatch_tick(kanban_home):
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="wait", assignee="ops")
         assert kb.schedule_task(conn, t, reason=f"SCHEDULED_UNTIL={PAST} recheck vendor")
-        kbd.dispatch_once(conn, dry_run=True)
+        kbd.dispatch_once(conn, max_spawn=0)
         assert kb.get_task(conn, t).status == "ready"
 
 
@@ -190,7 +190,7 @@ def test_dispatcher_tick_wakes_due_park(kanban_home):
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="wait", assignee="ops")
         assert kb.schedule_task(conn, t, until=PAST)
-        res = kbd.dispatch_once(conn, dry_run=True)
+        res = kbd.dispatch_once(conn, max_spawn=0)
         assert res.promoted >= 1
         task = kb.get_task(conn, t)
         assert (task.status, task.scheduled_until) == ("ready", None)

@@ -445,6 +445,9 @@ def _terminate_reclaimed_worker(
         return info
 
     info["termination_attempted"] = True
+    if _kb._DRY_RUN_PASS.get():
+        info["terminated"] = True  # assume the kill works; send nothing
+        return info
     try:
         kill(int(pid), signal.SIGTERM)
     except OSError:
@@ -658,7 +661,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # mismatch) is never signalled: the worker is already gone.
         killed = False
         kill = _kill_fn(signal_fn)
-        if kill is not None and not (_kb._pid_alive(pid) and _pid_recycled(pid, started_at)):
+        if (kill is not None and not _kb._DRY_RUN_PASS.get()
+                and not (_kb._pid_alive(pid) and _pid_recycled(pid, started_at))):
             with contextlib.suppress(ProcessLookupError, OSError):
                 kill(pid, signal.SIGTERM)
             # Short polling wait — no time.sleep on the write txn.
@@ -883,8 +887,10 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
             _kb._append_event(conn, tid, "reconciled", payload, run_id=run_id)
             reconciled.append(tid)
         _kb._log.info(
-            "kanban reconcile: requeued orphaned running task %s "
-            "(claim_lock=%r, worker_pid=%r)", tid, row["claim_lock"], pid,
+            "kanban reconcile: %s orphaned running task %s "
+            "(claim_lock=%r, worker_pid=%r)",
+            "dry run would requeue" if _kb._DRY_RUN_PASS.get() else "requeued",
+            tid, row["claim_lock"], pid,
         )
     return reconciled
 
@@ -1827,10 +1833,19 @@ def dispatch_once(
     frames. The loser returns an empty ``DispatchResult`` with
     ``skipped_locked=True`` and writes nothing; the lock is keyed on the
     resolved DB path so unrelated boards tick in parallel.
+
+    ``dry_run`` reports what the pass would do without changing a card, run or
+    event and without signalling or starting a worker (``kanban_db_connect.dry_run_board``).
     """
     def _locked_tick() -> DispatchResult:
+        if not dry_run:
+            return _tick(conn)
+        with _kbc.dry_run_board(conn) as copy:
+            return _tick(copy)
+
+    def _tick(board_conn: sqlite3.Connection) -> DispatchResult:
         return _dispatch_once_locked(
-            conn,
+            board_conn,
             spawn_fn=spawn_fn,
             ttl_seconds=ttl_seconds,
             dry_run=dry_run,
@@ -2423,33 +2438,6 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
             exc,
         )
         return None
-
-
-_retagged_workspace_roots: set[str] = set()
-
-def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
-    """Reclaim pre-tag worker rows in state.db so they leave the session lists.
-
-    Best-effort: the durable gate is ``state_meta`` in
-    ``retag_worker_sessions``; the in-process set avoids reopening
-    state.db on every spawn. A tick must never fail because a session DB was
-    busy or missing.
-    """
-    if workspaces_root_path in _retagged_workspace_roots:
-        return
-    try:
-        from persistence_assembly import open_persistence, profile_scope
-
-        # Inside the gateway the dispatcher shares the process's store for the profile, not one more
-        # writer connection on the same state.db (#100896).
-        store = open_persistence(profile_scope())
-        try:
-            store.sessions.retag_worker_sessions(workspaces_root_path)
-        finally:
-            store.close()
-        _retagged_workspace_roots.add(workspaces_root_path)
-    except Exception as exc:
-        _kb._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
