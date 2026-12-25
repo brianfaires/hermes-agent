@@ -89,28 +89,36 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            # Only a dry run adds these: its entries are what a real pass would do.
+            **({"dry_run": True, "reconciled_orphans": res.reconciled_orphans} if args.dry_run else {}),
         }, ascii=True)
         return 0
-    print(f"Reclaimed:    {res.reclaimed}")
+    dry = args.dry_run
+    if dry and not res.skipped_locked:
+        print("Dry run: nothing was changed. A real pass would do this:")
+    print(f"{'Would reclaim:' if dry else 'Reclaimed:   '} {res.reclaimed}")
     if res.reaped_terminal_workers:
-        print(f"Reaped workers of finished tasks: {', '.join(res.reaped_terminal_workers)}")
-    for label, items in (
-        ("Crashed:     ", res.crashed),
-        ("Timed out:   ", res.timed_out),
-        ("Stale:       ", res.stale),
-        ("Auto-blocked:", res.auto_blocked),
+        print(f"{'Would end' if dry else 'Reaped'} workers of finished tasks: {', '.join(res.reaped_terminal_workers)}")
+    if dry and res.reconciled_orphans:
+        print(f"Would requeue (running with no valid claim): {', '.join(res.reconciled_orphans)}")
+    for label, would, items in (
+        ("Crashed:     ", "Would reclaim (crashed):", res.crashed),
+        ("Timed out:   ", "Would time out:", res.timed_out),
+        ("Stale:       ", "Would reclaim (stale):", res.stale),
+        ("Auto-blocked:", "Would auto-block:", res.auto_blocked),
     ):
-        print(f"{label} {len(items)}")
+        print(f"{would if dry else label} {len(items)}")
         if items:
             print(f"  {', '.join(items)}")
-    print(f"Promoted:     {res.promoted}")
-    print(f"Spawned:      {len(res.spawned)}")
-    tag = " (dry)" if args.dry_run else ""
+    print(f"{'Would promote:' if dry else 'Promoted:    '} {res.promoted}")
+    print(f"{'Would spawn:' if dry else 'Spawned:     '} {len(res.spawned)}")
+    tag = " (dry)" if dry else ""
     for tid, who, ws in res.spawned:
         print(f"  - {tid}  ->  {who}  @ {ws or '-'}{tag}")
     if res.auto_assigned_default:
         print(
-            f"Auto-assigned to kanban.default_assignee={caps['default_assignee']!r}: "
+            f"{'Would auto-assign' if dry else 'Auto-assigned'} to "
+            f"kanban.default_assignee={caps['default_assignee']!r}: "
             f"{', '.join(res.auto_assigned_default)}"
         )
     if res.skipped_unassigned:
@@ -125,7 +133,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")
     if res.rate_limited:
-        print(f"Rate-limited (released to ready, no failure counted): {', '.join(res.rate_limited)}")
+        released = "would be released" if dry else "released"
+        print(f"Rate-limited ({released} to ready, no failure counted): {', '.join(res.rate_limited)}")
     if res.skipped_locked:
         print("Skipped: another dispatcher holds this board's lock (no writes this tick)")
     if res.memory_pressure:
