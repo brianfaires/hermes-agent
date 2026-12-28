@@ -17,6 +17,7 @@ import pytest
 import pm
 from pm.environments import activation_environment, runtime_facts_path, selected_venv, site_packages
 from pm.environments import venv_python
+from pm.filesystem import unlock_tree
 from tests.pm._fixtures import isolated_python
 from tests.pm.test_source_update_launch import source_launch
 
@@ -34,6 +35,7 @@ def configured_update(source_launch, tmp_path, monkeypatch):
     pm.sync_venv(["launch-extra"], explicit=True, project_root=root)
     selected = selected_venv(root)
     site = site_packages(selected)
+    unlock_tree(selected)  # the test plants modules in the finished environment
     # Reuse installed core libraries without exposing the updater's site tree:
     # neither SDK, executable .pth hooks, nor editable package finders cross over.
     for path in Path(sysconfig.get_path("purelib")).iterdir():

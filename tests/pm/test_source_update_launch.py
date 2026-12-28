@@ -582,6 +582,7 @@ def test_real_bootstrap_reexecs_before_app_imports(source_launch, tmp_path, isol
     if mode == "script":
         pm.sync_venv(["all"], explicit=True, project_root=root)
         old_site = site_packages(selected_venv(root))
+        unlock_tree(selected_venv(root))
         # Executable .pth files are real activation hooks. If bootstrap selects
         # the old generation before completing the update, this leaves evidence.
         (old_site / "old_dependency.pth").write_text(
