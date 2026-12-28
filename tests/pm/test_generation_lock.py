@@ -2,6 +2,7 @@
 
 Only folders are locked: package files are hard links into uv's cache and into other environments.
 """
+import argparse
 import os
 import shutil
 import stat
@@ -11,7 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_lane_close, runtime_state, uninstall
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_lane_close, kanban_ops, runtime_state, uninstall
+from hermes_cli.data_cleanup import DataRemovalPlan, remove_data
 from hermes_cli.runtime_state import collect_generations
 from hermes_constants_scratch import prune_idle_entries
 from pm import environments, filesystem, install_states, packages
@@ -171,6 +175,39 @@ def test_throwaway_home_holding_a_locked_environment_is_removed(tmp_path, clean)
         os.utime(path, (old, old))
     clean(home.parent)
     assert not home.exists()
+
+
+@pytest.fixture
+def kanban_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    return tmp_path / "hermes"
+
+
+def test_kanban_gc_removes_a_workspace_holding_a_locked_environment(kanban_home):
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="archived with workspace")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='archived', workspace_kind='scratch' WHERE id=?", (task,))
+    workspace = kb.workspaces_root() / task
+    _finished(workspace / "home" / "installs" / "aaaa" / "environments" / "gen")
+    assert kanban_ops._cmd_gc(argparse.Namespace(event_retention_days=30, log_retention_days=30)) == 0
+    assert not workspace.exists()
+
+
+def test_board_delete_removes_a_workspace_holding_a_locked_environment(kanban_home):
+    kb.create_board("doomed")
+    board = kb.board_dir("doomed")
+    _finished(board / "workspaces" / "t_1" / "home" / "installs" / "aaaa" / "environments" / "gen")
+    kb.remove_board("doomed", archive=False)
+    assert not board.exists()
+
+
+def test_data_uninstall_removes_a_workspace_holding_a_locked_environment(tmp_path):
+    home = tmp_path / "home"
+    data = home / "kanban"
+    _finished(data / "workspaces" / "t_1" / "home" / "installs" / "aaaa" / "environments" / "gen")
+    assert remove_data(DataRemovalPlan(home, (data,), ())) == ([data], [])
 
 
 def test_unlocking_never_follows_a_link_out_of_the_tree(tmp_path):

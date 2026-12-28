@@ -512,6 +512,19 @@ class TestTrackForgetQuick:
         assert summary["deleted"] == 1
         assert not p.exists()
 
+    @pytest.mark.platforms("posix")
+    def test_quick_deletes_a_home_holding_a_locked_environment(self, _isolate_env):
+        from pm.environments import mark_generation
+
+        dg = _load_lib()
+        p = _isolate_env / "test_home"
+        generation = p / "installs" / "aaaa" / "environments" / "gen"
+        (generation / "venv" / "pkg").mkdir(parents=True)
+        (generation / "venv" / "pkg" / "a.py").write_text("x")
+        mark_generation(generation, complete=True)
+        assert dg.track(str(p), "test", silent=True) is True
+        assert dg.quick()["errors"] == []
+        assert not p.exists()
 
     def test_forget_removes_entry(self, _isolate_env):
         dg = _load_lib()

@@ -567,6 +567,9 @@ def run_certify(args: argparse.Namespace) -> dict[str, Any]:
                 result["is_verdict"] = True
     finally:
         if not args.keep_home:
+            from pm.filesystem import unlock_environments
+
+            unlock_environments(parent_tmp)
             shutil.rmtree(parent_tmp, ignore_errors=True)
         else:
             result["scratch_home_kept"] = str(parent_tmp)

@@ -15,6 +15,8 @@ from typing import Any
 from typing import Optional
 from pathlib import Path
 
+from pm.filesystem import unlock_environments
+
 
 def _dir_holds_board(d: Path) -> bool:
     # ``board.json`` is the identity marker: archive/hard-delete both leave the
@@ -212,6 +214,7 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
         )
         return {"slug": normed, "action": "archived", "new_path": str(target)}
     import shutil
+    unlock_environments(d)
     shutil.rmtree(d)
     return {"slug": normed, "action": "deleted", "new_path": ""}
 
