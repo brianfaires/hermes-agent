@@ -6,7 +6,7 @@
 #   hermes_compose_env REPO DIALECT print the composed environment, `sh` or `fish`
 #   hermes_apply_env SCRIPT         evaluate a composed `sh` script into this shell
 #   hermes_activation_current REPO  is the inherited environment still REPO's?
-#   hermes_ensure_env REPO          sync, compose and apply unless it is current
+#   hermes_ensure_env REPO          compose and apply, syncing first only if stale
 #
 # pm records, beside the installed-state file named by __HERMES_ACTIVATED, one
 # stamp per dependency input carrying the exact mtime that input had when the
@@ -56,7 +56,8 @@ hermes_compose_env() {
         echo "no bootstrap Python found; run setup-hermes.sh" >&2
         return 1
     }
-    script="$(PYTHONHOME= PYTHONPATH="$repo" "$python" -m pm.environments --format "$dialect")" &&
+    # -P: `-m` would import `pm` from the caller's cwd first, which may be another checkout.
+    script="$(PYTHONHOME= PYTHONPATH="$repo" "$python" -P -m pm.environments --format "$dialect")" &&
         [ -n "$script" ] || {
         echo "could not read pm env (run ./setup-hermes.sh first)" >&2
         return 1
@@ -113,10 +114,18 @@ hermes_activation_current() {
 }
 
 # hermes_ensure_env REPO: leave this shell with REPO's environment, doing
-# nothing when the inherited one is current.
+# nothing when the inherited one is current. A caller that inherited none takes
+# the installed one as it is while its stamps match: only a stale or missing
+# install costs a sync.
 hermes_ensure_env() {
     local repo="$1" script
     hermes_activation_current "$repo" && return 0
+    # Checked in a subshell, so a stale environment never reaches the sync below.
+    if script="$(hermes_compose_env "$repo" sh 2>/dev/null)" &&
+        (hermes_apply_env "$script" && hermes_activation_current "$repo"); then
+        hermes_apply_env "$script"
+        return 0
+    fi
     # A git hook never provisions a runtime, whatever roots it inherited: a commit from a
     # fresh worktree fails fast with the fix instead of installing one.
     if [[ ${__HERMES_GIT_HOOK:-} == 1 ]]; then

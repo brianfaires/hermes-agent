@@ -96,7 +96,7 @@ def _record(root: Path, *, test_environment: bool = True) -> None:
 
 
 def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json",
-            git_hook: bool = False):
+            git_hook: bool = False, cwd: Path | None = None):
     """Drive the runner as a caller would; the shim dir is on PATH like any tool dir."""
     env = {**os.environ, "PATH": f"{posix(root / 'shim')}{os.pathsep}{os.environ.get('PATH', '')}"}
     env.pop("__HERMES_ACTIVATED", None)
@@ -108,7 +108,7 @@ def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/fact
         env["__HERMES_ACTIVATED"] = sentinel.replace("{root}", posix(root))
     return subprocess.run(
         [bash(), posix(root / "scripts" / RUNNER.name), *command],
-        capture_output=True, text=True, cwd=posix(root), env=env, timeout=60,
+        capture_output=True, text=True, cwd=posix(cwd or root), env=env, timeout=60,
         check=False,
     )
 
@@ -162,6 +162,52 @@ def test_input_mtime_differing_from_its_stamp_resyncs(checkout: Path, input_name
 def test_unusable_sentinel_syncs(checkout: Path, sentinel: str | None):
     """Cold, dangling, or incomplete activation state must not read as current."""
     assert _synced(checkout, sentinel)
+
+
+def test_cold_caller_uses_a_current_install_without_syncing(checkout: Path):
+    """A hook or timer inherits no sentinel. The installed environment's own
+    stamps say whether it is current, so such a caller pays no setup run."""
+    _record(checkout)
+    run = _run_in(checkout, "bash", "-c", 'echo "$__HERMES_ACTIVATED"', sentinel=None)
+    assert run.returncode == 0, run.stderr
+    assert "SYNCED" not in run.stderr
+    assert run.stdout.strip() == f"{posix(checkout)}/state/facts.json"
+
+
+def test_caller_standing_in_another_checkout_gets_this_ones_environment(checkout: Path):
+    """`python -m` imports from the cwd first, so another checkout's `pm` would
+    answer with its own environment, and this one would sync on every call."""
+    _record(checkout)
+    other = checkout.parent / "other"
+    (other / "pm").mkdir(parents=True)
+    (other / "pm" / "__init__.py").touch()
+    (other / "pm" / "environments.py").write_text(
+        "print('export __HERMES_ACTIVATED=/other/facts.json')\n", encoding="utf-8")
+    run = _run_in(checkout, "bash", "-c", 'echo "$__HERMES_ACTIVATED"', sentinel=None, cwd=other)
+    assert run.returncode == 0, run.stderr
+    assert "SYNCED" not in run.stderr
+    assert run.stdout.strip() == f"{posix(checkout)}/state/facts.json"
+
+
+def test_cold_caller_syncs_a_stale_install(checkout: Path):
+    _record(checkout)
+    _set_mtime(checkout / "uv.lock", JUST_AFTER)
+    assert _synced(checkout, sentinel=None)
+
+
+def test_cold_caller_syncs_when_no_environment_can_be_composed(checkout: Path):
+    """First run: nothing is installed yet, so reading the environment fails
+    until setup has run. That expected failure is not reported."""
+    environments = checkout / "pm" / "environments.py"
+    ready = checkout / "ready"
+    environments.write_text(f"import pathlib\nassert pathlib.Path({str(ready)!r}).exists(), 'NOT INSTALLED'\n"
+                            + environments.read_text(encoding="utf-8"), encoding="utf-8")
+    with (checkout / "setup-hermes.sh").open("a", encoding="utf-8") as setup:
+        setup.write(f'touch "{posix(ready)}"\n')
+    run = _run_in(checkout, "true", sentinel=None)
+    assert run.returncode == 0, run.stderr
+    assert "SYNCED" in run.stderr
+    assert "NOT INSTALLED" not in run.stderr
 
 
 def test_command_runs_in_the_environment_with_its_arguments_and_exit_status(checkout: Path):

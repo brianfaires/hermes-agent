@@ -4,9 +4,8 @@
 #
 # The environment is the one `activate` would give a shell, applied to this
 # process only and then exec'd into CMD, so nothing leaks back and nothing has
-# to be sourced or deactivated. It is synced first when there is none to
-# inherit or the inherited one no longer matches its inputs
-# (scripts/_activation.sh).
+# to be sourced or deactivated. It is synced first only when the installed one
+# is missing or no longer matches its inputs (scripts/_activation.sh).
 #
 # Shebang for repo Python scripts, so `./scripts/foo.py` works from any cwd:
 #     #!/usr/bin/env -S bash -c 'exec "$BASH" "$(dirname "$0")/run-in-hermes-env" python3 "$0" "$@"'
