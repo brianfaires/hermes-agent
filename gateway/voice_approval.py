@@ -125,7 +125,7 @@ async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[],
         session_for = getattr(adapter, "voice_realtime_session", None)
         if session_for is not None and session_for(guild_id) is not None:
             return False
-        if await speak_progress_line(adapter, source, guild_id, line, still_wanted):
+        if await speak_progress_line(adapter, source, guild_id, line, still_wanted, whole=True):
             return True
         await asyncio.sleep(_RETRY_SECONDS)
     logger.warning("A prompt could not be spoken in the call; it is only in the chat (chat=%s)", source.chat_id)

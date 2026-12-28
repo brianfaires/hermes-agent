@@ -116,7 +116,7 @@ def call(tmp_path, monkeypatch):
     adapter.send = adapter._send_with_retry = AsyncMock()
     adapter._unwrap_ephemeral = lambda reply: (str(reply), None)
 
-    async def speak(_adapter, _source, _guild, line, _wanted, *_a):
+    async def speak(_adapter, _source, _guild, line, _wanted, **_kw):
         spoken.append(line)
         return True
 
