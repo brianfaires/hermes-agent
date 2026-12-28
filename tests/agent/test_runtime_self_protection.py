@@ -457,9 +457,21 @@ def test_a_package_environment_this_process_does_not_import_from_stays_writable(
     assert (package.parent / "new.py").exists()
 
 
-def test_protection_follows_a_switch_to_another_package_environment(attached_runtime, monkeypatch):
-    environments = attached_runtime["venv"].parent.parent
-    package = _package_env(environments / "gen2" / "venv")
+def test_every_generation_of_the_running_install_is_protected(attached_runtime, tmp_path):
+    # A package update gives new workers gen1 while the gateway still imports from gen0.
+    gateway_venv = attached_runtime["venv"].parent.parent / "gen0" / "venv"
+    package = _package_env(gateway_venv)
+    for result in _file_tool_results(package):
+        assert "denied" in (result.get("error") or "").lower(), result
+    assert package.read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert rsp.command_deletes_runtime(f'rm -rf "{gateway_venv.parent}"') is not None
+    other = _package_env(tmp_path / "installs" / "other" / "environments" / "gen0" / "venv")
+    assert rsp.is_protected_path(str(other)) is None
+    assert rsp.command_deletes_runtime(f'rm -rf "{other.parent}"') is None
+
+
+def test_protection_follows_a_switch_to_another_package_environment(attached_runtime, monkeypatch, tmp_path):
+    package = _package_env(tmp_path / "installs" / "other" / "environments" / "gen1" / "venv")
     assert rsp.is_protected_path(str(package)) is None
     monkeypatch.syspath_prepend(str(package.parent.parent))
     assert rsp.is_protected_path(str(package)) is not None
