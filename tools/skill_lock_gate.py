@@ -2,7 +2,8 @@
 
 A foreground ``skill_manage`` write to a user-locked skill is staged even with the approval gate off, then
 offered to the user on Telegram (``skill_lock_telegram``) or, where that request could not be sent, inline
-in an attended session (``skill_lock_approval``).
+in an attended session (``skill_lock_approval``). A write that would fail once approved never gets here:
+``skill_write_rehearsal`` refuses it first.
 """
 
 from __future__ import annotations

@@ -38,6 +38,7 @@ from tools.skill_manager_guards import (
     _validate_delete_target, _is_background_review, _refusal as _err)
 from tools.skill_lock_gate import locked_targets, request_locked_write
 from tools.skill_lock_request import request_lock
+from tools.skill_write_rehearsal import created_dir, outside_scratch, rehearsing, unappliable_error, write_dir
 from tools.skill_manager_batch import (
     _PATCH_EITHER_OR, _PATCH_NEEDS_NEW_STRING, _PATCH_NEEDS_OLD_STRING, _op_shape_error, _skill_manage_batch)
 from tools.skill_manager_scan import (
@@ -133,6 +134,8 @@ MAX_SKILL_CONTENT_CHARS = 100_000   # ~36k tokens at 2.75 chars/token
 MAX_SKILL_FILE_BYTES = 1_048_576    # 1 MiB per supporting file
 VALID_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*$')  # filesystem-safe, URL-friendly
 ALLOWED_SUBDIRS = {"references", "templates", "scripts", "assets"}  # for write_file/remove_file
+# Fork: the one file outside them. Not all of evals/: a SKILL.md below it would load as a skill.
+EVALS_FILE = ("evals", "evals.yaml")
 _FRONTMATTER_END_RE = re.compile(r'\n---\s*\n')
 _NAME_RULE = "Use lowercase letters, numbers, hyphens, dots, and underscores."
 
@@ -289,6 +292,8 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
     nothing: like skill_view's same-tier collision refusal, refusing to guess beats
     silently mutating the wrong skill; the directory name still resolves."""
     from agent.skill_utils import get_all_skills_dirs
+    if made := created_dir(name):  # fork
+        return {"path": made}
     local_root = None
     if "/" in name or "\\" in name:
         try:
@@ -406,9 +411,11 @@ def _validate_file_path(file_path: str) -> Optional[str]:
     # SKILL.md lives at the skill root; accept 'SKILL.md' and '<skill>/SKILL.md'.
     if parts and parts[-1] == "SKILL.md" and len(parts) in (1, 2):
         return None
+    if parts == EVALS_FILE and not _is_background_review():  # the self-review never edits its own tests unasked
+        return None
     if not parts or parts[0] not in ALLOWED_SUBDIRS:
         allowed = ", ".join(sorted(ALLOWED_SUBDIRS))
-        return f"File must be under one of: {allowed}. Got: '{file_path}'"
+        return f"File must be under one of: {allowed} (or be {'/'.join(EVALS_FILE)}). Got: '{file_path}'"
     if len(parts) < 2:
         return f"Provide a file path, not just a directory. Example: '{parts[0]}/myfile.md'"
     return None
@@ -431,7 +438,9 @@ def _locate_for_write(name: str, action: str, not_found_suffix: str = ""):
         return None, _err(_skill_not_found_error(name, not_found_suffix))
     skill_dir = existing["path"]
     guard = _background_review_delete_guard(name, skill_dir) if action == "delete" else None
-    return (None, guard) if guard else (skill_dir, None)
+    if guard:
+        return None, guard
+    return (skill_dir if action == "delete" else write_dir(skill_dir)), None  # a rehearsed delete stops short
 
 
 def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label: str,
@@ -446,6 +455,8 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
         original = target.read_text(encoding="utf-8-sig")
     if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
         return _err(err)
+    if escape := outside_scratch(target):
+        return escape
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
     if scan_error:
         return _err(scan_error)
@@ -505,7 +516,7 @@ def _create_skill(name: str, content: str, category: str | None = None) -> dict[
         return _err(err)
     if existing := _find_skill(name):
         return _err(f"A skill named '{name}' already exists at {existing['path']}.")
-    skill_dir = _resolve_skill_dir(name, category)
+    skill_dir = write_dir(_resolve_skill_dir(name, category), creating=True)
     from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(skill_dir.parent)
     try:
@@ -626,6 +637,8 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, A
     skills_root = _containing_skills_root(skill_dir)
     if unsafe := _validate_delete_target(skill_dir):  # defense-in-depth before rmtree
         return _err(unsafe)
+    if rehearsing():  # fork: every check passed; the delete itself waits for the approval
+        return {"success": True}
     # Curator consolidations must be RECOVERABLE (`hermes curator restore`): archive instead
     # of rmtree. Foreground deletes keep hard-delete semantics.
     absorbed_note = f" Content absorbed into '{absorbed_target}'." if absorbed_target else ""
@@ -691,6 +704,8 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
         return _err(f"File '{file_path}' not found in skill '{name}'.", available_files=available or None)
     if read_guard := _background_review_read_before_write_guard(name, target, "remove_file", file_path):
         return read_guard
+    if escape := outside_scratch(target.parent):
+        return escape
     target.unlink()
     _rmdir_if_empty(target.parent, skill_dir)
     return {"success": True, "message": f"File '{file_path}' removed from skill '{name}'."}
@@ -706,10 +721,11 @@ _approved_edit: _ctxvars.ContextVar[Optional[dict]] = _ctxvars.ContextVar(
     "skill_approved_edit", default=None)
 
 
-def _run_write_gate(build_staging, locked=()):
+def _run_write_gate(build_staging, locked=(), ops=()):
     """Shared write gate: None to proceed, else a JSON tool result (blocked/staged).
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
-    write_approval cannot be imported. *locked* (fork) stages even with the gate off."""
+    write_approval cannot be imported. *locked* (fork) stages even with the gate off, once *ops*
+    (the write's operations) are known to apply."""
     try:
         from approval import write_approval as wa
     except Exception:
@@ -721,6 +737,8 @@ def _run_write_gate(build_staging, locked=()):
         return None
     if decision.blocked:
         return tool_error(decision.message, success=False)
+    if locked and (failed := unappliable_error(ops)) is not None:  # fork: never ask about it
+        return json.dumps(failed, ensure_ascii=False)
     payload, gist = build_staging(wa)
     record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
     if locked:  # fork
@@ -739,7 +757,8 @@ def _apply_skill_write_gate(action, name, **payload_kwargs):
         gist_kw = {k: payload_kwargs.get(k) or ""
                    for k in ("content", "file_path", "old_string", "new_string")}
         return payload, wa.skill_gist(action, name, **gist_kw)
-    return _run_write_gate(_staging, locked=locked_targets([(action, name)]))
+    return _run_write_gate(_staging, locked=locked_targets([(action, name)]),
+                           ops=[{"action": action, "name": name, **payload_kwargs}])
 
 
 _FLAT_OP_KEYS = ("content", "category", "file_path", "file_content", "old_string", "new_string",
