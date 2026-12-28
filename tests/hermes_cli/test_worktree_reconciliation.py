@@ -301,6 +301,22 @@ def test_board_read_past_its_bound_fails_closed(inventory, tmp_path, monkeypatch
     assert next(t for t in value["targets"] if t["path"] == str(checkout))["action"] == "retain"
 
 
+def test_board_read_bound_grows_with_the_board(inventory, tmp_path, monkeypatch, capsys):
+    """The prose scan reads the whole board, so a fixed deadline would fail closed once it grew enough."""
+    _, _, checkout, conn, _ = inventory
+    monkeypatch.setattr(worktree_reconcile.psutil, "process_iter", lambda: iter(()))
+    request_retirement(inventory)
+    unrelated = kb.create_task(conn, title="Unrelated history")
+    conn.executemany("INSERT INTO task_comments(task_id,author,body,created_at) VALUES (?,'fixture',?,1)",
+                     ((unrelated, "x" * 1000000) for _ in range(20)))
+    conn.commit()
+    assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    slow_prose_scan(monkeypatch, 40)
+    value = report(inventory, tmp_path / "grown-slow.json", capsys)
+    assert value["errors"] == []
+    assert next(t for t in value["targets"] if t["path"] == str(checkout))["action"] == "trash-checkout"
+
+
 def test_unreadable_prose_value_fails_the_board_closed(inventory, tmp_path, monkeypatch, capsys):
     """A value the prose scan cannot read is never treated as 'mentions nothing'."""
     _, _, checkout, conn, owner = inventory
@@ -359,6 +375,118 @@ def test_newly_relevant_history_prevents_applying_large_board_report(inventory, 
     assert apply_saved(inventory, receipt, before) == 1
     assert json.loads(receipt.read_text())["actions"][-1]["error"] == "report-drift"
     assert checkout.is_dir()
+
+
+def test_board_history_past_the_entry_bound_still_reports_and_applies(inventory, tmp_path, monkeypatch, capsys):
+    """Regression: 10,205 rows, mostly heartbeats and cards of long-gone checkouts, failed every report."""
+    from hermes_cli.kanban_db_workspace import adopt_checkout
+
+    repo, trees, checkout, conn, owner = inventory
+    monkeypatch.setattr(worktree_reconcile.psutil, "process_iter", lambda: iter(()))
+    gone = trees / "gone"
+    git(repo, "worktree", "add", "-b", "wt/gone", str(gone))
+    finished = kb.create_task(conn, title="Finished long ago")
+    adopt_checkout(conn, finished, gone)
+    git(repo, "worktree", "remove", "--force", "--force", str(gone))
+    git(repo, "branch", "-D", "wt/gone")
+    record = request_retirement(inventory)
+    conn.execute("BEGIN")
+    conn.executemany("INSERT INTO task_events(task_id,kind,created_at) VALUES (?,'heartbeat',1)",
+                     ((owner,) for _ in range(12000)))
+    conn.executemany("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,'heartbeat',?,1)",
+                     ((finished, json.dumps({"note": f"Working in {gone}"})) for _ in range(12000)))
+    conn.commit()
+    receipt = tmp_path / "grown.json"
+    value = report(inventory, receipt, capsys)
+    assert value["errors"] == []
+    target = next(t for t in value["targets"] if t["path"] == str(checkout))
+    assert target["action"] == "trash-checkout", target["reasons"]
+    # Apply re-reads the board at every gate and must judge the same rows as the report.
+    assert apply_saved(inventory, receipt, value) == 0
+    assert not checkout.exists()
+    assert git(repo, "rev-parse", record.branch) == record.tip
+    # The kept branch keeps this record in every later report, but its card's history no longer counts.
+    conn.executemany("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,'heartbeat',?,1)",
+                     ((owner, json.dumps({"note": f"Worked in {checkout}"})) for _ in range(12000)))
+    conn.commit()
+    capsys.readouterr()
+    later = report(inventory, tmp_path / "later.json", capsys)
+    assert later["errors"] == []
+    gone_target = next(t for t in later["targets"] if t["path"] == str(checkout))
+    assert gone_target["action"] == "retain"
+    assert "missing-path" in gone_target["reasons"]
+
+
+def test_one_apply_retires_two_checkouts_against_one_board_identity(inventory, tmp_path, monkeypatch, capsys):
+    """The first checkout is gone, branch included, while the second is verified against the report."""
+    repo, trees, checkout, conn, _ = inventory
+    monkeypatch.setattr(worktree_reconcile.psutil, "process_iter", lambda: iter(()))
+    second = trees / "second"
+    git(repo, "worktree", "add", "-b", "wt/second", str(second))
+    request_retirement(inventory, source="retire")
+    request_retirement((repo, trees, second, conn, kb.create_task(conn, title="second")), source="retire")
+    receipt = tmp_path / "two.json"
+    value = report(inventory, receipt, capsys)
+    assert cli("--repo", repo, "--root", trees, "--receipt", receipt, "--apply", "--select", checkout,
+               "--select", second, "--fingerprint", value["fingerprint"], "--actor", "fixture-controller") == 0
+    phases = [a["phase"] for a in json.loads(receipt.read_text())["actions"]]
+    assert phases.count("complete") == 2
+    assert not checkout.exists()
+    assert not second.exists()
+
+
+def test_checkout_that_vanishes_mid_report_is_retained(inventory, tmp_path, monkeypatch, capsys):
+    """It was present when the board was read, so only a second look can tell that no gate ran on it."""
+    _, trees, checkout, *_ = inventory
+    monkeypatch.setattr(worktree_reconcile.psutil, "process_iter", lambda: iter(()))
+    request_retirement(inventory)
+    consumers = worktree_reconcile._process_consumers
+
+    def vanish(paths):
+        checkout.rename(trees.parent / "elsewhere")
+        return consumers(paths)
+
+    monkeypatch.setattr(worktree_reconcile, "_process_consumers", vanish)
+    value = report(inventory, tmp_path / "vanished.json", capsys)
+    target = next(t for t in value["targets"] if t["path"] == str(checkout))
+    assert target["action"] == "retain", target
+
+
+def test_missing_checkouts_history_does_not_block_applying_another(inventory, tmp_path, monkeypatch, capsys):
+    """Apply must leave out the same missing checkout as the report, or its re-read hits the bound."""
+    from hermes_cli.kanban_db_workspace import adopt_checkout
+
+    repo, trees, checkout, conn, _ = inventory
+    monkeypatch.setattr(worktree_reconcile.psutil, "process_iter", lambda: iter(()))
+    gone = trees / "gone"
+    git(repo, "worktree", "add", "-b", "wt/kept", str(gone))
+    finished = kb.create_task(conn, title="Finished, branch kept")
+    adopt_checkout(conn, finished, gone)
+    git(repo, "worktree", "remove", "--force", "--force", str(gone))
+    conn.executemany("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,'heartbeat',?,1)",
+                     ((finished, json.dumps({"note": f"Working in {gone}"})) for _ in range(12000)))
+    conn.commit()
+    request_retirement(inventory)
+    receipt = tmp_path / "kept.json"
+    value = report(inventory, receipt, capsys)
+    assert value["errors"] == []
+    assert "missing-path" in next(t for t in value["targets"] if t["path"] == str(gone))["reasons"]
+    assert apply_saved(inventory, receipt, value) == 0
+    assert not checkout.exists()
+
+
+def test_heartbeat_note_still_holds_a_checkout(inventory, tmp_path, monkeypatch, capsys):
+    """Only events without words are left out of the read; a hold line in a heartbeat note counts."""
+    _, _, checkout, conn, owner = inventory
+    monkeypatch.setattr(worktree_reconcile.psutil, "process_iter", lambda: iter(()))
+    request_retirement(inventory)
+    conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,'heartbeat',?,1)",
+                 (owner, json.dumps({"note": "hold: checkout owner=ops until=2999-12-31 still testing"})))
+    conn.commit()
+    value = report(inventory, tmp_path / "noted.json", capsys)
+    target = next(t for t in value["targets"] if t["path"] == str(checkout))
+    assert target["action"] == "retain"
+    assert any(r.startswith("card-hold:") for r in target["reasons"])
 
 
 @pytest.mark.parametrize("failure", ["entries", "bytes", "sqlite-value", "schema", "inaccessible"])
