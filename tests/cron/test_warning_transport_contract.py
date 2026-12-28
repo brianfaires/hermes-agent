@@ -71,8 +71,11 @@ def test_warning_policy_at_real_transport_boundary(tmp_path, monkeypatch, loop_t
     payload = "Requested warning quotation" if not for_failure else "Automatic failure notice"
     delivery_queue.enqueue("run", job, payload, for_failure=for_failure)
 
+    # An output its only target refused queues one notice, handled by the same drain.
+    noticed = lane == "relay-failure" and not for_failure
+
     def drain():
-        assert scheduler.drain_delivery_queue(adapters, loop_thread) == 1
+        assert scheduler.drain_delivery_queue(adapters, loop_thread) == (2 if noticed else 1)
 
     if lane == "standalone-async":
         async def inside_loop():
@@ -85,6 +88,8 @@ def test_warning_policy_at_real_transport_boundary(tmp_path, monkeypatch, loop_t
     assert fallbacks == ([] if muted or lane not in ("standalone", "standalone-async", "native-fallback") else [("discord", "fixture", payload)])
     expected = "suppressed" if muted else "failed" if lane == "relay-failure" else "delivered"
     assert delivery_queue.get_status("run")["status"] == expected
+    notice = delivery_queue.get_status("run:delivery-failure")
+    assert (notice and notice["status"]) == ("suppressed" if noticed else None)  # warnings are muted here
     # Duplicate category and policy changes cannot overwrite durable SQL queue outcomes.
     (tmp_path / "config.yaml").write_text("display: {suppress_warning_notifications: false}\n")
     delivery_queue.enqueue("run", job, payload, for_failure=not for_failure)
