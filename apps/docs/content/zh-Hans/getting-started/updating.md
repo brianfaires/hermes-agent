@@ -246,7 +246,9 @@ hermes uninstall
 ```bash
 rm -f ~/.local/bin/hermes
 rm -rf /path/to/hermes-agent
-rm -rf ~/.hermes            # 可选 — 如计划重新安装则保留
+# 可选 — 如计划重新安装则保留 ~/.hermes
+chmod -R u+w ~/.hermes      # 已构建的 Python 环境是只读的
+rm -rf ~/.hermes
 ```
 
 :::info

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
+from pm.filesystem import unlock_environments
 from utils.git import run_git
 
 if TYPE_CHECKING:
@@ -403,6 +404,7 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             if _is_managed_scratch_path(wp):
                 if not _defer_shared_workspace_cleanup(conn, task_id, path):
                     release_lsp_clients(str(wp))
+                    unlock_environments(wp)
                     shutil.rmtree(wp, ignore_errors=True)
                     _kb._log.debug("Removed scratch workspace: %s", wp)
             else:
@@ -532,6 +534,7 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
                 if _defer_shared_workspace_cleanup(conn, parent_id, ws_path):
                     continue
                 release_lsp_clients(str(wp))
+                unlock_environments(wp)
                 shutil.rmtree(wp, ignore_errors=True)
                 _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
     except Exception:

@@ -261,7 +261,9 @@ def test_failure_preserves_original_receipt_before_build(completion, fault):
     message = "application import failed before build"
     if fault == "activation":
         from pm.environments import selected_venv, site_packages
+        from pm.filesystem import unlock_tree
 
+        unlock_tree(selected_venv(source))
         shutil.rmtree(site_packages(selected_venv(source)))
         message = "dependency environment has no site-packages"
     elif fault == "plan":

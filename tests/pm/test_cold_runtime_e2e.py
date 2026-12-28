@@ -22,6 +22,8 @@ import tomllib
 
 import pytest
 
+from pm.filesystem import unlock_tree
+
 # Spawns children with a home it builds itself; the parent's must stay real.
 pytestmark = pytest.mark.real_machine_home
 
@@ -286,6 +288,7 @@ print(json.dumps({'yaml': ruamel.yaml.__file__, 'idna': idna.__file__,
     assert b'idna' in lock_before
 
     # Real damage: the app no longer imports, while PM retains its independent YAML.
+    unlock_tree(Path(app_report["yaml"]).parents[2])  # site-packages: yaml is ruamel/yaml/__init__.py
     shutil.rmtree(Path(app_report["yaml"]).parent)
     broken = _bare(python, repo, app_code, env=env, expected=1)
     assert "ModuleNotFoundError" in broken.stderr

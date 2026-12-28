@@ -63,9 +63,16 @@ INCOMPLETE_GENERATION_MARKER = ".build-incomplete"
 
 
 def mark_generation(generation: Path, *, complete: bool) -> None:
-    """Stamp a dependency generation lease-managed, as being built or as finished."""
+    """Stamp a dependency generation lease-managed, as being built or as finished.
+
+    A finished one's ``venv`` is locked against installs (``pm.filesystem.lock_tree``). The generation
+    folder itself stays writable: markers and earlier releases' leases are written there.
+    """
     (generation / ".lease-managed").touch()
     if complete:
+        from pm.filesystem import lock_tree
+
+        lock_tree(generation / "venv")
         (generation / INCOMPLETE_GENERATION_MARKER).unlink(missing_ok=True)
     else:
         (generation / INCOMPLETE_GENERATION_MARKER).touch()

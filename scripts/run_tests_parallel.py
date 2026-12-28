@@ -46,6 +46,7 @@ Exit code: 0 if every file's pytest exited 0; 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import math
@@ -90,6 +91,13 @@ def _rmtree_force(path: str) -> None:
             fn(p)
         except OSError:
             pass
+    # Folders first: a read-only one refuses every unlink inside it, and a finished Python
+    # environment (pm.filesystem.lock_tree) is hundreds of MB of them.
+    for folder, children, _files in os.walk(path):
+        for child in (os.path.join(folder, name) for name in children):
+            if not os.path.islink(child):
+                with contextlib.suppress(OSError):
+                    os.chmod(child, 0o700)
     shutil.rmtree(path, onerror=_chmod_retry)
 
 def _runner_scratch_root() -> str:

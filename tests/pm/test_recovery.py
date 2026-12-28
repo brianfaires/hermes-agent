@@ -11,6 +11,7 @@ import sys
 
 import pytest
 
+from pm.filesystem import unlock_tree
 from pm.lock import Facts
 from pm.runtime import runtime_environment
 from tests.pm._fixtures import _wheel
@@ -268,6 +269,7 @@ def test_repair_restores_recorded_plugin_dependencies_without_config(tmp_path, m
     config = tmp_path / "home" / "config.yaml"
     config.write_bytes(b"plugins:\n  enabled: [repair-plugin]\n")
     config_before = config.read_bytes()
+    unlock_tree(old)
     shutil.rmtree(site_packages(old) / "core_dep")
     shutil.rmtree(site_packages(old) / "plugin_dep")
 
@@ -366,6 +368,7 @@ def test_uncertain_profile_selection_skips_sync_but_not_admission_or_recorded_re
     assert selected_venv(core) == old
     assert set((install_state_dir(core) / "environments").iterdir()) == before_generations
 
+    unlock_tree(old)
     shutil.rmtree(site_packages(old) / "plugin_dep")
     engine.sync_venv(repair=True)
     repaired = selected_venv(core)

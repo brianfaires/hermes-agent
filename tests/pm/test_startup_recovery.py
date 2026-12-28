@@ -16,6 +16,7 @@ import sys
 
 import pytest
 
+from pm.filesystem import unlock_tree
 from pm.lock import Facts, Lockfile
 from pm.plugin_inputs import Members
 from pm.runtime import runtime_environment
@@ -83,6 +84,7 @@ def test_bootstrap_repairs_before_dependency_activation(tmp_path, monkeypatch, m
     saved_lock = Path(recorded["resolved_lock"]).read_bytes()
     saved_project = Path(recorded["resolved_lock"]).with_name("pyproject.toml").read_bytes()
     old_site = site_packages(old)
+    unlock_tree(old)  # the damage below is deliberate
     activated_old = tmp_path / "activated-damaged-dependencies"
     if marker_name in {".update-incomplete", ".lazy-refresh-incomplete"}:
         # Partial damage leaves executable .pth hooks behind. Merely succeeding

@@ -22,6 +22,7 @@ from hermes_cli import config_backend, venv_sync
 from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
 from pm.environments import install_state_dir, runtime_facts_path, selected_venv, site_packages
 from pm import paths
+from pm.filesystem import unlock_tree
 from pm.lock import Facts
 from pm.package import InstallError
 from tests.pm._fixtures import isolated_python
@@ -123,6 +124,7 @@ def test_source_python_pin_update_survives_real_gc(source_launch, tmp_path, monk
     # after replacement: the source-update owner must refresh this same command.
     _launchers.ensure_install_launchers(root, root / ".hermes" / "bin")
     command = _launchers.installation_command(root, module="source_probe")
+    unlock_tree(selected_venv(root))
     (site_packages(selected_venv(root)) / "selected_probe.py").write_text("VALUE = 'A'\n")
     child_env = {**os.environ, "HERMES_DISABLE_LAZY_INSTALLS": "1"}
     before = subprocess.run(command, env=child_env, capture_output=True, text=True, timeout=30, check=False)
@@ -171,6 +173,7 @@ def test_source_python_pin_update_survives_real_gc(source_launch, tmp_path, monk
         assert Lockfile(paths.lockfile_path()).version("python") == "B"
     assert pm.venv_is_current(project_root=root)
     assert selected_venv(root) != previous
+    unlock_tree(selected_venv(root))
     (site_packages(selected_venv(root)) / "selected_probe.py").write_text("VALUE = 'B'\n")
     monkeypatch.setattr(paths, "repo_root", lambda: root)
     assert cmd_gc(None) == 0

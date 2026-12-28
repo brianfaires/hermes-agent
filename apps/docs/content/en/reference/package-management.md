@@ -134,6 +134,19 @@ environment before third-party imports. Processes retain their existing imports
 until they restart. Garbage collection preserves selected generations and
 lease-managed generations with live readers.
 
+On Linux and macOS a finished generation's `venv/` folders are read-only, so a
+stray `pip install`, `uv pip install` or `ensurepip` aimed at the live
+environment fails. Hermes changes dependencies by building a new generation
+beside it, and unlocks an old one before removing it. This prevents accidents;
+it is not a security boundary, because the owner can unlock the folders. Package
+files keep their modes: they are hard links shared with uv's cache. To unlock a
+generation for a deliberate change, or before going back to a Hermes release that
+cannot remove a locked one, restore write permission on its folders only:
+
+```bash
+find ~/.hermes/installs/INSTALL_KEY/environments/GENERATION/venv -type d -exec chmod u+w {} +
+```
+
 A launch writes its leases and locks beside the generations, never inside
 them. A sandbox (Landlock, a rootless container mount, systemd
 `ReadOnlyPaths=`) can therefore keep `environments/` and

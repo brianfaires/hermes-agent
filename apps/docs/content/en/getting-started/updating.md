@@ -752,7 +752,9 @@ See [`hermes backup` vs `hermes profile export`](../reference/faq.md#hermes-back
 ```bash
 rm -f ~/.local/bin/hermes
 rm -rf /path/to/hermes-agent
-rm -rf ~/.hermes            # Optional — keep if you plan to reinstall
+# Optional — keep ~/.hermes if you plan to reinstall
+chmod -R u+w ~/.hermes      # Built Python environments are read-only
+rm -rf ~/.hermes
 ```
 
 :::info
