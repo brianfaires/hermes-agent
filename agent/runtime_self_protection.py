@@ -19,13 +19,15 @@ native, git-bash ``/c/...``, WSL ``/mnt/c/...``, ``$HOME`` — compare equal):
 
 * ``sys.executable`` and ``sys.prefix`` (the runtime's own venv),
 * any venv whose ``site-packages`` is on ``sys.path`` (PM's launcher runs the store Python and
-  attaches the dependency environment there, so ``sys.prefix`` never names it),
+  attaches the dependency environment there, so ``sys.prefix`` never names it); when PM built it,
+  every generation of that install, because after a package update the gateway still imports from
+  an older one than newly started workers,
 * the base interpreter from ``pyvenv.cfg``'s ``home =`` / ``sys._base_executable``,
 * the uv-managed install directory holding that base (matched by version for
   ``uv python uninstall``).
 
 Deliberately NOT protected: any other venv or interpreter on the machine — the
-agent may freely manage project environments. Only the runtime it is itself
+agent may freely manage project environments. Only the install it is itself
 running from is off-limits.
 """
 
@@ -138,6 +140,15 @@ def _venv_of(site_dir: str) -> str:
     return root if os.path.isfile(os.path.join(root, "pyvenv.cfg")) else ""
 
 
+def _with_sibling_generations(venv: str) -> str:
+    """``<install>/environments`` for a PM generation's venv (``<install>/environments/<id>/venv``),
+    else *venv*: another Hermes process may import from a different generation of the install."""
+    generations = os.path.dirname(os.path.dirname(venv))
+    if os.path.basename(venv) == "venv" and os.path.basename(generations) == "environments":
+        return generations
+    return venv
+
+
 @lru_cache(maxsize=8)
 def _protected_snapshot(executable: str, prefix: str, site_dirs: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
     """Resolved ``(path, description)`` pairs for the runtime's own interpreter and packages.
@@ -155,7 +166,7 @@ def _protected_snapshot(executable: str, prefix: str, site_dirs: tuple[str, ...]
     if venv and venv != exe:
         entries.append((venv, "this Hermes runtime's own virtualenv"))
 
-    for attached in dict.fromkeys(_normalize_path(_venv_of(entry)) for entry in site_dirs):
+    for attached in dict.fromkeys(_with_sibling_generations(_normalize_path(_venv_of(entry))) for entry in site_dirs):
         if attached and attached != venv:
             entries.append((attached, "the dependency environment this Hermes runtime imports from"))
 
