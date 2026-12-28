@@ -693,7 +693,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         _surface = getattr(runner, "_daybreak_surface", None)  # read by Daybreak delegation routes
         agent.daybreak_surface = callable(_surface) and _surface(ctx.source) is True
         self._merge_turn_request_overrides(agent, turn_route)
-        agent._parent_chat_id = ctx.source.parent_chat_id  # the pinned channel of a thread, also on internal turns
+        agent._parent_chat_id = getattr(ctx.source, "parent_chat_id", None)  # a thread's channel, internal turns too
         from gateway.session_surface import arm_surface_turn
         # auxiliary.voice_chat route (a voice note, or an admission committed as a voice turn) and
         # this turn's must-deliver notes; a managed worker arms its agent through the same helper.
