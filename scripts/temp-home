@@ -10,6 +10,8 @@
 #
 #   * The home is created in the temp dir as <label>-home-XXXXXX and exported as HERMES_HOME.
 #     The label is --label, else the Kanban card id in HERMES_KANBAN_TASK, else "hermes".
+#     A temp dir inside the live ~/.hermes (an agent's scratch dir) is swapped for /var/tmp:
+#     Hermes gives any home under ~/.hermes the live installs/ record, and COMMAND would write it.
 #   * HERMES_RUNTIME_DIR is kept when the caller sets it; otherwise it is the developer data
 #     home's store, ${XDG_CACHE_HOME:-$HOME/.cache}/hermes-dev/tools, the one every worktree's
 #     .venv is built from (agent-verification.md), so it is provisioned once and shared. The
@@ -28,7 +30,7 @@ while [ $# -gt 0 ]; do
     --label) [ $# -ge 2 ] || { echo "temp-home: --label needs a value" >&2; exit 2; }
              label="$2"; shift 2 ;;
     --) shift; break ;;
-    -h | --help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "temp-home: unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -68,13 +70,16 @@ trap '[ -n "$child" ] || exit 130' INT
 
 export HERMES_RUNTIME_DIR="${HERMES_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-dev/tools}"
 account="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
-for live in "$HOME/.hermes/tools" ${account:+"$account/.hermes/tools"}; do
-  if [ -e "$live" ] && [ "$HERMES_RUNTIME_DIR" -ef "$live" ]; then
-    echo "temp-home: HERMES_RUNTIME_DIR is the live tool store $live; use a store of your own" >&2
+temp_root="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+for live in "$HOME/.hermes" ${account:+"$account/.hermes"}; do
+  if [ -e "$live/tools" ] && [ "$HERMES_RUNTIME_DIR" -ef "$live/tools" ]; then
+    echo "temp-home: HERMES_RUNTIME_DIR is the live tool store $live/tools; use a store of your own" >&2
     exit 2
   fi
+  live="$(cd -- "$live" 2>/dev/null && pwd -P)" || continue
+  case "$temp_root/" in "$live"/*) temp_root=/var/tmp ;; esac
 done
-home="$(mktemp -d "${TMPDIR:-/tmp}/$label-home-XXXXXX")" || exit 1
+home="$(mktemp -d "$temp_root/$label-home-XXXXXX")" || exit 1
 export HERMES_HOME="$home"
 echo "temp-home: HERMES_HOME=$HERMES_HOME HERMES_RUNTIME_DIR=$HERMES_RUNTIME_DIR" >&2
 

@@ -113,6 +113,20 @@ def test_live_tool_store_is_refused(tmp_path):
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
+def test_a_temp_dir_inside_the_live_home_still_gets_its_own_installs_dir(tmp_path):
+    """An agent's scratch dir is under ~/.hermes, and every home there resolves to the live installs/."""
+    scratch = tmp_path / "home/.hermes/profiles/w/cache/scratch"
+    scratch.mkdir(parents=True)
+    code = "import pm.environments as e; print(e.installs_root())"
+    result = subprocess.run(["bash", str(SCRIPT), "bash", "-c", 'echo "$HERMES_HOME"; exec "$0" -c "$1"',
+                             sys.executable, code], cwd=REPO, env={**_env(tmp_path), "TMPDIR": str(scratch)},
+                            capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    home, installs = map(Path, result.stdout.splitlines())
+    assert installs == home / "installs"
+    assert not home.exists() and list(scratch.iterdir()) == []
+
+
 def test_keep_leaves_the_home(tmp_path):
     result = _run(tmp_path, "exit 0", "--keep")
     home, _ = _report(tmp_path)
