@@ -267,16 +267,3 @@ class TestReplySender:
         kinds = [kind for kind, _ in order]
         assert kinds == ["clip"] * len(plan_reply_clips(_REPLY)) + ["text"]
         adapter.play_tts.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_a_spoken_summary_still_replaces_the_full_read(self):
-        order = []
-        adapter = _DiscordLike(order)
-        adapter._should_auto_tts_for_chat = lambda _chat_id: True
-        adapter.set_message_handler(lambda _event: asyncio.sleep(0, result=_REPLY))
-        event = _voice_event()
-        with patch.object(voice_reply, "summary_replaces_auto_tts", return_value=True), \
-                patch("tools.tts_tool.text_to_speech_tool") as tts:
-            await adapter._process_message_background(event, build_session_key(event.source))
-        tts.assert_not_called()
-        assert [kind for kind, _ in order] == ["text"]

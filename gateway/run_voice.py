@@ -31,13 +31,13 @@ from gateway.voice_call import GatewayVoiceCallMixin, _send_transcript_echo, _tr
 from gateway.voice_realtime.calls import GrokVoiceCalls
 from gateway.voice_realtime.mixin import GatewayVoiceRealtimeMixin, _voice_controller_key
 from gateway.voice_reply import reply_speaker_scope
-from gateway.voice_summary import current_summary_turn, end_summaries, summary_replaces_auto_tts
 
 logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
 
 # Adapter-side per-chat auto-TTS override sets (``/voice off`` vs explicit ``/voice on``/``tts``).
 _OFF_SET, _ON_SET = "_auto_tts_disabled_chats", "_auto_tts_enabled_chats"
-_VOICE_MODES = {"off", "voice_only", "all"}
+_VOICE_MODES = {"off", "voice_only", "all", "memo"}
+_FULL_READ_MODES = {"voice_only", "all"}  # ``memo`` speaks a summary instead (``gateway/voice_summary.py``)
 def _is_platform_name(segment: str) -> bool:
     try:
         Platform(segment)
@@ -157,21 +157,21 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
         self._toggle_adapter_auto_tts_set(adapter, chat_id, enabled, enable=True)
 
     def _apply_voice_mode(self, adapter, voice_key: str, chat_id: str, mode: str) -> None:
-        """Record+persist ``mode``; mirror into adapter sets (``off`` -> disabled, else enabled)."""
+        """Record+persist ``mode``; mirror into adapter sets (full-read modes -> enabled, else disabled)."""
         self._voice_mode[voice_key] = mode
         self._save_voice_modes()
-        self._toggle_adapter_auto_tts_set(adapter, chat_id, True, enable=mode != "off")
+        self._toggle_adapter_auto_tts_set(adapter, chat_id, True, enable=mode in _FULL_READ_MODES)
 
     def _sync_voice_mode_state_to_adapter(self, adapter) -> None:
         """Restore persisted /voice state into a live adapter: ``_auto_tts_default`` from
         ``voice.auto_tts`` and scope from ``voice.auto_tts_mode``; enabled (voice_only/all) /
-        disabled (off) sets from ``_voice_mode``."""
+        disabled (off/memo) sets from ``_voice_mode``."""
         platform = getattr(adapter, "platform", None)
         if not isinstance(platform, Platform):
             return
         chat_sets = [
             (chats, modes)
-            for name, modes in ((_OFF_SET, {"off"}), (_ON_SET, {"voice_only", "all"}))
+            for name, modes in ((_OFF_SET, {"off", "memo"}), (_ON_SET, _FULL_READ_MODES))
             if isinstance(chats := getattr(adapter, name, None), set)
         ]
         if not chat_sets:
@@ -316,7 +316,6 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
         self._voice_realtime_controller_map().pop(_voice_controller_key(adapter, guild_id), None)
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "off")
-        end_summaries(self, event.source)
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = None
         return t("gateway.voice.channel_left")
@@ -339,19 +338,16 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
             return guild_id
         return None
 
-    def _handle_voice_timeout_cleanup(self, chat_id: str, *, adapter=None, source=None) -> None:
+    def _handle_voice_timeout_cleanup(self, chat_id: str, *, adapter=None) -> None:
         """Adapter callback on voice-channel timeout: clear runner-side voice_mode state.
         ``adapter`` (bound at join) is that profile's bot, not always ``self.adapters[DISCORD]``.
-        ``source`` is the joining conversation; its spoken summaries end with the call, as on
-        ``/voice off``. The adapter holds one callback, so a later join elsewhere rebinds it: only
-        the chat that timed out is cleared."""
+        The adapter holds one callback, so a later join elsewhere rebinds it: only the chat that
+        timed out is cleared."""
         if adapter is None:
             adapter = self.adapters.get(Platform.DISCORD)
         key = self._voice_key(Platform.DISCORD, chat_id,
                               profile=getattr(adapter, "_owner_profile", None))
         self._apply_voice_mode(adapter, key, chat_id, "off")
-        if source is not None and str(source.chat_id) == str(chat_id):
-            end_summaries(self, source)
         # Sweep supervisor controllers whose realtime session went away with the voice
         # connection (the timeout only reports the text chat id).
         controllers = self._voice_realtime_controller_map()
@@ -576,8 +572,6 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
         )
         if _stts_adapter is None or not _is_voice_input or not _stts_adapter._should_auto_tts_for_chat(source.chat_id):
             return
-        if summary_replaces_auto_tts(self, current_summary_turn()):
-            return  # a spoken summary stands in for the full read
         try:
             from gateway.streaming_tts_consumer import StreamingTTSConsumer
             from tools.tts_tool import _load_tts_config

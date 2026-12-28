@@ -449,6 +449,10 @@ _CONTROL_STATE: dict[str, Any] = {
     # Host-owned per-turn source of short notices (Discord voice delivery: what the person in the
     # call heard); drained only when it can ride the newest unpersisted tool result. Rebound each turn.
     "turn_notice_callback": None,
+    # Where this turn is, set by the gateway each turn: a thread's channel, and whether the chat is in
+    # a spoken conversation (the ``pre_llm_call`` fields of the same names).
+    "_parent_chat_id": None,
+    "_live_voice_turn": False,
     # Concurrent-tool worker tids: `_set_interrupt` on `_execution_thread_id` alone doesn't
     # reach ThreadPoolExecutor workers, so interrupt()/clear_interrupt() fan out to these.
     "_tool_worker_threads": set,

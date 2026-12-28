@@ -116,7 +116,7 @@ async def config_get(connection, ref, params):
 
 
 def session_voice_mode(connection, ref):
-    """``off`` / ``voice_only`` / ``all``: the session's ``/voice`` mode as the messaging handler stored it."""
+    """``off`` / ``voice_only`` / ``all`` / ``memo``: the session's ``/voice`` mode as the messaging handler stored it."""
     runner, live = connection.authority.runner, connection.authority.sessions[ref.session_id]
     if live.source is None:  # a history mount: no chat for a voice mode to belong to
         return 'off'

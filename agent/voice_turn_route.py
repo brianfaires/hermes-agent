@@ -218,6 +218,11 @@ def voice_turn_note(agent: Any) -> str:
     return "\n".join(note for note in notes if note)
 
 
+def is_live_voice_turn(agent: Any) -> bool:
+    """Whether the surface marked this turn as part of a spoken conversation (``arm_surface_turn``)."""
+    return getattr(agent, "_live_voice_turn", False) is True
+
+
 def _spoken_reply_note() -> str:
     try:
         from hermes_cli.config import load_config_readonly

@@ -227,7 +227,7 @@ class GatewayRuntimeInitMixin:
         self.pairing_stores: Dict[str, PairingStore] = {}
         # One HookRegistry per served profile home, resolved from the active scope at emit time.
         self.hooks = ProfileHookRegistries()
-        # Per-chat voice reply mode: "off" | "voice_only" | "all"
+        # Per-chat voice reply mode: "off" | "voice_only" | "all" | "memo"
         self._voice_mode: Dict[str, str] = self._load_voice_modes()
         # Per-(bot, guild, text channel, user) transcript dedup: voice/STT can emit one utterance twice.
         self._recent_voice_transcripts: Dict[tuple, List[tuple[float, str]]] = {}

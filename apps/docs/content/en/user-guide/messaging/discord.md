@@ -894,7 +894,7 @@ Replace the ID with the actual channel ID (right-click → Copy Channel ID with 
 Hermes Agent supports Discord voice messages:
 
 - **Incoming voice messages** are automatically transcribed using the configured STT provider: local `faster-whisper` (no key), Groq Whisper (`GROQ_API_KEY`), or OpenAI Whisper (`VOICE_TOOLS_OPENAI_KEY`).
-- **Text-to-speech**: Use `/voice tts` to have the bot send spoken audio responses alongside text replies.
+- **Text-to-speech**: Use `/voice tts` to have the bot send spoken audio responses alongside text replies, or `/voice memo` for a short spoken summary after each one.
 - **Discord voice channels**: Hermes can also join a voice channel, listen to users speaking, and talk back in the channel.
 
 For the full setup and operational guide, see:
@@ -1033,7 +1033,7 @@ separate progress line), and the answer after the tool is a new utterance, so a 
 leaves the call quiet in between. You can talk over the streamed speech to stop it, as with any
 reply; the rest of that reply is then not spoken, and its text still posts. If synthesis still
 needs more than about ten seconds once the model finishes, the rest is cut and the text posts in full.
-Spoken summaries (`/voice summary on`), calls without the mixer and calls with Grok Voice keep the
+Memo mode (`/voice memo`), calls without the mixer and calls with Grok Voice keep the
 whole-reply path. Set `voice_streamed_speech: false` to synthesize each reply once the model
 finishes, as before. Read when the bot joins a call.
 

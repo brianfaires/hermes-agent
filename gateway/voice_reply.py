@@ -13,7 +13,6 @@ from typing import Any, Callable, Optional
 from gateway.call_policy import SpokenReply, note_tts_chars, spoken_line
 from gateway.call_policy.echo import note_spoken
 from gateway.platforms.base_auto_tts import _profile_scope, _synthesize, report_voice_reply
-from gateway.voice_summary import armed_final_summary, summary_replaces_auto_tts
 
 logger = logging.getLogger("gateway.platforms.base_auto_tts")  # log-record parity with the origin module
 
@@ -197,15 +196,12 @@ async def speak_reply(adapter, event, session_key: str, generation: Optional[int
     task (``_process_message_background``) and ``session_ingress.deliver_response`` (busy follow-ups,
     recovered replies sent by ``deliver_settled``, relay consumer replies). The runner skips its own
     voice reply for voice input on the premise that this runs, so a sender without it leaves the
-    reply silent. A reply whose spoken summary will run speaks only that summary, after its text; a
-    command's reply speaks its short form (:func:`_spoken_form`) and posts in full.
+    reply silent. A command's reply speaks its short form (:func:`_spoken_form`) and posts in full.
     ``(synthesized, caption_delivered)``; generated files are removed afterwards."""
     text_content = extracted.text_content
     paths, requested_path = [], None
-    runner = getattr(adapter, "gateway_runner", None)
     if adapter._wants_auto_tts(event, session_key, generation, text_content, extracted.media_files) \
-            and not await voice_ack_played(response) \
-            and not summary_replaces_auto_tts(runner, armed_final_summary(runner, event, session_key)):
+            and not await voice_ack_played(response):
         said = _spoken_form(event, generation, response, text_content)
         with reply_speaker_scope(adapter, event.source):
             spoken = await speak_streamed(adapter, event, said, record_delivery)

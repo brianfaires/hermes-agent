@@ -68,6 +68,9 @@ def test_prompt_section_info_carries_the_client_as_strings(tmp_path, monkeypatch
     agent = SimpleNamespace(session_id='s', model='m', provider='p', platform='tui')
     info = _plugin_session_info(agent)
     assert (info['client'], info['client_version']) == ('', '')
+    assert (info['chat_id'], info['parent_chat_id']) == ('', '')
+    thread = _plugin_session_info(SimpleNamespace(_chat_id='thread', _parent_chat_id='channel'))
+    assert (thread['chat_id'], thread['parent_chat_id']) == ('thread', 'channel')
     with _turn_of(tmp_path, monkeypatch, client={'name': 'hermes-tern'}):
         info = _plugin_session_info(agent)
     assert (info['client'], info['client_version']) == ('hermes-tern', '')

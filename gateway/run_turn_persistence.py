@@ -30,7 +30,7 @@ from gateway.session import (
 from gateway.session_detached import detached_route_of
 from gateway.session_transcript import TranscriptReadError
 from gateway.turn_context import TurnContext
-from gateway.voice_summary import arm_final_summary, current_summary_turn, note_silence, summary_is_reply_audio
+from gateway.voice_summary import arm_final_summary, current_summary_turn, note_silence
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
@@ -868,13 +868,11 @@ class GatewayTurnPersistenceMixin:
                 event.voice_text_mirror = True
             logger.info("[%s] consult reply handed to the realtime voice model (%d chars, text mirror %s)",
                         source.platform.value, len(response or ""), event.voice_text_mirror)
-        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio
-        # or this reply's spoken summary is its audio (``voice_summary.summary_is_reply_audio``).
+        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
         _streaming_tts_done = adapter is not None and bool(
             getattr(adapter, "_streaming_tts_turn_completed", lambda *_a, **_k: False)(session_key, run_generation)
         )
-        _summary_audio = not _rt_consumed and summary_is_reply_audio(self, event, summary_turn, agent_result)
-        if not _rt_consumed and not _streaming_tts_done and not _summary_audio and self._should_send_voice_reply(
+        if not _rt_consumed and not _streaming_tts_done and self._should_send_voice_reply(
             event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),
         ):
             await self._send_voice_reply(event, response)

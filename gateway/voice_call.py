@@ -167,6 +167,20 @@ def _message_text(content) -> str:
 
 
 class GatewayVoiceCallMixin:
+    def _in_live_call(self, source: SessionSource) -> bool:
+        """Whether this chat is holding a spoken conversation right now: the bot is connected to the
+        voice call bound to exactly this chat, and the chat's mode reads replies aloud in full.
+        ``/voice off`` and ``/voice memo`` in a call answer in text, and Grok Voice speaks for itself."""
+        modes = getattr(self, "_voice_mode", None) or {}
+        if source.platform != Platform.DISCORD or modes.get(self._voice_key_for_source(source)) not in {"voice_only", "all"}:
+            return False
+        adapter = self._delivery_adapter_for(source)
+        bindings = getattr(adapter, "_voice_text_channels", None)
+        if not isinstance(bindings, dict) or self._voice_supervisor_owns_chat(source):
+            return False
+        return any(str(chat) == str(source.chat_id) and adapter.is_in_voice_channel(guild) is True
+                   for guild, chat in list(bindings.items()))
+
     async def _acknowledge_voice_join(self, adapter, guild_id: int, source: dict, *, restarted: bool) -> bool:
         """Adopt a successful native plugin join (with the binding it actually admitted) as a voice
         session, exactly as ``/voice join`` would, then speak its acknowledgement.
@@ -219,7 +233,7 @@ class GatewayVoiceCallMixin:
         voice_profile = self._adapter_profile_for_source(source)
         if hasattr(adapter, "_on_voice_disconnect"):
             adapter._on_voice_disconnect = functools.partial(
-                self._handle_voice_timeout_cleanup, adapter=adapter, source=source)
+                self._handle_voice_timeout_cleanup, adapter=adapter)
         if hasattr(adapter, "_voice_mode_getter"):
             adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
                 self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")

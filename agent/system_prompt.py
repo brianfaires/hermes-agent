@@ -87,6 +87,12 @@ def _tui_embedded_pane_clarifier(hint: str) -> str:
     return hint + _TUI_EMBEDDED_PANE_CLARIFIER
 
 
+def plugin_chat_ids(agent: Any) -> dict[str, str]:
+    """The gateway chat as plugins see it: a thread has its own id and its channel's; "" where there is none."""
+    return {"chat_id": str(getattr(agent, "_chat_id", None) or ""),
+            "parent_chat_id": str(getattr(agent, "_parent_chat_id", None) or "")}
+
+
 def _plugin_session_info(agent: Any) -> dict[str, Any]:
     """Return immutable-at-render-time metadata exposed to prompt sections."""
     try:
@@ -96,6 +102,7 @@ def _plugin_session_info(agent: Any) -> dict[str, Any]:
     info = {k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")}
     info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd,
                 conversation_id=conversation_id(agent),
+                **plugin_chat_ids(agent),
                 skip_context_files=bool(getattr(agent, "skip_context_files", False)))
     # The creating client's self-declared label ("" when none): plugin data only, never prompt text.
     from hermes_cli.plugin_session import session_client

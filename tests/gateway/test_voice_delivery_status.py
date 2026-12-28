@@ -541,8 +541,7 @@ class TestReplySpeaker:
         async def not_streamed(*_a):
             assert voice_delivery.current_reply_speaker() == "42"
 
-        with patch.object(voice_reply, "speak_streamed", new=not_streamed), \
-                patch.object(voice_reply, "armed_final_summary", return_value=None):
+        with patch.object(voice_reply, "speak_streamed", new=not_streamed):
             await voice_reply.speak_reply(adapter, event, "k", None, "Hello there.", extracted, {}, lambda r: None)
         assert heard_for == ["42"]
         assert voice_delivery.current_reply_speaker() is None
@@ -590,11 +589,11 @@ class TestReplySpeaker:
             _synthesize_auto_tts=AsyncMock(return_value=([str(audio)], None)), play_tts=play_tts,
             voice_reply_speaker=lambda source: voice_delivery.reply_speaker(source.user_id))
         runner = SimpleNamespace(
-            session_store=SimpleNamespace(voice_summary_enabled=lambda key, sid: True),
+            _voice_mode={"chat": "memo"},
             _async_profile_scope_for_source=lambda source: nullcontext(),
             _is_session_run_current=lambda key, generation: True)
         source = SessionSource(platform=Platform.DISCORD, chat_id="555", user_id="42", chat_type="group")
-        await speak_summary(runner, adapter, source, SummaryTurn("key", "sid", 3), "The full answer.", {}, None)
+        await speak_summary(runner, adapter, source, SummaryTurn("key", "chat", 3), "The full answer.", {}, None)
         assert heard_for == ["42"]
 
 
