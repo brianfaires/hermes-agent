@@ -243,6 +243,33 @@ def test_live_voice_delegation_takes_only_the_voice_reasoning(tmp_path, monkeypa
         assert agent.reasoning_config == {"enabled": True, "effort": "high"}
 
 
+def test_pre_llm_call_reads_live_voice_per_turn_and_sees_its_own_earlier_note(tmp_path, monkeypatch):
+    """A plugin can announce entering or leaving a spoken conversation exactly once: the hook gets this
+    turn's ``live_voice``, and the note it added before is in the history it is handed (``api_content``)."""
+    from hermes_cli import plugins
+    from gateway.session_surface import arm_surface_turn
+
+    seen = []
+
+    def hook(name, **kwargs):
+        if name != "pre_llm_call":
+            return []
+        told = any("CALL-NOTE" in str(m.get("api_content")) for m in kwargs["conversation_history"])
+        seen.append((kwargs["live_voice"], told))
+        return [{"context": "CALL-NOTE"}] if kwargs["live_voice"] and not told else []
+
+    monkeypatch.setattr(plugins, "invoke_hook", hook)
+    with FakeLLMServer([Text("one"), Text("two"), Text("three")]) as main:
+        home = write_hermes_home(tmp_path / ".hermes", main.base_url)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        agent, history = _agent(home, main.base_url), None
+        for live in (True, True, False):
+            arm_surface_turn(agent, live_voice=live)
+            history = agent.run_conversation("question", conversation_history=history)["messages"]
+        assert seen == [(True, False), (True, True), (False, True)]
+        assert str(main.main_requests()[-1]["messages"]).count("CALL-NOTE") == 1
+
+
 def _steered_turn(tmp_path, monkeypatch, steers, *, spoken_turn=True):
     """One turn whose tool run takes *steers*; returns (stored steer rows, the user text the model got)."""
     words = "Which of Lisbon, Madrid and Paris is warmest this weekend?"

@@ -1056,6 +1056,7 @@ def _collect_pre_llm_call_context(
             platform=platform,
             parent_session_id=getattr(agent, "_parent_session_id", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
+            live_voice=getattr(agent, "_live_voice_turn", False) is True,
         )
         try:
             # Spill oversized per-hook context to disk so a runaway plugin can't inflate every subsequent

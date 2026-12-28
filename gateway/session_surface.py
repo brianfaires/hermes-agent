@@ -150,7 +150,7 @@ def surface_turn_note(agent):
     return surface_note(committed, getattr(agent, 'valid_tool_names', None))
 
 
-def arm_surface_turn(agent, notes=(), voice_turn=False, spoken_reply=False):
+def arm_surface_turn(agent, notes=(), voice_turn=False, spoken_reply=False, live_voice=False):
     """Project the executing admission's surface onto the agent's one-turn inputs, the same way in
     process and in a managed worker: the ``auxiliary.voice_chat`` marker, the spoken-reply marker
     (agent/voice_turn_route.py::voice_turn_note) and the must-deliver notes
@@ -170,6 +170,8 @@ def arm_surface_turn(agent, notes=(), voice_turn=False, spoken_reply=False):
     agent._voice_reasoning_only_pending = surface == 'voice-live'
     # A client voice conversation (Desktop / TUI / CLI) speaks every reply it marks as a voice turn.
     agent._spoken_reply_pending = bool(spoken_reply) or surface_voice_turn()
+    # What ``pre_llm_call`` plugins read as ``live_voice``.
+    agent._live_voice_turn = bool(live_voice) or surface_voice_turn()
     agent._voice_aside_pending = ((_surface_turn.get() or {}).get('voice_aside') or {}).get('mode')
     agent._gateway_turn_context_notes = '\n\n'.join(
         note for note in (*notes, surface_turn_note(agent)) if note)
