@@ -64,6 +64,19 @@ async def test_two_fragments_produce_one_turn_with_the_combined_text():
 
 
 @pytest.mark.asyncio
+async def test_an_utterance_said_while_an_approval_waits_stands_alone():
+    from approval import gate
+    from approval.gateway_wait import _ApprovalEntry
+    _bot, say, _turn = _call()
+    await say("update the agents file")
+    gate._gateway_queues["agent:main:discord:group:700"] = [_ApprovalEntry({"command": "x"})]
+    try:
+        assert await say("I approve") == "I approve"
+    finally:
+        gate._gateway_queues.pop("agent:main:discord:group:700")
+
+
+@pytest.mark.asyncio
 async def test_an_utterance_stands_alone_after_the_turn_ended_from_someone_else_or_in_queue_mode():
     _bot, say, turn = _call()
     await say("check the weather")

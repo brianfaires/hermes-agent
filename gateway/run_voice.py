@@ -26,6 +26,7 @@ from gateway.platforms.base import build_auto_tts_output_path
 from gateway.platforms.base_auto_tts import report_voice_reply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
+from gateway.voice_approval import approval_for_command, oldest_approval_id, spoken_approvals
 from gateway.voice_call import GatewayVoiceCallMixin, _send_transcript_echo, _track_echo, play_voice_event_ack
 from gateway.voice_realtime.calls import GrokVoiceCalls
 from gateway.voice_realtime.mixin import GatewayVoiceRealtimeMixin, _voice_controller_key
@@ -499,7 +500,14 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
             return await self._handle_voice_channel_input(
                 guild_id, user_id, transcript, consult=consult, adapter=adapter)
         binding = (getattr(adapter, "_owner_profile", None), guild_id, text_ch_id)
-        if not consult and self._is_duplicate_voice_transcript(binding, user_id, transcript):
+        session_key = self._session_key_for_source(source)
+        asks, waiting = spoken_approvals(self), oldest_approval_id(session_key)
+        answers = approval_for_command(self, session_key, transcript) if waiting else None
+        if not consult and asks.being_asked(waiting) and transcript.startswith("/approve"):
+            logger.info("Spoken approval ignored: the waiting request has not been read out yet (guild=%s)", guild_id)
+            return
+        # A second "approve" is not a repeat once the next approval has been asked aloud.
+        if not consult and not asks.heard(waiting) and self._is_duplicate_voice_transcript(binding, user_id, transcript):
             logger.info("Suppressing duplicate voice transcript for guild=%s user=%s (%d chars)",
                         guild_id, user_id, len(transcript))
             return
@@ -544,7 +552,7 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
             message_type=MessageType.TEXT if consult else MessageType.VOICE,
             raw_message=SimpleNamespace(guild_id=guild_id, guild=None),
             channel_prompt=channel_prompt, auto_skill=auto_skill,
-            voice_consult=consult, voice_text_mirror=text_mirror)
+            voice_consult=consult, voice_text_mirror=text_mirror, spoken_approval_id=answers)
         if not consult:
             mark_call(adapter, guild_id, "admitted")
         await adapter.handle_message(event)
