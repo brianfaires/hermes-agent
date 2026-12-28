@@ -272,8 +272,10 @@ _APPROVAL_UNAVAILABLE = "requires approval but the approval subsystem is unavail
 _NO_HUMAN = "requires approval but no interactive user or gateway is present to approve it."
 
 
-def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default") -> str | None:
+def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default",
+                                            paths: list[str] | None = None) -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
+    ``paths``: the files themselves, so the request says WHICH AGENTS.md (and shows both of two).
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
     allowlists): this gate is one-operation approval EVERY time, no persisted
@@ -284,7 +286,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         f"Write to protected agent-instruction file(s): {targets}. "
         "These files steer future agent behavior; approval is always "
         "required (not bypassed by auto-approve).")
-    display = f"<write to {targets}>"
+    display = f"<write to {', '.join(dict.fromkeys(paths or reasons))}>"
     blocked = (
         f"BLOCKED: write to protected agent-instruction file(s) ({targets}) "
         "{why} The user has NOT consented to this write. Do NOT retry it or "
@@ -366,15 +368,16 @@ def _check_protected_instruction_write(paths: list[str], task_id: str = "default
     enabled, extra = _protected_instruction_config()
     if not enabled:
         return None
-    reasons = [r for r in (_protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra)
-                           for p in paths) if r]
+    reasons = {p: r for p in paths
+               if (r := _protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra))}
     if not reasons:
         return None
     # A path the writer refuses whatever the answer (~/.codex/AGENTS.md) is refused here: asking first
     # would have the user approve a write that then fails.
     if denied := _write_denied(paths, task_id):
         return denied
-    return _request_protected_instruction_approval(reasons, task_id)
+    return _request_protected_instruction_approval(
+        list(reasons.values()), task_id, [_resolved_or_raw(p, task_id) for p in reasons])
 
 
 # Approval key -> (prompt noun, why it is gated). One key per class so an approve-always for one

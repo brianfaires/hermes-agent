@@ -262,7 +262,8 @@ async def test_a_protected_write_is_asked_aloud_and_follows_the_answer(call, tmp
     from tools.builtin.files.tool import write_file_tool
 
     monkeypatch.setattr(guards, "_protected_instruction_config", lambda: (True, []))
-    target = tmp_path / "AGENTS.md"
+    target = tmp_path / "work" / "AGENTS.md"
+    target.parent.mkdir()
     turn = object.__new__(TurnRunner)
     turn._runner = call.runner
     turn._ctx = SimpleNamespace(source=call.source, session_key=call.key, _loop_for_step=asyncio.get_running_loop())
@@ -282,7 +283,7 @@ async def test_a_protected_write_is_asked_aloud_and_follows_the_answer(call, tmp
         writing = asyncio.ensure_future(asyncio.to_thread(write))
         asks = voice_approval.spoken_approvals(call.runner)
         await async_wait_until(lambda: asks.heard(voice_approval.oldest_approval_id(call.key)))
-        assert "write to AGENTS dot md in the folder" in call.spoken[0] and not target.exists()
+        assert "write to AGENTS dot md in the folder work." in call.spoken[0] and not target.exists()
         assert await call.runner._route_plaintext_approval_while_busy(call.say(answer), call.key)
         result = await asyncio.wait_for(writing, 20)
     finally:
@@ -346,3 +347,16 @@ async def test_approve_resolves_only_the_request_it_was_said_for(call):
     gate._gateway_queues[call.key].remove(first)
     await call.runner._handle_approve_command(event)
     assert not second.event.is_set()
+
+
+def test_the_request_names_every_protected_file_by_its_path(tmp_path, monkeypatch):
+    """Two AGENTS.md in one patch are two files to the person asked, not one name."""
+    from tools.builtin.files import guards
+
+    monkeypatch.setattr(guards, "_protected_instruction_config", lambda: (True, []))
+    asked = []
+    monkeypatch.setattr(guards, "_request_protected_instruction_approval",
+                        lambda _why, _task, paths: asked.extend(paths))
+    paths = [str(tmp_path / "a" / "AGENTS.md"), str(tmp_path / "b" / "AGENTS.md")]
+    assert guards._check_protected_instruction_write([*paths, str(tmp_path / "notes.txt")]) is None
+    assert asked == paths
