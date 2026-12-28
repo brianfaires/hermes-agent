@@ -591,11 +591,21 @@ def test_refusing_lane_notifies_once_per_incident_not_once_per_run(run_env, monk
     assert len(notices()) == 2
 
 
+def _spy_bot_chat(monkeypatch):
+    """Record (profile, for_failure) of each Bot Chat send instead of dialing an authority."""
+    sent = []
+    monkeypatch.setattr(sched_delivery, "_deliver_to_bot_chat",
+                        lambda job, content, profile, *, for_failure=False: sent.append((profile, for_failure)))
+    return sent
+
+
 @pytest.mark.parametrize("home", ["alerts", "report"])
 def test_refused_output_without_failure_lane_notifies_a_different_home_channel(
         run_env, monkeypatch, home):
-    """No ``failure_deliver``: the notice goes to the platform's home channel only when that is a
-    different destination. The refused target is never sent to twice."""
+    """No ``failure_deliver``: the notice goes to the platform's home channel when that is a
+    different destination, else to the job's own Bot Chat. The refused target is never sent to
+    twice."""
+    bot_chat = _spy_bot_chat(monkeypatch)
     monkeypatch.setenv("SLACK_HOME_CHANNEL", home)
     monkeypatch.setattr(s, "run_job", _succeeding_run_job())
     run_env["transport"].update(success=False, alerts_success=True)
@@ -605,6 +615,24 @@ def test_refused_output_without_failure_lane_notifies_a_different_home_channel(
     sends = [call["chat_id"] for call in run_env["send"]]
     assert sends.count("report") == 1, "the refused target must not get a second send"
     assert sends.count("alerts") == (1 if home == "alerts" else 0)
+    assert bot_chat == ([] if home == "alerts" else [("", True)])
+
+
+@pytest.mark.parametrize("own", ["bot-chat", "bot-chat:default"])
+def test_notice_for_a_refusing_own_bot_chat_goes_to_a_home_channel(monkeypatch, own):
+    """The own Bot Chat under either spelling is the target that refused, so it is no fallback."""
+    from cron.delivery_outcome import _notice_lane
+
+    monkeypatch.setattr("hermes_cli.profiles.get_active_profile_name", lambda: "default")
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+    monkeypatch.setattr(sched_delivery, "_iter_home_target_platforms", lambda: iter(["slack"]))
+    monkeypatch.setenv("SLACK_HOME_CHANNEL", "alerts")
+    assert _notice_lane({"id": "own", "deliver": own}) == ("slack", True)
+    assert _notice_lane({"id": "own", "deliver": own, "failure_deliver": own}) == ("slack", True)
+    assert _notice_lane({"id": "own", "deliver": own, "failure_deliver": "local"}) == (None, False)
+    assert _notice_lane({"id": "own", "deliver": "local"}) == (None, False)
+    # An output with no resolvable target reached nobody, so it is reported too.
+    assert _notice_lane({"id": "own", "deliver": "telegram"}) == ("bot-chat", True)
 
 
 def test_gateway_hosted_script_job_leaves_its_notice_to_the_live_drain(run_env, monkeypatch):
@@ -640,8 +668,9 @@ def test_gateway_hosted_script_job_leaves_its_notice_to_the_live_drain(run_env, 
 
 
 def test_refusal_seen_before_any_lane_notifies_once_a_lane_exists(run_env, monkeypatch):
-    """A refusal with nowhere to send a notice leaves the incident un-notified; once a lane is
-    configured, the next refusal notifies, and the throttle still holds after that."""
+    """A refusal while notices are off (``failure_deliver: local``) leaves the incident
+    un-notified; once a lane is configured, the next refusal notifies, and the throttle still
+    holds after that."""
     from cron import delivery_queue
 
     ids = iter(f"exec-{n}" for n in range(10))
@@ -649,7 +678,8 @@ def test_refusal_seen_before_any_lane_notifies_once_a_lane_exists(run_env, monke
     monkeypatch.setattr(delivery_queue, "_ACTIVE_DELIVERIES", set())
     monkeypatch.setattr(s, "run_job", _succeeding_run_job())
     run_env["transport"].update(success=False, alerts_success=True)
-    job = {"id": "late-lane", "name": "report", "deliver": "slack:report", "no_agent": True}
+    job = {"id": "late-lane", "name": "report", "deliver": "slack:report",
+           "failure_deliver": "local", "no_agent": True}
 
     s.run_one_job(dict(job))
     job["failure_deliver"] = "slack:alerts"
@@ -679,6 +709,7 @@ def test_external_worker_script_job_leaves_its_notice_to_the_gateway(run_env, mo
 @pytest.mark.parametrize("failure_deliver", ["slack:report", "slack:report,slack:alerts"])
 def test_failure_lane_naming_the_refused_target_never_resends_to_it(
         run_env, monkeypatch, failure_deliver):
+    bot_chat = _spy_bot_chat(monkeypatch)
     monkeypatch.setattr(s, "run_job", _succeeding_run_job())
     run_env["transport"].update(success=False, alerts_success=True)
 
@@ -688,6 +719,7 @@ def test_failure_lane_naming_the_refused_target_never_resends_to_it(
     sends = [call["chat_id"] for call in run_env["send"]]
     assert sends.count("report") == 1
     assert sends.count("alerts") == ("alerts" in failure_deliver)
+    assert bot_chat == ([] if "alerts" in failure_deliver else [("", True)])
 
 
 def test_failure_lane_all_skips_only_the_home_that_refused(run_env, monkeypatch):

@@ -48,7 +48,10 @@ def test_dead_drain_owner_settles_the_run_it_fenced_unknown(tmp_path, monkeypatc
     delivery_queue.drain(lambda *args: sent.append(args))
     saved = jobs.get_job(job["id"])
     assert saved is not None
-    assert sent == [], "an uncertain send is never retried"
+    # The uncertain send is never retried; the only send is the notice about it.
+    [(notice_job, notice, for_failure)] = sent
+    assert "may not have been delivered" in notice and "the result" not in notice
+    assert notice_job["failure_deliver"] == "bot-chat" and for_failure
     assert saved["last_status"] == "delivery_failed" and "unknown" in saved["last_delivery_error"]
     assert executions.get_execution(execution["id"])["delivery_outcome"] == "failed"
 

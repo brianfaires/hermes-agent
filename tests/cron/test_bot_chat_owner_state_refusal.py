@@ -143,6 +143,44 @@ async def test_a_parked_report_sent_through_the_delivery_queue_settles_only_afte
     assert settled_outcome('run-q') == 'delivered'
 
 
+@pytest.mark.parametrize('admitted', [True, False])
+@pytest.mark.asyncio
+async def test_a_send_that_timed_out_is_settled_from_its_receipt_and_never_doubled(wired, monkeypatch, admitted):
+    """The answer is lost after the RPC went out. Whether or not the target had admitted it, the
+    run is queued (not failed, not \"reached nobody\") and ends delivered with one admission."""
+    from bots import live_delivery as mailbox
+    from cron import delivery_queue
+    from cron.bot_chat_legacy import drain_legacy_pending
+    from cron.delivery_outcome import settled_outcome
+    from cron.scheduler_delivery import _deliver_result
+
+    answered = mailbox.authority_delivery
+
+    def lose_the_answer(home, params):
+        if admitted:
+            answered(home, params)
+        raise TimeoutError
+
+    monkeypatch.setattr(mailbox, 'authority_delivery', lose_the_answer)
+    seen = []
+
+    def send(job, content, for_failure):
+        error = _deliver_result(job, content, for_failure=for_failure)
+        seen.append((error, job.get('last_delivery_reached_none')))
+        return error
+
+    job = dict(id='tea', name='Tea', execution_id='run-t', deliver='bot-chat')
+    delivery_queue.enqueue('run-t', job, 'Reminder: the tea is ready')
+    assert await asyncio.to_thread(delivery_queue.drain, send, execution_id='run-t') == 1
+    assert seen == [(None, None)]
+    assert settled_outcome('run-t') is None and len(_admissions(wired)) == admitted
+
+    monkeypatch.setattr(mailbox, 'authority_delivery', answered)
+    await asyncio.to_thread(drain_legacy_pending)
+    assert settled_outcome('run-t') == 'delivered'
+    assert len(_admissions(wired)) == 1
+
+
 @pytest.mark.asyncio
 async def test_a_final_refusal_is_still_a_failed_delivery(wired, monkeypatch):
     """A refusal about the delivery itself is final: booked failed, nothing parked or resent."""

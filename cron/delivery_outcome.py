@@ -137,18 +137,27 @@ def _send_notice_now(notice_id: str) -> None:
 
 
 def _target_key(target: dict) -> tuple:
-    return (str(target["platform"]).lower(), str(target["chat_id"]), target.get("thread_id"))
+    from cron.scheduler_delivery import BOT_CHAT_PLATFORM
+    from hermes_cli.profiles import get_active_profile_name
+
+    platform, chat_id = str(target["platform"]).lower(), str(target["chat_id"])
+    if platform == BOT_CHAT_PLATFORM and not chat_id:
+        chat_id = get_active_profile_name()  # bare ``bot-chat`` is this profile's own chat
+    return (platform, chat_id, target.get("thread_id"))
 
 
 def _notice_lane(job: dict) -> tuple[Optional[str], bool]:
     """Where a delivery-failure notice goes (None for nowhere), and whether this code built bare
-    platform names into it (a home fallback or an expanded ``all``) rather than the user.
+    platform names into it (a fallback or an expanded ``all``) rather than the user.
 
     The job's ``failure_deliver`` when set; else the home channel of each platform the output went
     to, kept only where it is a DIFFERENT destination from the targets that refused: the notice
-    never re-sends to the target that refused."""
+    never re-sends to the target that refused. When that leaves nothing, the job's own Bot Chat,
+    or the first other home channel when the Bot Chat is what refused, so the failure is never
+    silent. ``failure_deliver: local`` asks for silence, and a local job has no delivery to report."""
     from cron.scheduler_delivery import (
-        _expand_routing_tokens, _normalize_deliver_value, _resolve_delivery_targets)
+        BOT_CHAT_PLATFORM, _expand_routing_tokens, _normalize_deliver_value,
+        _resolve_delivery_targets)
 
     refused = _resolve_delivery_targets(dict(job, failure_deliver=None))
     refused_keys = {_target_key(target) for target in refused}
@@ -170,7 +179,13 @@ def _notice_lane(job: dict) -> tuple[Optional[str], bool]:
     else:
         parts = list(dict.fromkeys(str(target["platform"]).lower() for target in refused))
         built = True
-    return ",".join(part for part in parts if elsewhere(part)) or None, built
+    lane = ",".join(part for part in parts if elsewhere(part))
+    if lane:
+        return lane, built
+    if _normalize_deliver_value(job.get("deliver")) == "local":
+        return None, False
+    fallbacks = (BOT_CHAT_PLATFORM, *_expand_routing_tokens("all"))
+    return next((part for part in fallbacks if elsewhere(part)), None), True
 
 
 def record_delivery_result(
@@ -198,8 +213,8 @@ def record_delivery_result(
         lane, built = _notice_lane(job)
         incident_id = _due_delivery_incident(job, has_lane=lane is not None)
         if incident_id is None or lane is None:
-            logger.info("Cron delivery %s: no failure notice (no lane other than the refused "
-                        "target, or the incident was already raised)", execution_id)
+            logger.info("Cron delivery %s: no failure notice (failure_deliver is local, no "
+                        "other destination exists, or the incident was already raised)", execution_id)
             return
         from agent.redact import redact_sensitive_text
         from cron.delivery_queue import enqueue
@@ -212,7 +227,8 @@ def record_delivery_result(
             uncertain=uncertain)
         # The payload keeps the run's execution id (an Inbox failure lane files into that run's
         # session); the queue key is the notice's own.
-        notice_job = dict(job, failure_deliver=lane, _failure_incident_id=incident_id)
+        notice_job = dict(job, failure_deliver=lane, _failure_incident_id=incident_id,
+                          _delivery_notice=True)
         if built:
             # Bare platforms this code put in the lane would each resolve as a mirror-eligible
             # "home" target the user never addressed, so that notice never mirrors into chat

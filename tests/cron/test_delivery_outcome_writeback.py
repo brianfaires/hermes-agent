@@ -43,7 +43,8 @@ def test_drained_delivery_outcome_is_written_back(tmp_path, monkeypatch, transpo
     scheduler.run_one_job(job)
     if drain_timing == "after_run":
         assert sent == [], "the run only queues; the gateway drain sends"
-        assert scheduler.drain_delivery_queue({}, None) == 1
+        # A refusal also drains its notice, which goes to the job's own Bot Chat.
+        assert scheduler.drain_delivery_queue({}, None) == (1 if transport_ok else 2)
 
     assert len(sent) == 1
     saved = jobs.get_job(job["id"])

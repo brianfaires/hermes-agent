@@ -1,7 +1,7 @@
 """``cron/bot_chat_pending``: Bot Chat outputs whose target owner was not running yet.
 
-``defer`` parks one (a target whose gateway is down or still starting, or that refused the send
-for its own state: ``bots.failure_reasons.OWNER_STATE_REFUSALS``), and
+``defer`` parks one (a target whose gateway is down or still starting, that refused the send
+for its own state: ``bots.failure_reasons.OWNER_STATE_REFUSALS``, or that never answered it), and
 the retired CLI lane left records of the same shape behind. Each still-``queued`` record is handed,
 under its own id, to the target profile's live owner through the canonical
 ``bots.live_delivery.deliver_to_live_owner`` door (idempotent per id). Records are
@@ -90,28 +90,34 @@ def _retry(record: dict, exc: Exception) -> None:
 
 
 def deferrable_failure(exc: Exception) -> str | None:
-    """Why a failed ``bot_relay.deliver`` admitted nothing a same-id resend cannot finish, or None.
+    """Why a same-id resend can finish a failed ``bot_relay.deliver``, or None when it is final.
 
     An owner-state refusal (``OWNER_STATE_REFUSALS``: a drain for restart or update, a full FIFO,
     compression busy, a live CLI holding the chat, ...) leaves the id resendable on the authority,
-    and a ``PreDialError`` never reached it. The door is idempotent per id, so the defer lane's
-    later resend admits at most once (#141890). A failure after the dial and every other refusal
-    keep the unverified outcome."""
-    from hermes_cli.gateway_client import GatewayRPCError
+    and a ``PreDialError`` never reached it. A send that got no answer (timeout, dropped
+    connection) may have been admitted: the resend then returns that admission's receipt. The door
+    is idempotent per id, so the defer lane's later resend admits at most once (#141890). Every
+    other refusal keeps the unverified outcome."""
+    from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
+    from websockets.exceptions import ConnectionClosed
     from bots.failure_reasons import OWNER_STATE_REFUSALS
     from bots.live_delivery import PreDialError
     if isinstance(exc, PreDialError):
         return "target authority unreachable before the send"
     if isinstance(exc, GatewayRPCError) and str(exc) in OWNER_STATE_REFUSALS:
         return f"target owner busy ({exc})"
+    if (isinstance(exc, (TimeoutError, OSError, ConnectionClosed, GatewayClientError))
+            and not isinstance(exc, GatewayRPCError)):
+        return "the target has not confirmed it yet"
     return None
 
 
 def park(job: dict, key: str, content: str, home: Path, target: str, *, for_failure: bool, why: str) -> str:
-    """Park a never-admitted output under its delivery id; a later tick admits it (``drain_legacy_pending``)."""
+    """Park an unconfirmed output under its delivery id; a later tick admits it or finds it already
+    admitted (``drain_legacy_pending``)."""
     defer(key, job, content, home, for_failure=for_failure)
     job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "queued", "delivery_id": key}
-    return f"{target} queued (receipt {key}): {why}; admitted once it clears"
+    return f"{target} queued (receipt {key}): {why}; rechecked on a later tick"
 
 
 def _malformed(record: dict) -> str:
