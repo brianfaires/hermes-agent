@@ -18,6 +18,8 @@ Protected set (all resolved through the same normalizer so shell spellings —
 native, git-bash ``/c/...``, WSL ``/mnt/c/...``, ``$HOME`` — compare equal):
 
 * ``sys.executable`` and ``sys.prefix`` (the runtime's own venv),
+* any venv whose ``site-packages`` is on ``sys.path`` (PM's launcher runs the store Python and
+  attaches the dependency environment there, so ``sys.prefix`` never names it),
 * the base interpreter from ``pyvenv.cfg``'s ``home =`` / ``sys._base_executable``,
 * the uv-managed install directory holding that base (matched by version for
   ``uv python uninstall``).
@@ -122,12 +124,26 @@ def _pyvenv_home(prefix: str) -> str:
     return ""
 
 
-@lru_cache(maxsize=8)
-def _protected_snapshot(executable: str, prefix: str) -> tuple[tuple[str, str], ...]:
-    """Resolved ``(path, description)`` pairs for the runtime's own interpreter.
+def _attached_site_dirs() -> tuple[str, ...]:
+    """The ``site-packages`` directories this process imports from."""
+    return tuple(entry for entry in sys.path if os.path.basename(entry) == "site-packages")
 
-    Cached per (executable, prefix) — the pair cannot change while a process
-    runs, and keying on the inputs lets tests swap ``sys`` attributes freely.
+
+def _venv_of(site_dir: str) -> str:
+    """The venv holding *site_dir* (``<venv>/lib/pythonX.Y/site-packages``, ``<venv>/Lib/site-packages``
+    on Windows), or ``""`` when it is not a venv's."""
+    root = site_dir
+    for _ in range(2 if os.name == "nt" else 3):
+        root = os.path.dirname(root)
+    return root if os.path.isfile(os.path.join(root, "pyvenv.cfg")) else ""
+
+
+@lru_cache(maxsize=8)
+def _protected_snapshot(executable: str, prefix: str, site_dirs: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    """Resolved ``(path, description)`` pairs for the runtime's own interpreter and packages.
+
+    Cached per input: PM may attach another dependency environment mid-run (which changes
+    *site_dirs*), and keying on the inputs lets tests swap ``sys`` attributes freely.
     """
     entries: list[tuple[str, str]] = []
 
@@ -138,6 +154,10 @@ def _protected_snapshot(executable: str, prefix: str) -> tuple[tuple[str, str], 
     venv = _normalize_path(prefix)
     if venv and venv != exe:
         entries.append((venv, "this Hermes runtime's own virtualenv"))
+
+    for attached in dict.fromkeys(_normalize_path(_venv_of(entry)) for entry in site_dirs):
+        if attached and attached != venv:
+            entries.append((attached, "the dependency environment this Hermes runtime imports from"))
 
     base_dir = _normalize_path(_pyvenv_home(prefix)) or _normalize_path(getattr(sys, "_base_executable", "") or "")
     if base_dir:
@@ -152,7 +172,8 @@ def _protected_snapshot(executable: str, prefix: str) -> tuple[tuple[str, str], 
 
 
 def _protected() -> tuple[tuple[str, str], ...]:
-    return _protected_snapshot(getattr(sys, "executable", "") or "", getattr(sys, "prefix", "") or "")
+    return _protected_snapshot(getattr(sys, "executable", "") or "", getattr(sys, "prefix", "") or "",
+                               _attached_site_dirs())
 
 
 def _overlaps(a: str, b: str) -> bool:
