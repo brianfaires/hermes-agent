@@ -1964,7 +1964,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         """Run the agent; returns the full run_conversation result dict.
 
         Keys: "final_response", "messages", "api_calls", "completed"."""
-        begin_summary_turn(session_key, session_id, run_generation)
+        begin_summary_turn(session_key, self._voice_key_for_source(source), run_generation)
         if self._get_proxy_url():
             result = await self._run_agent_via_proxy(
                 message=message, context_prompt=context_prompt, history=history, source=source,

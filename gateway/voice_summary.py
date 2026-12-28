@@ -1,4 +1,5 @@
-"""Session-only semantic spoken summaries after confirmed final text delivery."""
+"""``/voice memo``: a short spoken summary after each confirmed final text delivery. The chat's
+voice mode (``memo``) is the only switch, and it silences every automatic full read."""
 
 import asyncio
 import contextlib
@@ -82,55 +83,21 @@ async def _summary_unavailable(runner, adapter, source, turn, metadata, reply_to
             logger.debug('Spoken summary notice delivery failed', exc_info=True)
 
 
-async def summary_command(runner, event, args: str) -> str:
-    """Handle the summary namespace before the legacy voice toggle can run."""
-    words = args.split()
-    if len(words) != 2 or words[1] not in {'on', 'off', 'status'}:
-        return 'Usage: /voice summary on|off|status'
-    entry = await runner.async_session_store.get_or_create_session(event.source)
-    key, sid = entry.session_key, entry.session_id
-    if words[1] != 'status':
-        if not runner.session_store.set_voice_summary(key, sid, words[1] == 'on'):
-            return 'Session changed; repeat /voice summary on|off|status.'
-    enabled = runner.session_store.voice_summary_enabled(key, sid)
-    return f'Spoken summaries: {"on" if enabled else "off"} (session-only).'
-
-
-def end_summaries(runner, source) -> None:
-    """Turning voice off is the one off switch (``/voice off``, bare ``/voice`` toggling off,
-    ``/voice leave``, voice-channel timeout): it also clears the summary opt-in, at the same
-    session-only scope ``/voice summary off`` writes, so a later ``/voice on|tts`` starts without
-    summaries. Peeks rather than creating: a chat with no session has no opt-in to clear, and one
-    with summaries off has nothing to save."""
-    key = runner._session_key_for_source(source)
-    store = runner.session_store
-    if (sid := store.peek_session_id(key)) and store.voice_summary_enabled(key, sid):
-        store.set_voice_summary(key, sid, False)
-
-
 @dataclass
 class SummaryTurn:
     """Identity captured before turn work; a best-effort attempt belongs to this turn alone."""
 
     session_key: str
-    session_id: str
+    voice_key: str  # the chat's ``_voice_mode`` key
     generation: int
     attempted: bool = False
     silent: bool = False
 
     def current(self, runner) -> bool:
-        return (not self.silent and bool(self.session_key and self.session_id) and self.generation is not None
+        modes = getattr(runner, '_voice_mode', None) or {}
+        return (not self.silent and bool(self.session_key) and self.generation is not None
                 and runner._is_session_run_current(self.session_key, self.generation) is True
-                and runner.session_store.voice_summary_enabled(self.session_key, self.session_id) is True)
-
-
-def summary_replaces_auto_tts(runner, turn) -> bool:
-    """A reply whose spoken summary will run speaks only the summary: every automatic full read
-    (runner voice reply, adapter voice-note reply, streaming TTS) stands down. Keyed on the turn's own
-    identity, so a reply no summary speaks (slash-command reply, failed turn, a conversation that
-    changed mid-turn) keeps its full read. An explicit read-aloud request arrives as the agent's own
-    text_to_speech media and is not gated."""
-    return isinstance(turn, SummaryTurn) and turn.current(runner)
+                and modes.get(self.voice_key) == 'memo')
 
 
 @dataclass
@@ -154,10 +121,10 @@ def note_silence(silent: bool) -> None:
         turn.silent = True
 
 
-def begin_summary_turn(session_key, session_id, generation) -> None:
+def begin_summary_turn(session_key, voice_key, generation) -> None:
     scope = summary_scope.get()
     if scope is not None:
-        scope.turn = SummaryTurn(session_key, session_id, generation)
+        scope.turn = SummaryTurn(session_key, voice_key, generation)
 
 
 def drop_summary_turn() -> None:
@@ -180,17 +147,6 @@ def streamed_final_speaker(runner, turn_ctx, response):
         if not turn_ctx.mute_notification_reply and not response.get('interrupted'):
             await speak_summary(runner, adapter, turn_ctx.source, turn, text, metadata, turn_ctx.event_message_id)
     return speak
-
-
-def summary_is_reply_audio(runner, event, turn, agent_result) -> bool:
-    """Whether this reply's spoken summary is its audio, so the runner's full voice reply stands
-    down: a streamed final's summary already ran; a sent final's runs when armed, which needs the
-    inbound id (a failed or interrupted turn arms none)."""
-    if agent_result.get('already_sent'):
-        return getattr(turn, 'attempted', False) is True
-    return (bool(event.ledger_message_id or event.message_id)
-            and not (agent_result.get('failed') or agent_result.get('interrupted'))
-            and summary_replaces_auto_tts(runner, turn))
 
 
 def _remove_paths(result) -> None:
@@ -293,18 +249,7 @@ def arm_final_summary(runner, event, turn) -> None:
         pending.popitem(last=False)
 
 
-def _final_summaries(runner, event, session_key):
+def take_final_summary(runner, event, session_key):
     pending = getattr(runner, '_pending_voice_summaries', None)
     inbound = event.ledger_message_id or event.message_id
-    return (pending, (session_key, str(inbound))) if isinstance(pending, OrderedDict) else ({}, None)
-
-
-def armed_final_summary(runner, event, session_key):
-    """The turn armed for this reply's final, left in place for ``take_final_summary``."""
-    pending, key = _final_summaries(runner, event, session_key)
-    return pending.get(key)
-
-
-def take_final_summary(runner, event, session_key):
-    pending, key = _final_summaries(runner, event, session_key)
-    return pending.pop(key, None)
+    return pending.pop((session_key, str(inbound)), None) if isinstance(pending, OrderedDict) else None

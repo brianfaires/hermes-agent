@@ -1,4 +1,4 @@
-"""Session-only semantic summaries; model, speech and transport boundaries are synthetic."""
+"""``/voice memo``: a semantic summary after each text reply; model, speech and transport boundaries are synthetic."""
 
 from contextlib import nullcontext
 
@@ -20,7 +20,7 @@ async def test_complete_source_is_semantically_rewritten_for_speech(summary_lane
         finish_reason='stop', message=SimpleNamespace(content=paraphrase))]))
     monkeypatch.setattr('agent.auxiliary_client.async_call_llm', model)
 
-    await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), raw, {}, None)
+    await speak_summary(runner, adapter, source, SummaryTurn('key', 'chat', 3), raw, {}, None)
 
     assert model.await_count == 1
     assert model.call_args.kwargs['task'] == 'voice_summary'
@@ -50,7 +50,7 @@ async def test_meaningful_text_uses_semantic_path(summary_lane, summary_model, t
     from gateway.voice_summary import SummaryTurn, speak_summary
 
     runner, adapter, source = summary_lane
-    await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), text, {}, None)
+    await speak_summary(runner, adapter, source, SummaryTurn('key', 'chat', 3), text, {}, None)
     assert summary_model.call_args.kwargs['messages'][-1]['content'] == text
     adapter._synthesize_auto_tts.assert_awaited_once_with('A semantic summary.', source)
 
@@ -65,209 +65,85 @@ async def test_no_text_never_calls_model_or_tts(summary_lane, summary_model, tex
     from gateway.voice_summary import SummaryTurn, speak_summary
 
     runner, adapter, source = summary_lane
-    await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), text, {}, None)
+    await speak_summary(runner, adapter, source, SummaryTurn('key', 'chat', 3), text, {}, None)
     summary_model.assert_not_awaited()
     adapter._synthesize_auto_tts.assert_not_awaited()
     assert adapter.send.await_count == int(notice)
 
 
-def test_preference_is_persistent_and_exact_session_bound(tmp_path):
-    from gateway.config import GatewayConfig, Platform
-    from gateway.session import SessionSource, SessionStore
-
-    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    source = SessionSource(platform=Platform.TELEGRAM, chat_id='synthetic', user_id='user')
-    entry = store.get_or_create_session(source)
-    key, sid = entry.session_key, entry.session_id
-    assert not store.voice_summary_enabled(key, sid)
-    assert store.set_voice_summary(key, sid, True)
-    restored = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    assert restored.voice_summary_enabled(key, sid)
-    replacement = store.reset_session(key)
-    assert replacement.session_id != sid
-    assert not store.set_voice_summary(key, sid, True)
-    assert not store.voice_summary_enabled(key, replacement.session_id)
-    assert not store.voice_summary_enabled(key, sid)
-
-
-@pytest.mark.asyncio
-async def test_summary_command_never_changes_full_voice_mode(tmp_path):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    from gateway.config import GatewayConfig, Platform
-    from gateway.session import SessionSource, SessionStore
-    from gateway.platforms.event import MessageEvent
-    from gateway.slash_commands import GatewaySlashCommandsMixin
-
-    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    source = SessionSource(platform=Platform.TELEGRAM, chat_id='synthetic', user_id='user')
-    entry = store.get_or_create_session(source)
-    runner = SimpleNamespace(
-        session_store=store,
-        async_session_store=SimpleNamespace(get_or_create_session=AsyncMock(return_value=entry)),
-    )
-    # No voice-mode collaborators exist: summary commands must return before touching them.
-    for arg in ('on', 'status', 'off', 'nonsense', 'on extra', ''):
-        reply = await GatewaySlashCommandsMixin._handle_voice_command(
-            runner, MessageEvent(text='/voice summary ' + arg, source=source))
-        if arg in ('on', 'status', 'off'):
-            expected = 'off' if arg == 'off' else 'on'
-            assert reply == f'Spoken summaries: {expected} (session-only).'
-        else:
-            assert 'Usage:' in reply
-    assert not store.voice_summary_enabled(entry.session_key, entry.session_id)
-
-
-def _voice_runner(tmp_path, store):
+def _voice_runner(tmp_path):
     from gateway.run import GatewayRunner
 
     runner = object.__new__(GatewayRunner)
     runner.adapters = {}
-    runner._voice_mode = {}
     runner._VOICE_MODE_PATH = tmp_path / 'gateway_voice_mode.json'
-    runner.session_store = store
+    runner._voice_mode = runner._load_voice_modes()
     return runner
 
 
 @pytest.mark.asyncio
-async def test_voice_off_is_one_off_switch_for_voice_and_summaries(tmp_path):
-    """/voice off clears the session's summary opt-in too, and a later /voice tts does not revive
-    it: off means off until /voice summary on is sent again."""
-    from gateway.config import GatewayConfig, Platform
+async def test_memo_is_a_saved_chat_mode_that_never_reads_the_full_reply(tmp_path):
+    """``/voice memo`` replaces the chat's mode, survives a restart, and holds ``voice.auto_tts`` off
+    so the summary is the only automatic audio; any other mode ends it."""
+    from types import SimpleNamespace
+    from gateway.config import Platform
     from gateway.platforms.event import MessageEvent
-    from gateway.session import SessionSource, SessionStore
+    from gateway.session import SessionSource
+    from gateway.voice_summary import SummaryTurn
 
-    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='synthetic', user_id='user')
-    entry = store.get_or_create_session(source)
-    key, sid = entry.session_key, entry.session_id
-    runner = _voice_runner(tmp_path, store)
+    adapter = SimpleNamespace(platform=Platform.TELEGRAM, _auto_tts_enabled_chats=set(), _auto_tts_disabled_chats=set())
+
+    def runner_now():
+        runner = _voice_runner(tmp_path)
+        runner._delivery_adapter_for = lambda _source: adapter
+        runner._is_session_run_current = lambda key, generation: True
+        return runner, runner._voice_key_for_source(source)
+
+    runner, key = runner_now()
 
     async def voice(arg):
         return await runner._handle_voice_command(MessageEvent(text='/voice ' + arg, source=source))
 
     await voice('tts')
-    await voice('summary on')
-    assert store.voice_summary_enabled(key, sid)
+    assert 'summary' in await voice('memo')
+    assert adapter._auto_tts_disabled_chats == {'synthetic'} and not adapter._auto_tts_enabled_chats
+    assert 'summary' in await voice('status')
 
-    reply = await voice('off')
-    assert set(runner._voice_mode.values()) == {'off'}
-    assert not store.voice_summary_enabled(key, sid)
-    assert 'summaries are off' in reply
-    assert store.peek_session_id(key) == sid  # cleared in place, not by rotating the conversation
+    adapter._auto_tts_disabled_chats.clear()
+    runner, key = runner_now()  # a restarted gateway
+    runner._sync_voice_mode_state_to_adapter(adapter)
+    assert adapter._auto_tts_disabled_chats == {'synthetic'} and not adapter._auto_tts_enabled_chats
+    assert SummaryTurn('session', key, 1).current(runner)
+    assert not runner._reply_will_be_spoken(source, 'voice')
 
     await voice('tts')
-    assert set(runner._voice_mode.values()) == {'all'}
-    assert not store.voice_summary_enabled(key, sid)
-    assert await voice('summary status') == 'Spoken summaries: off (session-only).'
-
-    await voice('summary on')
-    assert store.voice_summary_enabled(key, sid)
-
-
-@pytest.mark.asyncio
-async def test_voice_off_without_a_session_creates_none(tmp_path):
-    from gateway.config import GatewayConfig, Platform
-    from gateway.platforms.event import MessageEvent
-    from gateway.session import SessionSource, SessionStore
-
-    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    source = SessionSource(platform=Platform.TELEGRAM, chat_id='fresh', user_id='user')
-    runner = _voice_runner(tmp_path, store)
-
-    await runner._handle_voice_command(MessageEvent(text='/voice off', source=source))
-
+    assert not SummaryTurn('session', key, 1).current(runner)
+    assert adapter._auto_tts_enabled_chats == {'synthetic'} and not adapter._auto_tts_disabled_chats
+    await voice('memo')
+    await voice('')  # the bare toggle turns voice off
     assert set(runner._voice_mode.values()) == {'off'}
-    assert store.peek_session_id(runner._session_key_for_source(source)) is None
 
 
-def _summary_session(tmp_path, platform_name='TELEGRAM', chat_id='synthetic'):
-    """A session with spoken summaries on, and a runner whose voice mode is 'all' for it."""
-    from gateway.config import GatewayConfig, Platform
-    from gateway.session import SessionSource, SessionStore
-
-    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    source = SessionSource(platform=getattr(Platform, platform_name), chat_id=chat_id, user_id='user')
-    entry = store.get_or_create_session(source)
-    store.set_voice_summary(entry.session_key, entry.session_id, True)
-    runner = _voice_runner(tmp_path, store)
-    runner._voice_mode[runner._voice_key_for_source(source)] = 'all'
-    return runner, store, source, entry.session_key, entry.session_id
-
-
-@pytest.mark.asyncio
-async def test_bare_voice_toggling_off_clears_summaries_but_toggling_on_keeps_them(tmp_path):
-    from gateway.platforms.event import MessageEvent
-
-    runner, store, source, key, sid = _summary_session(tmp_path)
-
-    await runner._handle_voice_command(MessageEvent(text='/voice', source=source))
-    assert set(runner._voice_mode.values()) == {'off'}
-    assert not store.voice_summary_enabled(key, sid)
-
-    store.set_voice_summary(key, sid, True)  # summaries on while voice is off: toggling on keeps them
-    await runner._handle_voice_command(MessageEvent(text='/voice', source=source))
-    assert set(runner._voice_mode.values()) == {'voice_only'}
-    assert store.voice_summary_enabled(key, sid)
-
-
-@pytest.mark.asyncio
-async def test_voice_off_writes_nothing_when_summaries_were_never_on(tmp_path, monkeypatch):
-    """Turning voice off only clears an opt-in that exists: no session save (whose failure raises)
-    on every /voice off or call timeout."""
-    from gateway.platforms.event import MessageEvent
-
-    runner, store, source, key, sid = _summary_session(tmp_path)
-    store.set_voice_summary(key, sid, False)
-    saves = []
-    monkeypatch.setattr(store, '_save_entry', lambda session_key: saves.append(session_key))
-    await runner._handle_voice_command(MessageEvent(text='/voice off', source=source))
-    assert set(runner._voice_mode.values()) == {'off'} and saves == []
-
-
-def _voice_channel_adapter():
+@pytest.mark.parametrize('case,live', [
+    ('call', True), ('voice_only', True), ('off', False), ('memo', False), ('left', False),
+    ('other_chat', False), ('thread_of_bound_chat', False), ('grok', False), ('telegram', False)])
+def test_live_call_is_the_chat_bound_to_a_connected_spoken_call(tmp_path, case, live):
+    """``/voice tts`` and a call store the same mode, so the call itself decides."""
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
+    from gateway.config import Platform
+    from gateway.session import SessionSource
 
-    return SimpleNamespace(
-        is_in_voice_channel=lambda guild_id: True, leave_voice_channel=AsyncMock(),
-        _voice_input_callback=None, _on_voice_disconnect=None, _voice_mode_getter=None,
-        _auto_tts_disabled_chats=set(), _auto_tts_enabled_chats=set())
-
-
-@pytest.mark.asyncio
-async def test_voice_leave_clears_summaries(tmp_path):
-    from types import SimpleNamespace
-    from gateway.platforms.event import MessageEvent
-
-    runner, store, source, key, sid = _summary_session(tmp_path, 'DISCORD', '123')
-    adapter = _voice_channel_adapter()
-    runner._delivery_adapter_for = lambda _source: adapter
-    event = MessageEvent(text='/voice leave', source=source,
-                         raw_message=SimpleNamespace(guild_id=111))
-
-    await runner._handle_voice_command(event)
-
-    adapter.leave_voice_channel.assert_awaited_once_with(111)
-    assert set(runner._voice_mode.values()) == {'off'}
-    assert not store.voice_summary_enabled(key, sid)
-    assert store.peek_session_id(key) == sid
-
-
-def test_voice_channel_timeout_clears_the_joined_conversations_summaries(tmp_path):
-    """The adapter's inactivity timeout reports only the text channel id; the join-time wiring
-    carries the conversation, so the summaries it clears are that conversation's, and a timeout
-    reported for another channel clears nothing."""
-    runner, store, source, key, sid = _summary_session(tmp_path, 'DISCORD', '123')
-    adapter = _voice_channel_adapter()
-    runner._wire_voice_session(adapter, source)
-
-    adapter._on_voice_disconnect('456')
-    assert store.voice_summary_enabled(key, sid)
-
-    adapter._on_voice_disconnect('123')
-    assert not store.voice_summary_enabled(key, sid)
-    assert store.peek_session_id(key) == sid
+    source = SessionSource(
+        platform=Platform.TELEGRAM if case == 'telegram' else Platform.DISCORD, user_id='user', chat_type='group',
+        chat_id='777' if case in ('other_chat', 'thread_of_bound_chat') else '555',
+        parent_chat_id='555' if case == 'thread_of_bound_chat' else None)
+    runner = _voice_runner(tmp_path)
+    runner._delivery_adapter_for = lambda _source: SimpleNamespace(
+        _voice_text_channels={111: 555}, is_in_voice_channel=lambda guild: case != 'left')
+    runner._voice_supervisor_owns_chat = lambda _source: case == 'grok'
+    runner._voice_mode[runner._voice_key_for_source(source)] = case if case in ('off', 'memo', 'voice_only') else 'all'
+    assert runner._in_live_call(source) is live
 
 
 @pytest.mark.asyncio
@@ -280,7 +156,7 @@ async def test_summary_delivery_continues_chunks_cleans_paths_and_deduplicates(t
     for path in paths:
         path.write_bytes(b'synthetic')
     runner = SimpleNamespace(
-        session_store=SimpleNamespace(voice_summary_enabled=lambda key, sid: True),
+        _voice_mode={'chat': 'memo'},
         _async_profile_scope_for_source=lambda source: nullcontext(),
         _is_session_run_current=lambda key, generation: generation == 3,
     )
@@ -289,7 +165,7 @@ async def test_summary_delivery_continues_chunks_cleans_paths_and_deduplicates(t
         play_tts=AsyncMock(side_effect=[RuntimeError('synthetic failure'), SimpleNamespace(success=True)]),
     )
     source = SimpleNamespace(chat_id='synthetic', thread_id='thread')
-    turn = SummaryTurn('key', 'sid', 3)
+    turn = SummaryTurn('key', 'chat', 3)
     await speak_summary(runner, adapter, source, turn, 'First. Second. Third.', {'thread_id': 'thread'}, 'reply')
     assert adapter.play_tts.await_count == 2
     assert adapter.play_tts.call_args.kwargs == {
@@ -302,7 +178,7 @@ async def test_summary_delivery_continues_chunks_cleans_paths_and_deduplicates(t
 
 
 @pytest.mark.asyncio
-async def test_summary_rechecks_identity_before_each_chunk(tmp_path):
+async def test_summary_rechecks_the_mode_before_each_chunk(tmp_path):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from gateway.voice_summary import SummaryTurn, speak_summary
@@ -310,14 +186,13 @@ async def test_summary_rechecks_identity_before_each_chunk(tmp_path):
     paths = [tmp_path / 'one.ogg', tmp_path / 'two.ogg']
     for path in paths:
         path.write_bytes(b'synthetic')
-    enabled = True
+    modes = {'chat': 'memo'}
 
     async def send(**kwargs):
-        nonlocal enabled
-        enabled = False
+        modes['chat'] = 'off'
 
     runner = SimpleNamespace(
-        session_store=SimpleNamespace(voice_summary_enabled=lambda key, sid: enabled),
+        _voice_mode=modes,
         _async_profile_scope_for_source=lambda source: nullcontext(),
         _is_session_run_current=lambda key, generation: True,
     )
@@ -326,7 +201,7 @@ async def test_summary_rechecks_identity_before_each_chunk(tmp_path):
         play_tts=AsyncMock(side_effect=send),
     )
     await speak_summary(runner, adapter, SimpleNamespace(chat_id='synthetic'),
-                        SummaryTurn('key', 'sid', 1), 'Answer.', {}, None)
+                        SummaryTurn('key', 'chat', 1), 'Answer.', {}, None)
     assert adapter.play_tts.await_count == 1
     assert not any(path.exists() for path in paths)
 
@@ -344,7 +219,7 @@ async def test_summary_for_a_chat_bound_to_a_discord_call_plays_in_the_call(tmp_
     clip = tmp_path / 'summary.ogg'
     clip.write_bytes(b'synthetic')
     runner = SimpleNamespace(
-        session_store=SimpleNamespace(voice_summary_enabled=lambda key, sid: True),
+        _voice_mode={'chat': 'memo'},
         _async_profile_scope_for_source=lambda source: nullcontext(),
         _is_session_run_current=lambda key, generation: True,
     )
@@ -356,7 +231,7 @@ async def test_summary_for_a_chat_bound_to_a_discord_call_plays_in_the_call(tmp_
     adapter.send_voice = AsyncMock()
     adapter._synthesize_auto_tts = AsyncMock(return_value=([str(clip)], None))
     await speak_summary(runner, adapter, SimpleNamespace(chat_id='555'),
-                        SummaryTurn('key', 'sid', 1), 'Answer.', {}, None)
+                        SummaryTurn('key', 'chat', 1), 'Answer.', {}, None)
     adapter.play_in_voice_channel.assert_awaited_once_with(111, str(clip))
     adapter.send_voice.assert_not_awaited()
 
@@ -385,7 +260,7 @@ def summary_lane():
 
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='synthetic', user_id='user', thread_id='thread')
     runner = SimpleNamespace(
-        session_store=SimpleNamespace(voice_summary_enabled=lambda key, sid: sid == 'sid'),
+        _voice_mode={'chat': 'memo'},
         _async_profile_scope_for_source=lambda source: nullcontext(),
         _is_session_run_current=lambda key, generation: generation == 3,
         _voice_realtime_controller_for_event=lambda event: None,  # no Grok Voice hand-off
@@ -393,6 +268,7 @@ def summary_lane():
     from types import MethodType
     from gateway.voice_call import GatewayVoiceCallMixin
     runner._session_key_for_source = lambda source: 'synthetic-key'
+    runner._voice_key_for_source = lambda source: 'chat'
     for name in ('_voice_turn_superseded', '_stopped_work_reply_in_call'):
         setattr(runner, name, MethodType(getattr(GatewayVoiceCallMixin, name), runner))
     from gateway.run_notifications import GatewayNotificationsMixin
@@ -403,7 +279,7 @@ def summary_lane():
     adapter.send = AsyncMock(return_value=SendResult(success=True))
     adapter._synthesize_auto_tts = AsyncMock(return_value=([], None))
     adapter.send_voice = AsyncMock(return_value=SendResult(success=True))
-    token = summary_scope.set(SummaryScope(SummaryTurn('key', 'sid', 3)))
+    token = summary_scope.set(SummaryScope(SummaryTurn('key', 'chat', 3)))
     try:
         yield runner, adapter, source
     finally:
@@ -423,7 +299,7 @@ async def test_final_text_confirms_once_and_awaits_callbacks(summary_lane, succe
 
     runner, adapter, source = summary_lane
     event = MessageEvent(text='synthetic', source=source, message_id='inbound')
-    turn = SummaryTurn('key', 'sid', 3)
+    turn = SummaryTurn('key', 'chat', 3)
     arm_final_summary(runner, event, turn)
     order = []
 
@@ -470,7 +346,7 @@ async def test_only_eligible_normal_result_arms_summary(summary_lane, flags):
     runner._ledger_uncertain_streamed_final = AsyncMock()
     runner._event_thread_metadata = lambda *args: {}
     event = MessageEvent(text='synthetic', source=source, message_id='inbound')
-    turn = SummaryTurn('key', 'sid', 3)
+    turn = SummaryTurn('key', 'chat', 3)
     summary_scope.get().turn = turn
     result = dict(flags)
     await GatewayTurnPersistenceMixin._hmwa_deliver_turn_response(
@@ -536,7 +412,7 @@ async def test_queued_send_requires_positive_text(summary_lane, text, success, f
     with patch('gateway.run._strip_response_attachments_for_direct_send', return_value=text):
         await GatewayNotificationsMixin._deliver_queued_first_response(
             runner, text, source, adapter, session_key='key', inbound_message_id='inbound',
-            deliver_media=not failed, summary_turn=SummaryTurn('key', 'sid', 3))
+            deliver_media=not failed, summary_turn=SummaryTurn('key', 'chat', 3))
     assert adapter._synthesize_auto_tts.await_count == int(bool(text) and success and not failed)
 
 
@@ -551,7 +427,7 @@ async def test_cancellation_cleans_all_known_paths(summary_lane, tmp_path):
         path.write_bytes(b'synthetic')
     adapter._synthesize_auto_tts.return_value = ([str(p) for p in paths[:2]], str(paths[2]))
     adapter.send_voice.side_effect = asyncio.CancelledError
-    turn = SummaryTurn('key', 'sid', 3)
+    turn = SummaryTurn('key', 'chat', 3)
     with pytest.raises(asyncio.CancelledError):
         await speak_summary(runner, adapter, source, turn, 'Answer.', {}, None)
     assert not any(path.exists() for path in paths)
@@ -565,26 +441,9 @@ async def test_superseded_synthesis_and_identical_distinct_turns(summary_lane):
 
     runner, adapter, source = summary_lane
     for generation in (2, 3, 3):
-        await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', generation), 'Same answer.', {}, None)
+        await speak_summary(runner, adapter, source, SummaryTurn('key', 'chat', generation), 'Same answer.', {}, None)
     assert adapter._synthesize_auto_tts.await_count == 2
     assert adapter.send_voice.await_count == 0
-
-
-def test_summary_isolation_across_profiles_threads_users_and_reset(tmp_path):
-    from gateway.config import GatewayConfig, Platform
-    from gateway.session import SessionSource, SessionStore
-
-    store = SessionStore(tmp_path / 'sessions', GatewayConfig(multiplex_profiles=True, thread_sessions_per_user=True))
-    entries = [store.get_or_create_session(SessionSource(
-        platform=Platform.TELEGRAM, chat_id='synthetic', user_id=user, profile=profile,
-        thread_id=thread, chat_type='group'))
-        for profile, thread, user in [('one', 'a', 'u'), ('two', 'a', 'u'), ('one', 'b', 'u'), ('one', 'a', 'v')]]
-    first = entries[0]
-    assert store.set_voice_summary(first.session_key, first.session_id, True)
-    assert all(not store.voice_summary_enabled(e.session_key, e.session_id) for e in entries[1:])
-    replacement = store.reset_session(first.session_key)
-    assert not store.voice_summary_enabled(first.session_key, replacement.session_id)
-    assert not store.set_voice_summary(first.session_key, first.session_id, True)
 
 
 @pytest.mark.asyncio
@@ -606,7 +465,7 @@ async def test_cancelled_synthesis_finishes_cleanup_without_sending(summary_lane
         return [str(path)], str(path)
 
     adapter._synthesize_auto_tts.side_effect = synth
-    outer = asyncio.create_task(speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), 'Answer.', {}, None))
+    outer = asyncio.create_task(speak_summary(runner, adapter, source, SummaryTurn('key', 'chat', 3), 'Answer.', {}, None))
     await started.wait()
     outer.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -633,7 +492,7 @@ async def test_concurrent_confirmation_claims_once_and_rechecks_generation(summa
         return [str(path)], None
 
     adapter._synthesize_auto_tts.side_effect = synth
-    turn = SummaryTurn('key', 'sid', 3)
+    turn = SummaryTurn('key', 'chat', 3)
     outer = asyncio.create_task(speak_summary(runner, adapter, source, turn, 'Answer.', {}, None))
     await started.wait()
     await speak_summary(runner, adapter, source, turn, 'Answer.', {}, None)
@@ -668,7 +527,7 @@ async def test_queued_stream_and_edit_exclude_uncertain_declined_replaced(summar
         await GatewayNotificationsMixin._deliver_queued_first_response(
             runner, 'Answer.', source, adapter, session_key='key', inbound_message_id='inbound',
             text_already_delivered=kind in {'confirmed', 'uncertain'}, stream_consumer=stream,
-            summary_turn=SummaryTurn('key', 'sid', 3))
+            summary_turn=SummaryTurn('key', 'chat', 3))
     assert adapter._synthesize_auto_tts.await_count == int(kind == 'confirmed')
     runner._send_queued_final_text.assert_not_awaited()
 
@@ -682,7 +541,7 @@ async def test_synthesis_error_keeps_text_and_ordered_async_callbacks(summary_la
 
     runner, adapter, source = summary_lane
     event = MessageEvent(text='synthetic', source=source, message_id='inbound')
-    arm_final_summary(runner, event, SummaryTurn('key', 'sid', 3))
+    arm_final_summary(runner, event, SummaryTurn('key', 'chat', 3))
     adapter.send_final_ledgered = AsyncMock(return_value=(SendResult(success=True), adapter))
     adapter._synthesize_auto_tts.side_effect = RuntimeError('synthetic failure')
     order, results = [], []
@@ -805,7 +664,7 @@ async def test_f1_capture_to_strict_settlement(summary_pipeline, enabled, scenar
     from persistence.sqlite.conversation._store.terminal import encode_result, load_result
 
     runner, adapter, source = summary_pipeline
-    runner.session_store.voice_summary_enabled = lambda key, sid: enabled
+    runner._voice_mode.update(dict.fromkeys(runner._voice_mode, 'memo' if enabled else 'off'))
     entry = SimpleNamespace(session_id='sid')
     prepared = SimpleNamespace(history=[], message_text='synthetic', context_prompt='',
                                title_user_message=None, persist_user_message=None, persist_user_timestamp=None,
@@ -977,7 +836,7 @@ async def test_invalid_model_result_reports_generic_notice(summary_lane, summary
     }
     breakers.get(failure, finish(failure))()
     summary_model.return_value = response
-    turn = SummaryTurn('key', 'sid', 3)
+    turn = SummaryTurn('key', 'chat', 3)
     await speak_summary(runner, adapter, source, turn, 'Full answer.', {'thread_id': 'thread'}, 'reply')
     await speak_summary(runner, adapter, source, turn, 'Full answer.', {}, None)
     assert summary_model.await_count == 1
@@ -989,7 +848,7 @@ async def test_invalid_model_result_reports_generic_notice(summary_lane, summary
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['disabled', 'generation', 'session', 'cancel'])
+@pytest.mark.parametrize('change', ['disabled', 'generation', 'cancel'])
 @pytest.mark.parametrize('fails', [False, True])
 async def test_late_model_results_cannot_emit(summary_lane, summary_model, change, fails):
     import asyncio
@@ -1007,7 +866,7 @@ async def test_late_model_results_cannot_emit(summary_lane, summary_model, chang
         return response
 
     summary_model.side_effect = model
-    turn = SummaryTurn('key', 'sid', 3)
+    turn = SummaryTurn('key', 'chat', 3)
     task = asyncio.create_task(speak_summary(runner, adapter, source, turn, 'Answer.', {}, None))
     await entered.wait()
     # A concurrent final receipt cannot claim a second model request.
@@ -1016,10 +875,8 @@ async def test_late_model_results_cannot_emit(summary_lane, summary_model, chang
         task.cancel()
     elif change == 'generation':
         runner._is_session_run_current = lambda key, generation: False
-    elif change == 'session':
-        runner.session_store.voice_summary_enabled = lambda key, sid: sid == 'replacement'
     else:
-        runner.session_store.voice_summary_enabled = lambda key, sid: False
+        runner._voice_mode['chat'] = 'off'
     release.set()
     if change == 'cancel':
         with pytest.raises(asyncio.CancelledError):
@@ -1041,7 +898,7 @@ async def test_auxiliary_request_enters_source_scope_before_model(summary_lane, 
     runner, adapter, source = summary_lane
     bound = ContextVar('summary_test_profile', default=None)
     response = summary_model.return_value
-    turn = SummaryTurn('key', 'sid', 3)
+    turn = SummaryTurn('key', 'chat', 3)
     observed = []
 
     @asynccontextmanager
@@ -1085,7 +942,7 @@ async def test_speech_failure_reports_notice_and_cleans_files(summary_lane, tmp_
         adapter.send_voice.side_effect = RuntimeError('private detail')
     else:
         adapter.send_voice.return_value = SendResult(success=False)
-    await speak_summary(runner, adapter, source, SummaryTurn('key', 'sid', 3), 'Answer.', {}, None)
+    await speak_summary(runner, adapter, source, SummaryTurn('key', 'chat', 3), 'Answer.', {}, None)
     assert not path.exists()
     adapter.send.assert_awaited_once_with(
         chat_id=source.chat_id, content='Spoken summary unavailable; the full response is above.',
@@ -1269,7 +1126,7 @@ async def test_n_normal_local_worker(integration_lane, enabled, success):
 
     lane = integration_lane
     lane.adapter.text_success = success
-    lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, enabled)
+    lane.runner._voice_mode[lane.runner._voice_key_for_source(lane.source)] = 'memo' if enabled else 'off'
     captured = await _run_lane_turn(lane, 'normal-inbound')
     assert len(lane.state.calls) == 1
     assert lane.state.calls[0][1] != threading.get_ident(), 'local worker must run off-loop'
@@ -1288,16 +1145,14 @@ async def test_n_normal_local_worker(integration_lane, enabled, success):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('summaries', [True, False])
 @pytest.mark.parametrize('message_type', ['text', 'voice'])
-async def test_summary_is_the_only_audio_under_voice_mode_all(integration_lane, monkeypatch, summaries, message_type):
-    """Chat voice mode ``all`` reads every reply aloud. With spoken summaries on, the summary is the
-    reply's only audio (runner voice reply for text input, adapter voice-note reply for voice input);
-    with them off, the full read is unchanged."""
+async def test_memo_speaks_only_the_summary_and_tts_only_the_full_reply(integration_lane, monkeypatch, summaries, message_type):
+    """In ``memo`` the summary is the reply's only audio, for typed and voice input; in ``all`` the
+    full read is (runner voice reply for text input, adapter voice-note reply for voice input)."""
     from gateway.platforms.event import MessageType
 
     lane = integration_lane
-    lane.runner._voice_mode[lane.runner._voice_key_for_source(lane.source)] = 'all'
-    lane.runner._toggle_adapter_auto_tts_set(lane.adapter, lane.source.chat_id, True, enable=True)
-    lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, summaries)
+    lane.runner._apply_voice_mode(lane.adapter, lane.runner._voice_key_for_source(lane.source),
+                                  lane.source.chat_id, 'memo' if summaries else 'all')
     full_reads = _full_read_tool(lane, monkeypatch)
     await _run_lane_turn(lane, 'all-mode-inbound',
                          MessageType.VOICE if message_type == 'voice' else MessageType.TEXT)
@@ -1326,8 +1181,8 @@ async def test_summary_stands_in_for_streaming_tts(integration_lane, monkeypatch
     from gateway.platforms.event import MessageType
 
     lane = integration_lane
-    lane.runner._toggle_adapter_auto_tts_set(lane.adapter, lane.source.chat_id, True, enable=True)
-    lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, summaries)
+    lane.runner._apply_voice_mode(lane.adapter, lane.runner._voice_key_for_source(lane.source),
+                                  lane.source.chat_id, 'memo' if summaries else 'all')
     opened = []
 
     class Consumer:
@@ -1342,21 +1197,13 @@ async def test_summary_stands_in_for_streaming_tts(integration_lane, monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['compressed', 'no_inbound_id'])
-async def test_reply_no_summary_speaks_keeps_its_full_read(integration_lane, monkeypatch, case):
-    """Under voice mode ``all`` with summaries on, a reply whose summary will not run keeps its full
-    read rather than going silent: compression moved the conversation to a new session id mid-turn
-    (the summary is bound to the id it started under), or the reply has no inbound id to arm under."""
+async def test_memo_still_speaks_when_compression_moves_the_conversation_mid_turn(integration_lane):
     lane = integration_lane
-    lane.state.compressed_into = 'compressed-child' if case == 'compressed' else None
-    lane.runner._voice_mode[lane.runner._voice_key_for_source(lane.source)] = 'all'
-    lane.runner.session_store.set_voice_summary(lane.entry.session_key, lane.entry.session_id, True)
-    full_reads = _full_read_tool(lane, monkeypatch)
-    await _run_lane_turn(lane, 'compressed-inbound' if case == 'compressed' else None)
-    if case == 'compressed':
-        assert lane.runner.session_store.peek_session_id(lane.entry.session_key) == 'compressed-child'
-    assert full_reads == [lane.state.reply]
-    assert len(lane.adapter.audio) == 1 and not lane.adapter.synthesis
+    lane.state.compressed_into = 'compressed-child'
+    lane.runner._voice_mode[lane.runner._voice_key_for_source(lane.source)] = 'memo'
+    await _run_lane_turn(lane, 'compressed-inbound')
+    assert lane.runner.session_store.peek_session_id(lane.entry.session_key) == 'compressed-child'
+    assert [text for text, _ in lane.adapter.synthesis] == ['A rewritten spoken summary.']
 
 
 @pytest.mark.asyncio
@@ -1378,7 +1225,7 @@ async def test_grok_voice_hand_off_arms_no_summary(summary_lane, mirror):
     runner._should_send_voice_reply = lambda *args, **kwargs: True
     runner._send_voice_reply = AsyncMock()
     event = MessageEvent(text='synthetic', source=source, message_id='inbound')
-    summary_scope.get().turn = SummaryTurn('key', 'sid', 3)
+    summary_scope.get().turn = SummaryTurn('key', 'chat', 3)
     reply = await GatewayTurnPersistenceMixin._hmwa_deliver_turn_response(
         runner, event, source, SimpleNamespace(session_id='sid'), 'key', 3, {}, [], 'Answer.', '', False)
     assert reply == 'Answer.' and event.voice_reply_consumed
@@ -1387,30 +1234,9 @@ async def test_grok_voice_hand_off_arms_no_summary(summary_lane, mirror):
 
 
 def test_hand_off_turn_drops_the_summary_turn(summary_lane):
-    from gateway.voice_summary import current_summary_turn, drop_summary_turn, summary_replaces_auto_tts
+    from gateway.voice_summary import current_summary_turn, drop_summary_turn
 
     runner, _adapter, _source = summary_lane
-    assert summary_replaces_auto_tts(runner, current_summary_turn())
+    assert current_summary_turn().current(runner)
     drop_summary_turn()
     assert current_summary_turn() is None
-    assert not summary_replaces_auto_tts(runner, current_summary_turn())
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('enabled', [True, False])
-async def test_adapter_voice_note_reply_stands_down_only_when_summary_on(summary_lane, enabled):
-    """``voice_reply.speak_reply`` (adapter task and busy follow-up sender) skips the full read
-    only for a reply armed for a summary that will run."""
-    from types import SimpleNamespace
-    from gateway.voice_reply import speak_reply
-    from gateway.platforms.event import MessageEvent, MessageType
-    from gateway.voice_summary import SummaryTurn, arm_final_summary
-
-    runner, adapter, source = summary_lane
-    runner.session_store.voice_summary_enabled = lambda key, sid: enabled
-    adapter._wants_auto_tts = lambda *args: True
-    event = MessageEvent(text='synthetic', source=source, message_id='inbound', message_type=MessageType.VOICE)
-    arm_final_summary(runner, event, SummaryTurn('key', 'sid', 3))
-    extracted = SimpleNamespace(text_content='Answer.', media_files=[])
-    await speak_reply(adapter, event, 'key', 3, 'Answer.', extracted, {}, lambda result: None)
-    assert adapter._synthesize_auto_tts.await_count == int(not enabled)

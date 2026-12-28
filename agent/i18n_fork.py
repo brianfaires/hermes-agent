@@ -1,7 +1,7 @@
 """Strings only this fork uses, per language, merged over ``locales/<lang>.yaml`` by ``agent.i18n``.
 
-Kept out of ``locales/``, which upstream edits constantly. ``gateway.voice.disabled_text`` replaces
-upstream's text; the other keys are new. Every language carries every key.
+Kept out of ``locales/``, which upstream edits constantly. Every key is new and every
+language carries every key.
 """
 
 from __future__ import annotations
@@ -12,8 +12,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Voice mode disabled. Text-only replies. Spoken summaries are off too.",
+        "gateway.voice.memo_enabled":
+            "Memo mode enabled.\nEach reply comes as text, followed by a short spoken summary.",
+        "gateway.voice.label_memo":
+            "Memo (short spoken summary after each reply)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — text reply plus a short spoken summary",
+        "platform.discord.command.voice.choice_memo":
+            "memo — short spoken summary",
         "gateway.voice.repeat_none":
             "No earlier reply to repeat.",
         "gateway.voice.approval_ambiguous":
@@ -34,8 +40,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "语音模式已禁用。仅文本回复。语音摘要也已关闭。",
+        "gateway.voice.memo_enabled":
+            "已启用备忘模式。\n每条回复先发送文本，再附上简短的语音摘要。",
+        "gateway.voice.label_memo":
+            "备忘（每条回复后附简短语音摘要）",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — 文本回复加简短语音摘要",
+        "platform.discord.command.voice.choice_memo":
+            "memo — 简短语音摘要",
         "gateway.voice.repeat_none":
             "没有可重复的上一条回复。",
         "gateway.voice.approval_ambiguous":
@@ -56,8 +68,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "語音模式已停用。僅文字回覆。語音摘要也已關閉。",
+        "gateway.voice.memo_enabled":
+            "已啟用備忘模式。\n每則回覆先傳送文字，再附上簡短的語音摘要。",
+        "gateway.voice.label_memo":
+            "備忘（每則回覆後附簡短語音摘要）",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — 文字回覆加簡短語音摘要",
+        "platform.discord.command.voice.choice_memo":
+            "memo — 簡短語音摘要",
         "gateway.voice.repeat_none":
             "沒有可重複的上一則回覆。",
         "gateway.voice.approval_ambiguous":
@@ -78,8 +96,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "音声モードを無効にしました。テキストのみで返信します。音声要約もオフにしました。",
+        "gateway.voice.memo_enabled":
+            "メモモードを有効にしました。\n返信はテキストで届き、その後に短い音声要約が続きます。",
+        "gateway.voice.label_memo":
+            "メモ（返信ごとに短い音声要約）",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — テキスト返信と短い音声要約",
+        "platform.discord.command.voice.choice_memo":
+            "memo — 短い音声要約",
         "gateway.voice.repeat_none":
             "繰り返す前の返信はありません。",
         "gateway.voice.approval_ambiguous":
@@ -100,8 +124,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Sprachmodus deaktiviert. Nur Textantworten. Gesprochene Zusammenfassungen sind ebenfalls aus.",
+        "gateway.voice.memo_enabled":
+            "Memo-Modus aktiviert.\nJede Antwort kommt als Text, gefolgt von einer kurzen gesprochenen Zusammenfassung.",
+        "gateway.voice.label_memo":
+            "Memo (kurze gesprochene Zusammenfassung nach jeder Antwort)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — Textantwort plus kurze gesprochene Zusammenfassung",
+        "platform.discord.command.voice.choice_memo":
+            "memo — kurze gesprochene Zusammenfassung",
         "gateway.voice.repeat_none":
             "Keine frühere Antwort zum Wiederholen.",
         "gateway.voice.approval_ambiguous":
@@ -122,8 +152,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Modo de voz desactivado. Respuestas solo de texto. Los resúmenes hablados también están desactivados.",
+        "gateway.voice.memo_enabled":
+            "Modo memo activado.\nCada respuesta llega como texto, seguida de un breve resumen hablado.",
+        "gateway.voice.label_memo":
+            "Memo (breve resumen hablado tras cada respuesta)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — respuesta de texto y un breve resumen hablado",
+        "platform.discord.command.voice.choice_memo":
+            "memo — breve resumen hablado",
         "gateway.voice.repeat_none":
             "No hay una respuesta anterior que repetir.",
         "gateway.voice.approval_ambiguous":
@@ -144,8 +180,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Mode vocal désactivé. Réponses uniquement textuelles. Les résumés vocaux sont aussi désactivés.",
+        "gateway.voice.memo_enabled":
+            "Mode mémo activé.\nChaque réponse arrive en texte, suivie d'un court résumé parlé.",
+        "gateway.voice.label_memo":
+            "Mémo (court résumé parlé après chaque réponse)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — réponse texte et court résumé parlé",
+        "platform.discord.command.voice.choice_memo":
+            "memo — court résumé parlé",
         "gateway.voice.repeat_none":
             "Aucune réponse précédente à répéter.",
         "gateway.voice.approval_ambiguous":
@@ -166,8 +208,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Sesli mod devre dışı. Yalnızca metin yanıtları. Sesli özetler de kapatıldı.",
+        "gateway.voice.memo_enabled":
+            "Memo modu etkin.\nHer yanıt metin olarak gelir, ardından kısa bir sesli özet gelir.",
+        "gateway.voice.label_memo":
+            "Memo (her yanıttan sonra kısa sesli özet)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — metin yanıtı ve kısa sesli özet",
+        "platform.discord.command.voice.choice_memo":
+            "memo — kısa sesli özet",
         "gateway.voice.repeat_none":
             "Tekrarlanacak önceki bir yanıt yok.",
         "gateway.voice.approval_ambiguous":
@@ -188,8 +236,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Голосовий режим вимкнено. Лише текстові відповіді. Голосові підсумки теж вимкнено.",
+        "gateway.voice.memo_enabled":
+            "Режим memo увімкнено.\nКожна відповідь надходить текстом, а за нею — коротке голосове резюме.",
+        "gateway.voice.label_memo":
+            "Memo (коротке голосове резюме після кожної відповіді)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — текстова відповідь і коротке голосове резюме",
+        "platform.discord.command.voice.choice_memo":
+            "memo — коротке голосове резюме",
         "gateway.voice.repeat_none":
             "Немає попередньої відповіді для повтору.",
         "gateway.voice.approval_ambiguous":
@@ -210,8 +264,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Stemmodus gedeaktiveer. Slegs teks-antwoorde. Gesproke opsommings is ook af.",
+        "gateway.voice.memo_enabled":
+            "Memo-modus geaktiveer.\nElke antwoord kom as teks, gevolg deur 'n kort gesproke opsomming.",
+        "gateway.voice.label_memo":
+            "Memo (kort gesproke opsomming na elke antwoord)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — teksantwoord plus 'n kort gesproke opsomming",
+        "platform.discord.command.voice.choice_memo":
+            "memo — kort gesproke opsomming",
         "gateway.voice.repeat_none":
             "Geen vorige antwoord om te herhaal nie.",
         "gateway.voice.approval_ambiguous":
@@ -232,8 +292,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "음성 모드가 비활성화되었습니다. 텍스트로만 응답합니다. 음성 요약도 꺼졌습니다.",
+        "gateway.voice.memo_enabled":
+            "메모 모드를 켰습니다.\n답변은 텍스트로 오고, 이어서 짧은 음성 요약이 옵니다.",
+        "gateway.voice.label_memo":
+            "메모 (답변마다 짧은 음성 요약)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — 텍스트 답변과 짧은 음성 요약",
+        "platform.discord.command.voice.choice_memo":
+            "memo — 짧은 음성 요약",
         "gateway.voice.repeat_none":
             "반복할 이전 답변이 없어요.",
         "gateway.voice.approval_ambiguous":
@@ -254,8 +320,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Modalità vocale disattivata. Risposte solo testuali. Anche i riepiloghi vocali sono disattivati.",
+        "gateway.voice.memo_enabled":
+            "Modalità memo attivata.\nOgni risposta arriva come testo, seguita da un breve riassunto parlato.",
+        "gateway.voice.label_memo":
+            "Memo (breve riassunto parlato dopo ogni risposta)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — risposta di testo e breve riassunto parlato",
+        "platform.discord.command.voice.choice_memo":
+            "memo — breve riassunto parlato",
         "gateway.voice.repeat_none":
             "Nessuna risposta precedente da ripetere.",
         "gateway.voice.approval_ambiguous":
@@ -276,8 +348,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Mód gutha díchumasaithe. Freagraí téacs amháin. Tá achoimrí labhartha múchta freisin.",
+        "gateway.voice.memo_enabled":
+            "Mód memo cumasaithe.\nTagann gach freagra mar théacs, agus achoimre ghearr labhartha ina dhiaidh.",
+        "gateway.voice.label_memo":
+            "Memo (achoimre ghearr labhartha tar éis gach freagra)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — freagra téacs agus achoimre ghearr labhartha",
+        "platform.discord.command.voice.choice_memo":
+            "memo — achoimre ghearr labhartha",
         "gateway.voice.repeat_none":
             "Níl aon fhreagra roimhe seo le hathrá.",
         "gateway.voice.approval_ambiguous":
@@ -298,8 +376,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Modo de voz desativado. Respostas apenas em texto. Os resumos falados também estão desativados.",
+        "gateway.voice.memo_enabled":
+            "Modo memo ativado.\nCada resposta chega como texto, seguida de um breve resumo falado.",
+        "gateway.voice.label_memo":
+            "Memo (breve resumo falado após cada resposta)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — resposta em texto e um breve resumo falado",
+        "platform.discord.command.voice.choice_memo":
+            "memo — breve resumo falado",
         "gateway.voice.repeat_none":
             "Não há resposta anterior para repetir.",
         "gateway.voice.approval_ambiguous":
@@ -320,8 +404,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Голосовой режим отключён. Только текстовые ответы. Голосовые сводки тоже отключены.",
+        "gateway.voice.memo_enabled":
+            "Режим memo включён.\nКаждый ответ приходит текстом, а за ним — короткая голосовая сводка.",
+        "gateway.voice.label_memo":
+            "Memo (короткая голосовая сводка после каждого ответа)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — текстовый ответ и короткая голосовая сводка",
+        "platform.discord.command.voice.choice_memo":
+            "memo — короткая голосовая сводка",
         "gateway.voice.repeat_none":
             "Нет предыдущего ответа для повтора.",
         "gateway.voice.approval_ambiguous":
@@ -342,8 +432,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "Hangmód kikapcsolva. Csak szöveges válaszok. A hangos összefoglalók is ki vannak kapcsolva.",
+        "gateway.voice.memo_enabled":
+            "Memó mód bekapcsolva.\nMinden válasz szövegként érkezik, utána rövid hangos összefoglalóval.",
+        "gateway.voice.label_memo":
+            "Memó (rövid hangos összefoglaló minden válasz után)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — szöveges válasz és rövid hangos összefoglaló",
+        "platform.discord.command.voice.choice_memo":
+            "memo — rövid hangos összefoglaló",
         "gateway.voice.repeat_none":
             "Nincs korábbi válasz, amit megismételhetnék.",
         "gateway.voice.approval_ambiguous":
@@ -364,8 +460,14 @@ FORK_STRINGS: dict[str, dict[str, str]] = {
             "parked (scheduled); check its stated trigger",
         "gateway.kanban.ping.scheduled":
             "⏸ {head} parked{reason}",
-        "gateway.voice.disabled_text":
-            "وضع الصوت مُعطّل. ردود نصّية فقط. الملخصات الصوتية متوقفة أيضًا.",
+        "gateway.voice.memo_enabled":
+            "تم تفعيل وضع المذكرة.\nيصل كل رد نصًا، يتبعه ملخص صوتي قصير.",
+        "gateway.voice.label_memo":
+            "مذكرة (ملخص صوتي قصير بعد كل رد)",
+        "gateway.voice.help_memo":
+            "\n• `/voice memo` — رد نصي مع ملخص صوتي قصير",
+        "platform.discord.command.voice.choice_memo":
+            "memo — ملخص صوتي قصير",
         "gateway.voice.repeat_none":
             "لا يوجد رد سابق لتكراره.",
         "gateway.voice.approval_ambiguous":

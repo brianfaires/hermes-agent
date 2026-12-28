@@ -30,7 +30,6 @@ from gateway.voice_call import play_voice_event_ack
 from gateway.session import AsyncSessionStore, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
-from gateway.voice_summary import end_summaries, summary_command
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
 from gateway.slash_commands_model import GatewayModelCommandsMixin
 from gateway.slash_commands_session import GatewaySessionCommandsMixin
@@ -63,7 +62,7 @@ _DIFF_MODE_BY_ARG = {**dict.fromkeys(("staged", "--staged", "cached", "--cached"
 _VOICE_MODE_BY_ARG = {
     **dict.fromkeys(("on", "enable"), ("voice_only", "gateway.voice.enabled_voice_only")),
     **dict.fromkeys(("off", "disable"), ("off", "gateway.voice.disabled_text")),
-    "tts": ("all", "gateway.voice.tts_enabled")}
+    "tts": ("all", "gateway.voice.tts_enabled"), "memo": ("memo", "gateway.voice.memo_enabled")}
 
 # /footer argument -> new enabled state ("" toggles; anything else is a usage error).
 _FOOTER_STATE_BY_ARG = {**dict.fromkeys(("on", "enable", "true", "1"), True),
@@ -908,10 +907,8 @@ class GatewaySlashCommandsMixin(
         return event_muted(event, self._voice_key_for_source(event.source))
 
     async def _handle_voice_command(self, event: MessageEvent) -> str:
-        """Handle /voice [on|off|tts|channel|leave|repeat|speakers|status|summary] command."""
+        """Handle /voice [on|off|tts|channel|leave|repeat|speakers|status|memo] command."""
         args = event.get_command_args().strip().lower()
-        if args.split()[:1] == ["summary"]:
-            return await summary_command(self, event, args)
         chat_id = event.source.chat_id
         # Voice state belongs to the (bot, chat) pair: resolve the adapter that received the
         # command and key the mode by its owning profile so two multiplexed bots in one chat keep
@@ -925,11 +922,9 @@ class GatewaySlashCommandsMixin(
             self._save_voice_modes()
             from gateway.session_config import local_voice_transition
             local_voice_transition(event.source, mode)
-            if mode == "off":  # voice off is also the spoken-summary off switch
-                end_summaries(self, event.source)
             if not adapter:
                 return
-            if mode == "off":
+            if mode in {"off", "memo"}:  # memo speaks its own summary, never the full reply
                 self._set_adapter_auto_tts_disabled(adapter, chat_id, disabled=True)
             else:
                 self._set_adapter_auto_tts_enabled(adapter, chat_id, enabled=True)
@@ -948,7 +943,7 @@ class GatewaySlashCommandsMixin(
             return self._voice_speakers_command(event, args.split()[1:])
         if args == "status":
             mode = self._voice_mode.get(voice_key, "off")
-            label = t(f"gateway.voice.label_{mode}") if mode in ("off", "voice_only", "all") else mode
+            label = t(f"gateway.voice.label_{mode}") if mode in ("off", "voice_only", "all", "memo") else mode
             lines = [t("gateway.voice.status_mode", label=label)]
             guild_id = self._get_guild_id(event)  # append voice channel info if connected
             info = adapter.get_voice_channel_info(guild_id) if guild_id and hasattr(adapter, "get_voice_channel_info") else None
@@ -970,7 +965,7 @@ class GatewaySlashCommandsMixin(
         # subcommands (and, on Discord, live voice-channel join/leave). Toggle result shows first.
         supports_voice_channels = adapter is not None and hasattr(adapter, "join_voice_channel")
         channels = t("gateway.voice.help_channels") if supports_voice_channels else ""
-        return t("gateway.voice.help", toggle=toggle_line, channels=channels)
+        return t("gateway.voice.help", toggle=toggle_line, channels=t("gateway.voice.help_memo") + channels)
 
     async def _handle_rollback_command(self, event: MessageEvent) -> str:
         """Handle /rollback command — list or restore filesystem checkpoints."""

@@ -145,7 +145,8 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
        # `join` and `channel` both hit _handle_voice_channel_join; expose both to match docs.
        (("platform.discord.command.voice.choice_join", "join"), ("platform.discord.command.voice.choice_channel", "channel"),
         ("platform.discord.command.voice.choice_leave", "leave"), ("platform.discord.command.voice.choice_mode_on", "on"),
-        ("platform.discord.command.voice.choice_tts", "tts"), ("platform.discord.command.voice.choice_mode_off", "off"),
+        ("platform.discord.command.voice.choice_tts", "tts"), ("platform.discord.command.voice.choice_memo", "memo"),
+        ("platform.discord.command.voice.choice_mode_off", "off"),
         ("platform.discord.command.voice.choice_status", "status"))),),
      "/voice {mode}", None),
     ("update", "slash.update.description", (), "/update", "platform.discord.command.update.followup"),
@@ -754,7 +755,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_stt_scope: Optional[Callable] = None  # set by run.py: owner-profile STT scope
         self._stt_aliases = load_stt_aliases()  # spoken phrase -> command, this profile's voice/commands.toml
         self._on_voice_disconnect: Optional[Callable] = None  # set by run.py
-        # Voice-reply mode ("off"|"voice_only"|"all") per linked text-channel id (set by run.py) so
+        # Voice-reply mode ("off"|"voice_only"|"all"|"memo") per linked text-channel id (set by run.py) so
         # the inactivity timer keeps the bot in channel for /voice off, unlike /voice leave.
         self._voice_mode_getter: Optional[Callable] = None  # set by run.py
         # Continuous voice mixer per guild (ambient bed + ducked speech) so acks/TTS/thinking overlap.
