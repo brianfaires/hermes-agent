@@ -35,6 +35,7 @@ _REPEAT_SECONDS = 30.0
 
 @dataclass
 class _Ask:
+    command: str = ""  # as it was put to the call (redacted): what an answer is judged against
     owed: bool = True  # to be spoken (again)
     heard: bool = False  # spoken to its end at least once
     unspeakable: bool = False  # the call has no voice for it: only the chat shows it
@@ -60,9 +61,13 @@ class SpokenApprovals:
         ask = self._asks.get(str(request_id))
         return ask is not None and ask.unspeakable
 
-    def expect(self, request_id: str) -> None:
+    def command(self, request_id: Any) -> str:
+        ask = self._asks.get(str(request_id))
+        return ask.command if ask is not None else ""
+
+    def expect(self, request_id: str, command: str = "") -> None:
         """The request is about to be asked (before :meth:`ask` gets to run on the loop)."""
-        self._asks[request_id] = _Ask()
+        self._asks[request_id] = _Ask(command)
 
     def forget(self, request_id: str) -> None:
         self._asks.pop(request_id, None)
@@ -149,7 +154,7 @@ def ask_approval_aloud(turn: Any, request_id: Optional[str], command: str, reaso
     if runner is None or not request_id:
         return
     line, asks = approval_line(command, reason), spoken_approvals(runner)
-    asks.expect(request_id)
+    asks.expect(request_id, command)
     if turn._schedule(asks.ask(ctx.session_key or "", request_id,
                                lambda wanted: _speak(runner, ctx.source, line, wanted)),
                       "Spoken approval failed to schedule") is None:
@@ -185,7 +190,7 @@ def spoken_approval_answer(runner: Any, event: MessageEvent, session_key: str) -
     if pending is None or not speech_holds_for_approval(event, session_key):
         return None
     asks, request_id = spoken_approvals(runner), pending.get("request_id")
-    answer = spoken_answer(event.text or "", str(pending.get("command") or ""),
+    answer = spoken_answer(event.text or "", asks.command(request_id) or str(pending.get("command") or ""),
                            heard=asks.heard(request_id), shown=asks.shown_only(request_id))
     event.spoken_approval_id = request_id if answer else None
     if answer is None:

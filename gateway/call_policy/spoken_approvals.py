@@ -28,8 +28,8 @@ _YES = frozenset({"yes", "yeah", "yep", "yup"})
 _GO = (("go", "ahead"), ("do", "it"))
 # A grant without the word "approve": whole phrases only, so "yeah, it ..." is not one.
 _YES_PHRASE = re.compile(
-    r"(?:(?:yes|yeah|yep|yup|go ahead(?: and (?:run|write|do) (?:it|that))?|do (?:it|that))(?: |$)"
-    r"|(?:ok|okay|please|thanks|thank you)(?: |$))+")
+    r"(?:(?:yes|yeah|yep|yup|ok|okay|please|thanks|thank you|go ahead(?: and)?"
+    r"|(?:do|run|write) (?:it|that|this|the command|the files?)(?: now)?)(?: |$))+")
 # Speech drops paths and file names, so what is being approved is spelled out in words.
 _SPELLED = {
     ".": "dot", "/": "slash", "-": "dash", "_": "underscore", "~": "tilde", ":": "colon", "=": "equals",
@@ -124,8 +124,9 @@ def spoken_answer(text: str, command: str, *, heard: bool, shown: bool = False) 
 
 def _spelled(text: str) -> Optional[str]:
     """*text* with its symbols as words, or None when the call would not hear all of it."""
-    if not text.isascii() or "\n" in text or any(c not in _SPELLED for c in re.findall(r"[^\w\s]|_", text)):
+    if not text.isascii() or re.search(r"\s\s|[^\S ]", text) or any(c not in _SPELLED for c in re.findall(r"[^\w\s]|_", text)):
         return None
+    text = re.sub(r"(?<=[\W_]) | (?=[\W_])", " space ", text)  # "build /" is not "build/"
     words = " ".join(re.sub(r"[^\w\s]|_", lambda m: f" {_SPELLED[m.group()]} ", text).split())
     return words if words and prepare_spoken_text(words, max_chars=None) == words else None
 
@@ -135,6 +136,8 @@ def _spoken_target(command: str) -> Optional[str]:
     None when it cannot be read out in full and only the chat has it."""
     targets = _targets(command)
     if not targets:
+        if command.startswith("<") or "***" in command or "..." in command:
+            return None  # only a tool's name, or partly masked: the rest is what matters
         spelled = _spelled(command.strip()) if len(command) <= _MAX_SPOKEN_COMMAND else None
         return spelled and f"run {spelled}"
     files = []
