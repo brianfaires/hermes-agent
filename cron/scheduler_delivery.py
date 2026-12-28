@@ -799,7 +799,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     ``suppressed`` — a durable disposition, never a send — and flagged on the job); anything
     else is an explicit unverified status string so Optional[str] callers cannot misreport
     admission as delivery. ``profile`` is ``""`` for the job's own profile. No second writer: a payload
-    nothing admitted is parked under its delivery id (``cron.bot_chat_legacy.park``) for a later tick.
+    nothing confirmed is parked under its delivery id (``cron.bot_chat_legacy.park``) for a later tick.
     """
     import hashlib
     import json
@@ -854,7 +854,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                     **({"notification_category": "diagnostic"} if for_failure else {}))
             except Exception as exc:
                 if (why := deferrable_failure(exc)) is None:
-                    raise  # possibly admitted: keeps the unverified outcome
+                    raise  # a final refusal: keeps the unverified outcome
                 return park(job, key, content, home, target, for_failure=for_failure, why=why)
         if (receipt["message"] != message
                 or receipt.get("notification_category", "result") != ("diagnostic" if for_failure else "result")):
@@ -1124,10 +1124,10 @@ def _cron_delivery_notify_enabled(cfg: Optional[dict]) -> bool:
 
 def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
     """Persist targets acked without evidence, queued Bot Chat receipts and which execution
-    failed to reach any target, so a later manual run cannot inherit that result. Never raises."""
+    failed to reach any target, so a later manual run cannot inherit that result. A notice about a
+    failed delivery (``_delivery_notice``) leaves the output's own facts alone. Never raises."""
     new_value = list(unverified_targets) or None
-    queued = {target: receipt for target, receipt in
-              job.get("_bot_chat_delivery_receipts", {}).items()
+    queued = {target: receipt for target, receipt in job.get("_bot_chat_delivery_receipts", {}).items()
               if receipt["status"] in ("queued", "claimed")} or None
     reached_none = job.pop("_delivery_reached_none", None) or None
     values = {key: value for key, value in {
@@ -1135,7 +1135,7 @@ def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
         "last_delivery_reached_none": reached_none,
         "last_delivery_reached_none_execution_id": job.get("execution_id") if reached_none else None,
     }.items() if (job.get(key) or None) != value}
-    if not values:
+    if not values or job.get("_delivery_notice"):
         return
     job.update(values)
     try:

@@ -46,7 +46,7 @@ def test_manual_run_waits_for_its_own_failed_delivery_before_echoing(monkeypatch
     pending = summary()
     assert "THE REPORT" not in pending
     assert "queued" in pending and "prior failure" not in pending
-    assert scheduler.drain_delivery_queue({}, None) == 1
+    assert scheduler.drain_delivery_queue({}, None) == 2  # the refused report, then its notice
     assert "THE REPORT" in summary()
     # The next run can start between releasing the job and posting the completion.
     from cron import executions

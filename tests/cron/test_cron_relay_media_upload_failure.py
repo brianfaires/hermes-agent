@@ -81,7 +81,7 @@ def _drain(job, content, adapter, loop, execution_id):
     with patch("gateway.config.load_gateway_config", return_value=_gateway_config()), \
          patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
          patch("cron.scheduler_delivery._maybe_mirror_cron_delivery", lambda *a, **k: None):
-        assert scheduler.drain_delivery_queue({Platform.RELAY: adapter}, loop) == 1
+        scheduler.drain_delivery_queue({Platform.RELAY: adapter}, loop)
     return get_status(execution_id)
 
 

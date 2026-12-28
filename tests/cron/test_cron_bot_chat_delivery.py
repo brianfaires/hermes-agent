@@ -201,10 +201,10 @@ def test_terminal_refusal_stays_unverified_and_defers_nothing(tmp_path, monkeypa
     assert not list((tmp_path / "cron" / "bot_chat_pending").glob("*.json"))
 
 
-def test_dial_failure_before_the_send_is_parked_but_a_later_one_is_not(tmp_path, monkeypatch):
+def test_dial_failure_and_an_unanswered_send_are_both_parked(tmp_path, monkeypatch):
     """The authority vanishing between discovery and the dial (a gateway restart) is a definite
-    no-send: parked like an absent authority. A transport failure after the RPC went out may have
-    been admitted, so it keeps the unverified outcome and parks nothing."""
+    no-send: parked like an absent authority. A send that got no answer may have been admitted: it
+    is parked too, because the same-id resend returns the receipt if it was."""
     from hermes_cli.gateway_client import GatewayClientError
     from bots import live_delivery as mailbox
 
@@ -219,13 +219,13 @@ def test_dial_failure_before_the_send_is_parked_but_a_later_one_is_not(tmp_path,
     assert job["_bot_chat_delivery_receipts"]["bot-chat:(own)"]["status"] == "queued"
     assert len(list(pending.glob("*.json"))) == 1
 
-    monkeypatch.setattr(mailbox, "deliver_to_live_owner", mock.Mock(
-        side_effect=GatewayClientError("connection closed")))
-    job = {"id": "j2", "name": "n", "execution_id": "r2"}
-    err = _deliver_to_bot_chat(job, "the page", "")
-    assert err is not None and "unverified" in err, err
-    assert "_bot_chat_delivery_receipts" not in job
-    assert len(list(pending.glob("*.json"))) == 1
+    for n, unanswered in enumerate((GatewayClientError("connection closed"), TimeoutError()), start=2):
+        monkeypatch.setattr(mailbox, "deliver_to_live_owner", mock.Mock(side_effect=unanswered))
+        job = {"id": f"j{n}", "name": "n", "execution_id": f"r{n}"}
+        err = _deliver_to_bot_chat(job, "the page", "")
+        assert err is not None and "queued" in err, err
+        assert job["_bot_chat_delivery_receipts"]["bot-chat:(own)"]["status"] == "queued"
+        assert len(list(pending.glob("*.json"))) == n
 
 
 def test_failure_notice_to_a_profile_hiding_warnings_is_suppressed_not_sent(tmp_path, monkeypatch):
