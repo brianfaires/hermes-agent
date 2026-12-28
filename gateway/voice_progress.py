@@ -125,7 +125,7 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
         if spoken and ticket.started_at is not None:
             logger.info("[%s] Voice progress line started %.1fs after it was written (%d chars)",
                         adapter.name, ticket.started_at - written, len(line))
-        return bool(spoken)
+        return bool(spoken) and ticket.cut_reason is None
     except Exception:
         logger.warning("[%s] Voice progress line failed", adapter.name, exc_info=True)
         return False

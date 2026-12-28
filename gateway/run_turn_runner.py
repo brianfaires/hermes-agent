@@ -30,6 +30,7 @@ from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
 from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
 from gateway.turn_context import TurnContext
+from gateway.voice_approval import ask_approval_aloud, ask_question_aloud
 from gateway.voice_progress import speak_interim_commentary, turn_sidecar_notes
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -873,6 +874,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             self._send_shared_clarify(entry, **send_kwargs),
             "Clarify send failed to schedule",
         )
+        ask_question_aloud(self, clarify_id, question, choices)
         # Boundary rule (see _approval_send_outcome): a send timeout is AMBIGUOUS — the card may
         # have posted with a late ack. Only a definitive failure tears down the registration;
         # ambiguous falls through to the bounded wait so a late reply resolves. A definitive
@@ -942,6 +944,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # The user may be away from the screen while a realtime supervisor consult runs.
         if getattr(getattr(self, "_runner", None), "_voice_realtime_controllers", None):
             self._runner._notify_voice_realtime_blocked(ctx, "Hermes needs your approval in Discord.")
+        ask_approval_aloud(self, approval_data.get("request_id"), cmd, desc)
         flags = {k: approval_data.get(k, d) for k, d in (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):

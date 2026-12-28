@@ -15,7 +15,8 @@ import os
 import unicodedata
 from pathlib import Path
 
-from agent.file_safety import deny_key, get_nt_namespace_error, is_pseudo_filesystem_write_path
+from agent.file_safety import deny_key, get_nt_namespace_error, get_write_denied_error, is_pseudo_filesystem_write_path, \
+    write_approval_key
 from hermes_constants import get_hermes_home, named_profile_home
 from tools.builtin.files import state as file_state
 from tools.builtin.files.binary import (
@@ -354,6 +355,11 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     return timed_out if timed else denied
 
 
+def _write_denied(paths: list[str], task_id: str) -> str | None:
+    """The writer's own refusal for the first of *paths* it will never write (credential stores), else None."""
+    return next(filter(None, (get_write_denied_error(_resolved_or_raw(p, task_id)) for p in paths)), None)
+
+
 def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
     the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
@@ -364,6 +370,10 @@ def _check_protected_instruction_write(paths: list[str], task_id: str = "default
                            for p in paths) if r]
     if not reasons:
         return None
+    # A path the writer refuses whatever the answer (~/.codex/AGENTS.md) is refused here: asking first
+    # would have the user approve a write that then fails.
+    if denied := _write_denied(paths, task_id):
+        return denied
     return _request_protected_instruction_approval(reasons, task_id)
 
 
@@ -381,11 +391,6 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
     execution via ``ProxyCommand``; shell rc files run at login). Routine gate: once/session/always,
     honors --yolo, fail-closed without an interactive/gateway channel. Each class is gated under
     its own key, so a batch spanning both classes must pass both gates."""
-    try:
-        from agent.file_safety import get_write_denied_error, write_approval_key
-    except Exception:
-        return None
-
     # Resolve against the task's cwd, not the process's: a gateway-hosted turn runs in a
     # process whose cwd is not the session workspace, so a relative path would miss the gate.
     resolved_paths = [_resolved_or_raw(p, task_id) for p in paths]
