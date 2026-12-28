@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 
 import pytest
 
@@ -100,3 +101,85 @@ def test_capped_tasks_dispatched_on_subsequent_tick(isolated_kanban_home_with_pr
     assert res2.spawned[0][0] != spawned_id  # different task this time
 
 
+# ---------------------------------------------------------------------------
+# One profile's Ready and Review cards share its free slots by priority
+# ---------------------------------------------------------------------------
+
+
+def _dispatch_ready_against_review(kb, *, ready: int, review: int, spawn_fn=_fake_spawn, prepare=None):
+    """Cap 2, one alpha worker running: one free slot, one card in each lane.
+
+    Returns ``(names of the cards spawned, dispatch result)``."""
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    with kbc.connect_closing() as conn:
+        busy = kb.create_task(conn, title="busy", assignee="alpha")
+        assert kb.claim_task(conn, busy) is not None
+        ids = {
+            kb.create_task(conn, title="ready", assignee="alpha", priority=ready): "ready",
+            kb.create_task(conn, title="review", assignee="alpha", priority=review): "review",
+        }
+        review_id = next(tid for tid, name in ids.items() if name == "review")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (review_id,))
+        if prepare is not None:
+            prepare(kb, conn, review_id)
+        res = kbd.dispatch_once(conn, spawn_fn=spawn_fn, max_in_progress_per_profile=2)
+    return [ids[s[0]] for s in res.spawned], res
+
+
+@pytest.mark.parametrize(
+    ("ready", "review", "winner"),
+    [(40, 150, "review"), (50, 50, "review"), (150, 40, "ready")],
+)
+def test_free_slot_goes_to_the_higher_priority_lane(
+    isolated_kanban_home_with_profiles, ready, review, winner,
+):
+    spawned, res = _dispatch_ready_against_review(
+        isolated_kanban_home_with_profiles, ready=ready, review=review)
+    assert spawned == [winner]
+    assert [(assignee, running) for _, assignee, running in res.skipped_per_profile_capped] == [("alpha", 2)]
+
+
+def _rate_limit(kb, conn, review_id):
+    """Latest run rate-limited just now: the respawn guard refuses the card."""
+    now = int(time.time())
+    with kb.write_txn(conn):
+        conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at) "
+            "VALUES (?, 'alpha', 'rate_limited', 'rate_limited', ?, ?)", (review_id, now, now))
+
+
+def test_guarded_review_leaves_the_slot_to_ready(isolated_kanban_home_with_profiles):
+    spawned, _ = _dispatch_ready_against_review(
+        isolated_kanban_home_with_profiles, ready=40, review=150, prepare=_rate_limit)
+    assert spawned == ["ready"]
+
+
+def test_review_that_fails_to_spawn_gives_the_slot_back_to_ready(isolated_kanban_home_with_profiles):
+    attempts = []
+
+    def spawn(task, workspace, board=None):
+        attempts.append(task.title)
+        if task.title == "review":
+            raise RuntimeError("no worker for you")
+        return 12345
+
+    spawned, _ = _dispatch_ready_against_review(
+        isolated_kanban_home_with_profiles, ready=40, review=150, spawn_fn=spawn)
+    assert attempts == ["review", "ready"]
+    assert spawned == ["ready"]
+
+
+def test_lower_priority_ready_still_runs_when_slots_cover_both(isolated_kanban_home_with_profiles):
+    """Two free slots, one review: the review holds one of them, not both."""
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    with kbc.connect_closing() as conn:
+        ready = [kb.create_task(conn, title=f"r{i}", assignee="alpha", priority=40 - i) for i in range(2)]
+        review = kb.create_task(conn, title="review", assignee="alpha", priority=150)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (review,))
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, max_in_progress_per_profile=2)
+    assert {s[0] for s in res.spawned} == {ready[0], review}

@@ -1931,12 +1931,6 @@ def _dispatch_lane_task(
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
@@ -2096,42 +2090,46 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, COALESCE(priority, 0) AS priority FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
 
 
-def _any_spawnable_review(
+def _spawnable_reviews(
     conn: sqlite3.Connection,
     review_rows: list[sqlite3.Row],
     *,
-    per_profile_cap: Optional[int] = None,
-    per_profile_running: Optional[dict[str, int]] = None,
-) -> bool:
-    """Mirror review dispatch gates before reserving ready-lane capacity.
+    per_profile_cap: Optional[int],
+    per_profile_running: dict[str, int],
+) -> list[sqlite3.Row]:
+    """The review rows that pass :func:`_dispatch_lane_task`'s gates this tick.
 
-    Unimportable profiles fail open only when no allowlist is set. A
-    review row that :func:`_dispatch_lane_task` would refuse this tick — its
-    assignee already at the per-profile cap, or respawn-guarded — cannot
-    consume the reservation, so it must not withhold capacity from an
-    otherwise ready task (one such row would pin ``ready_budget`` to 0).
+    Only these may hold capacity back from the ready lane: a row it would
+    refuse (no such profile, assignee at the per-profile cap, respawn-guarded)
+    cannot use the slot. Unimportable profiles fail open only when no
+    allowlist is set.
     """
-    if not review_rows:
-        return False
     profile_exists = _profile_exists_fn()
-    running = per_profile_running or {}
-    for row in review_rows:
-        assignee = row["assignee"]
-        if not assignee:
-            continue
-        if profile_exists is not None and not profile_exists(assignee):
-            continue
-        if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
-            continue
-        if check_respawn_guard(conn, row["id"], lane="review") is None:
-            return True
-    return False
+    return [
+        row for row in review_rows
+        if row["assignee"]
+        and (profile_exists is None or profile_exists(row["assignee"]))
+        and (per_profile_cap is None or per_profile_running.get(row["assignee"], 0) < per_profile_cap)
+        and check_respawn_guard(conn, row["id"], lane="review") is None
+    ]
+
+
+def _yields_to_review(
+    row: sqlite3.Row, assignee: str, reviews: list[sqlite3.Row],
+    per_profile_cap: Optional[int], per_profile_running: dict[str, int],
+) -> bool:
+    """Whether ``assignee``'s free slots all belong to its own reviews of equal
+    or higher priority than this ready row (ties go to review)."""
+    if per_profile_cap is None:
+        return False
+    ahead = sum(r["assignee"] == assignee and r["priority"] >= row["priority"] for r in reviews)
+    return ahead > 0 and per_profile_running.get(assignee, 0) + ahead >= per_profile_cap
 
 
 def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
@@ -2149,9 +2147,6 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
     return name
 
 
-# The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
-# critical section (#56066 sweeper finding / #64231 disposition): a slow subscriber must never extend the
-# lock hold and stall a sibling dispatcher's tick.
 def _dispatch_once_locked(
     conn: sqlite3.Connection,
     *,
@@ -2184,18 +2179,13 @@ def _dispatch_once_locked(
         return result
 
     ready_rows = _lane_rows(conn, "ready")
-    # Review rows are enumerated up front so the budget split can see whether
-    # review work exists at all.
+    # Enumerated up front: the ready loop yields slots to review work.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
-    # Resolved BEFORE the review reservation so the reservation can see which
-    # review rows the lane loop would refuse this tick.
     per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
+        # Stops a fan-out from melting one profile's local model / API quota /
+        # browser pool while other profiles idle (#21582).
         isinstance(max_in_progress_per_profile, int)
         and max_in_progress_per_profile > 0
     ) else None
@@ -2208,14 +2198,12 @@ def _dispatch_once_locked(
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
     # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back.
+    # consume the ENTIRE shared budget, so hold one slot back for review work.
+    reviews = _spawnable_reviews(
+        conn, review_rows, per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+    )
     ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
-    ):
+    if spawn_budget is not None and spawn_budget > 0 and reviews:
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
@@ -2224,6 +2212,7 @@ def _dispatch_once_locked(
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
+    yielded: list[tuple[sqlite3.Row, str]] = []
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
             break
@@ -2232,6 +2221,9 @@ def _dispatch_once_locked(
             row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
             if not row_assignee:
                 continue
+        if _yields_to_review(row, row_assignee, reviews, per_profile_cap, per_profile_running):
+            yielded.append((row, row_assignee))
+            continue
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
 
@@ -2246,6 +2238,14 @@ def _dispatch_once_locked(
             result.skipped_unassigned.append(row["id"])
             continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
+            spawned += 1
+
+    # A review can still fail to start (claim lost, workspace or spawn error);
+    # the ready rows that yielded to it take the slot in the same tick.
+    for row, row_assignee in yielded:
+        if spawn_budget is not None and spawned >= spawn_budget:
+            break
+        if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
     return result
 
