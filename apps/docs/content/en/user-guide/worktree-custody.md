@@ -137,14 +137,16 @@ Pinned resumable/running delegates retain their structured checkout paths. Each 
 explicit store is read without migration or writes.
 
 Board inventory selects matching task IDs in SQLite from custody, structural references and
-all historical prose locations before loading their complete related history. Unrelated
-historical bodies do not consume the materialized-entry budget. Checkout events remain
+all historical prose locations before loading their related history. Only checkouts
+that still exist are matched: a record whose directory is gone is retained as `missing-path`
+without reading its cards. Events without a payload, such as a heartbeat with no note, are not loaded; no gate reads
+them. Unrelated historical bodies do not consume the materialized-entry budget. Checkout events remain
 excluded as historical prose. Session inventory selects compact cwd-bound rows once for
 all candidate paths, using the native maintenance predicates without reading transcripts.
 Each board is read in one SQLite transaction. Main-database path/device/inode custody is
 checked around the read; ordinary DB/WAL/journal size or timestamp changes and checkpointing
 are not replacement evidence. Board identity fingerprints the relevant table/index/trigger
-schema and every field of all selected tasks and their complete related history, including
+schema and every field of all selected tasks and their loaded related history, including
 timestamps. Unrelated heartbeats, comments and history writes can leave this identity unchanged.
 Apply rediscovers boards and reselects all relevance against current custody records at its
 existing phase gates. Newly relevant owners, holds, prose references or runs invalidate the
@@ -157,7 +159,8 @@ Cooperative lifecycle locking and repeated phase checks remain necessary; this d
 serialization with arbitrary external writers. Unknown or incomplete reads still fail closed.
 
 Relevant board rows and consumer metadata scans stop at 10,000 entries, 16 MiB aggregate content,
-or a five-second cooperative deadline per inventory budget; SQLite values and individual metadata files are limited
+or a cooperative deadline per inventory budget: five seconds for consumer metadata, and for a board
+read 30 seconds plus one second per MiB of the board file. SQLite values and individual metadata files are limited
 to 1 MiB. SQLite execution has a progress deadline; filesystem syscalls are not preempted. Exhaustion or unreadable/schema-unknown
 state retains candidates with an error; inspect the named store and narrow inventory before
 retrying. Install scanning reads PM metadata levels (including inputs and environment selection),

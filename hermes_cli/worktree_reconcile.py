@@ -197,7 +197,6 @@ def _checkout_prose_references(record: Checkout) -> set[str]:
 
 def _board_task_ids(conn, path: Path, records: dict[str, Checkout], budget: _InventoryBudget) -> list[str]:
     ids, branches, references = set(), set(), set()
-    roots = {Path(record.path) for record in records.values()}
     for record in records.values():
         ids.update(owner.task_id for owner in (record.owner, *record.holders, *record.former_owners)
                    if owner.db == str(path))
@@ -207,10 +206,13 @@ def _board_task_ids(conn, path: Path, records: dict[str, Checkout], budget: _Inv
         # A literal newline in a path may span the prose fields joined by _board_reasons.
         references.update(max(value.split("\n"), key=len) for value in _checkout_prose_references(record))
     # Lexical containment as Path.is_relative_to, without its per-call parent walk.
-    root_parts = [root.parts for root in roots]
-    conn.create_function("hermes_checkout_path", 1,
-                         lambda value: bool(value) and any(Path(value).parts[:len(parts)] == parts
-                                                           for parts in root_parts))
+    root_parts = {Path(record.path).parts for record in records.values()}
+
+    def within_checkout(value) -> bool:
+        parts = Path(value).parts if value else ()
+        return any(parts[:len(root)] == root for root in root_parts)
+
+    conn.create_function("hermes_checkout_path", 1, within_checkout)
     # One pass per row in C substring search: a per-row json_each needle join re-parses the
     # needle list for every event and blew the read budget on a 60k-event board. A non-text
     # value raises inside SQLite, so it fails the read closed instead of silently not matching.
@@ -237,10 +239,10 @@ def _board_task_ids(conn, path: Path, records: dict[str, Checkout], budget: _Inv
 
 def _read_board(path: Path, records: dict[str, Checkout]) -> dict:
     """Read existing native tables only; never connect through the migration/repair path."""
-    # A full scan of every prose field grows with the board; 5 s failed closed on a 30 MB board
-    # under load, so the board read gets a wider but still finite wall-clock bound.
-    budget = _InventoryBudget(seconds=30)
     storage = _board_storage_identity(path)
+    # The prose scan reads the whole board, so its deadline grows with the file: a fixed one fails
+    # closed for good once the board is large enough. The scan took 0.35 s/MiB on a loaded host.
+    budget = _InventoryBudget(seconds=30 + path.stat().st_size / 1024 ** 2)
     with contextlib.closing(connect_tracked(path.as_uri() + "?mode=ro", tracking_path=path,
                                             connect_fn=sqlite3.connect, uri=True, timeout=1)) as conn:
         conn.row_factory = sqlite3.Row
@@ -263,10 +265,14 @@ def _read_board(path: Path, records: dict[str, Checkout]) -> dict:
                 raise ValueError(f"Unknown board schema: {path}/{table}")
         ids = json.dumps(_board_task_ids(conn, path, records, budget))
         board = {"db": str(path), "storage": storage, "schema": schema}
-        for table, key, label in (("tasks", "id", "tasks"), ("task_comments", "task_id", "comments"),
-                                  ("task_events", "task_id", "events"), ("task_runs", "task_id", "runs")):
+        # An event without a payload (a bare heartbeat) carries no words and no disposition, so no
+        # gate reads it; what it says about the card is also on the task and run rows.
+        for table, key, label, guard in (
+            ("tasks", "id", "tasks", "1"), ("task_comments", "task_id", "comments", "1"),
+            ("task_events", "task_id", "events", "COALESCE(payload,'') != ''"), ("task_runs", "task_id", "runs", "1"),
+        ):
             board[label] = _bounded_rows(conn, f"SELECT * FROM {table} WHERE {key} IN "
-                                         "(SELECT value FROM json_each(?)) ORDER BY id", budget, (ids,))
+                                         f"(SELECT value FROM json_each(?)) AND {guard} ORDER BY id", budget, (ids,))
     if _board_storage_identity(path) != storage:
         raise ValueError(f"Board changed during inventory: {path}")
     _board_identity(board)
@@ -791,6 +797,13 @@ def _stored_consumers(paths: list[str]) -> dict[str, list[str]]:
     return hits
 
 
+def _presence_reasons(path: str, missing: set[str]) -> list[str]:
+    if path in missing:
+        return ["missing-path"]
+    # Its own reason: apply rebuilds the judged set from missing-path, and this one was judged.
+    return [] if Path(path).exists() else ["vanished-during-report"]
+
+
 def reconcile_report(scope: ReconcileScope) -> dict:
     if explicit_board_intent_is_pinned():
         raise PermissionError("Cross-board reconciliation requires a controller context")
@@ -811,9 +824,14 @@ def reconcile_report(scope: ReconcileScope) -> dict:
         except OSError as exc:
             errors.append(f"checkout-root-inventory:{root}:{exc}")
             paths.add(str(root))
+    # A checkout that is gone is retained as missing-path whatever its cards say, so their history
+    # is not read: the ledger only gains records, and a trashed checkout with a kept branch never
+    # settles. Decided once, so a path that reappears mid-report stays retained.
+    missing = {path for path in paths if not Path(path).exists()}
+    judged = {path: record for path, record in records.items() if path in paths - missing}
     boards = []
     try:
-        boards = [_read_board(path, records) for path in _board_files(scope, records)]
+        boards = [_read_board(path, judged) for path in _board_files(scope, records)]
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         errors.append(f"board-inventory (bounded read; inspect schema/size or narrow scope):{exc}")
     consumers = {path: [] for path in paths}
@@ -828,9 +846,7 @@ def reconcile_report(scope: ReconcileScope) -> dict:
         source_proof = {}
         registration = registrations.get(path)
         record = records.get(path)
-        reasons = list(consumers[path])
-        if not Path(path).exists():
-            reasons.append("missing-path")
+        reasons = consumers[path] + _presence_reasons(path, missing)
         if registration is None:
             reasons.append("unregistered-path")
         if not any(Path(path).is_relative_to(root) and Path(path) != root for root in scope.roots):
@@ -838,7 +854,8 @@ def reconcile_report(scope: ReconcileScope) -> dict:
         if record is None:
             reasons.append("legacy-ownership-requires-adoption")
         else:
-            reasons.extend(_board_reasons(record, boards))
+            if path in judged:
+                reasons.extend(_board_reasons(record, boards))
             if record.state != "ready":
                 reasons.append(f"custody-{record.state}")
             if record.physical != "trash":
@@ -1094,7 +1111,10 @@ def _write_action(receipt: Path, journal: dict, path: str, phase: str, **details
 def _verify_board_and_consumers(scope: ReconcileScope, report: dict, record: Checkout,
                                 custody: str | None = None) -> None:
     records = checkout_records(Path(record.common))
-    boards = [_read_board(path, records) for path in _board_files(scope, records)]
+    # The report's own set: a target trashed earlier in this apply still counts as present.
+    present = {target["path"] for target in report["targets"] if "missing-path" not in target["reasons"]}
+    judged = {path: value for path, value in records.items() if path in present}
+    boards = [_read_board(path, judged) for path in _board_files(scope, records)]
     identities = [{"db": b["db"], "identity": _board_identity(b)} for b in boards]
     if identities != report["boards"]:
         raise ValueError("Board discovery or ownership changed since report")
