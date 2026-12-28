@@ -117,6 +117,11 @@ policy does not change ignored-file policy for unrelated legacy worktrees.
 
 Live process cwd/executable/open files and path references, session/delegate state,
 recorded worker PIDs, installation/job metadata and launcher references also block apply.
+A checkout's own install (`installs/<key>`, keyed to and recorded for exactly that checkout)
+is not a consumer of it. Anything else using that install is: a process running on it, a
+session or job inside it, another install's metadata, a `hermes` launcher on `PATH`, or another
+registered checkout whose `.venv`, `venv` or `.hermes/bin` launchers point at it. Retirement
+leaves the install in place; PM's orphan collection reclaims it later.
 The reconciler's own open files (its lifecycle lock) are not consumers. Where the kernel
 hides a process's cwd and files (another user namespace, as under the gateway sandbox, or
 a process with capabilities), world-readable facts bound it: argv naming the checkout

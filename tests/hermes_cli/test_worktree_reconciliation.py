@@ -671,7 +671,7 @@ def test_consumer_budget_counts_stored_records_not_path_job_pairs(inventory, tmp
 
     monkeypatch.setattr(worktree_reconcile, "_InventoryBudget", tracked)
     # Raises on exhausted entries or the 5 s deadline (was ~7 s here with per-call Path.is_relative_to).
-    hits = worktree_reconcile._stored_consumers(paths)
+    hits = worktree_reconcile._stored_consumers(paths, {})
     assert any(r.startswith("session-binding:") for r in hits[paths[0]])
     assert any(r.startswith("job-binding:") for r in hits[paths[-1]])
     assert any(r.startswith("session-job-binding:") for r in hits[paths[-1]])

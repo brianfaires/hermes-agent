@@ -395,6 +395,78 @@ def test_stored_consumers_preserve_checkout(inventory, tmp_path, monkeypatch, ca
     assert any(consumer in reason for reason in target["reasons"])
 
 
+def own_install(checkout):
+    """The state dir PM builds for *checkout*, with the metadata a real one carries."""
+    from pm.environments import install_key
+    install = Path(os.environ["HERMES_HOME"]) / "installs" / install_key(checkout)
+    venv = install / "environments" / "generation" / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (install / "inputs").mkdir()
+    (install / "inputs" / ".project-root").write_text(str(checkout))
+    (install / "facts.json").write_text(json.dumps({"packages": {"venv": {"environment": str(venv)}}}))
+    return install
+
+
+def test_own_install_does_not_block_retirement(inventory, tmp_path, capsys):
+    checkout = inventory[2]
+    request_retirement(inventory)
+    install = own_install(checkout)
+    receipt = tmp_path / "own-install.json"
+    report = saved_report(inventory, receipt, capsys)
+    target = next(t for t in report["targets"] if t["path"] == str(checkout))
+    assert (target["action"], target["reasons"]) == ("trash-checkout", [])
+    assert apply_saved(inventory, receipt, report) == 0
+    assert not checkout.exists()
+    assert (install / "facts.json").is_file()
+
+
+@pytest.mark.parametrize("user", ["process", "process-environment", "install", "checkout-venv",
+                                  "checkout-launcher", "launcher", "session", "foreign-record"])
+def test_outside_user_of_own_install_blocks_retirement(inventory, tmp_path, monkeypatch, capsys, request, user):
+    repo, trees, checkout, _conn, _task = inventory
+    request_retirement(inventory)
+    install = own_install(checkout)
+    venv = install / "environments" / "generation" / "venv"
+    other = trees / "other"
+    git(repo, "worktree", "add", "-b", "wt/other", str(other))
+
+    def running(**kwargs):
+        child = subprocess.Popen(["sleep", "60"], **kwargs)
+        request.addfinalizer(child.wait)
+        request.addfinalizer(child.kill)
+
+    def launcher(directory):
+        directory.mkdir(parents=True)
+        (directory / "hermes").write_text(f"#!/bin/sh\nexec {venv}/bin/python\n")
+        (directory / "hermes").chmod(0o700)
+
+    def session():
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_seed import seed_session
+        with open_persistence(profile_scope(home=Path(os.environ["HERMES_HOME"]))) as store:
+            seed_session(store, "fixture", "cli", cwd=str(venv))
+
+    def path_launcher():
+        launcher(tmp_path / "bin")
+        monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
+
+    {
+        "process": lambda: running(cwd=venv),
+        "process-environment": lambda: running(cwd=tmp_path, env={**os.environ, "VIRTUAL_ENV": str(venv)}),
+        "install": lambda: (own_install(other) / "facts.json").write_text(json.dumps({"environment": str(venv)})),
+        "checkout-venv": lambda: (other / ".venv").symlink_to(venv),
+        "checkout-launcher": lambda: launcher(other / ".hermes" / "bin"),
+        "launcher": path_launcher,
+        "session": session,
+        # PM's record says the state now serves another checkout.
+        "foreign-record": lambda: (install / "inputs" / ".project-root").write_text(f"{checkout}/nested"),
+    }[user]()
+    report = saved_report(inventory, tmp_path / "outside.json", capsys)
+    target = next(t for t in report["targets"] if t["path"] == str(checkout))
+    assert target["action"] == "retain"
+    assert target["reasons"] and report["errors"] == []
+
+
 def test_shared_terminal_holder_keeps_checkout(inventory, tmp_path, monkeypatch, capsys):
     from hermes_cli import worktree_reconcile
     from hermes_cli.kanban_db_workspace import set_checkout_disposition
