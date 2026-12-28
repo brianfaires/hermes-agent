@@ -263,14 +263,118 @@ def test_a_batch_whose_replay_could_resolve_differently_is_not_previewed(tmp_pat
         skill_preview.skill_pending_file_changes(rec)
 
 
-@pytest.mark.parametrize("call", [
-    dict(action="patch", old_string="not in the file", new_string="x"),       # would not apply
-    dict(action="write_file", file_content="no path"),                         # would fail its shape check
-    dict(action="write_file", file_path="../escape.md", file_content="x"),     # outside the skill
-], ids=["unmatched-patch", "missing-file-path", "escaping-path"])
-def test_a_write_the_picture_cannot_show_exactly_sends_no_request(home, monkeypatch, call):
-    res, sent = _requested(monkeypatch, **call)
-    assert sent == [] and "approval_requested" not in res
+def _op(action, **fields):
+    return {"name": "locked-skill", "action": action, **fields}
+
+
+def _tree(home):
+    return {p: p.read_bytes() if p.is_file() else None for p in home.rglob("*") if ".locks" not in p.parts}
+
+
+_NOTES = _op("write_file", file_path="references/a.md", file_content="one\r\ntwo\n")
+_UNAPPLIABLE = {
+    "unmatched-patch": ([_op("patch", old_string="not in the file", new_string="x")], "Could not find"),
+    "escaping-path": ([_op("write_file", file_path="../escape.md", file_content="x")], "traversal"),
+    "disallowed-dir": ([_op("write_file", file_path="notes/a.md", file_content="x")], "must be under one of"),
+    "nested-evals-skill": ([_op("write_file", file_path="evals/x/SKILL.md", file_content=SKILL)], "must be under one of"),
+    "no-such-file": ([_op("remove_file", file_path="references/none.md")], "not found"),
+    "parent-is-file": ([_op("write_file", file_path="assets/plain/a.md", file_content="x")], "File exists"),
+    "broken-frontmatter": ([_op("patch", old_string="description:", new_string="descr:")], "break SKILL.md"),
+    "second-op-of-a-batch": ([_NOTES, _op("patch", file_path="references/a.md", old_string="three", new_string="x")],
+                             "operations[1]"),
+    "create-long-description": ([_op("patch", old_string="Do the thing", new_string="x"),
+                                 _op("create", name="fresh", content=SKILL.replace("A locked", "A" * 300))], "operations[1]"),
+    "create-over-a-category": ([_NOTES, _op("create", name="cat", content=SKILL)], "already exists"),
+    "patch-of-a-created-skill": ([_NOTES, _op("create", name="fresh", content=SKILL),
+                                  _op("patch", name="fresh", old_string="three", new_string="x")], "operations[2]"),
+    "file-then-below-it": ([_NOTES, _op("write_file", file_path="references/a.md/b.md", file_content="x")], "operations[1]"),
+    "name-too-long": ([_op("write_file", file_path=f"references/{'a' * 300}", file_content="x")], "OSError"),
+    "link-out-of-the-skill": ([_op("write_file", file_path="assets/out", file_content="x")], "escapes"),
+    "patch-after-remove": ([_op("remove_file", file_path="assets/plain"),
+                            _op("patch", file_path="assets/plain", old_string="x", new_string="y")], "File not found"),
+}
+
+
+@pytest.mark.parametrize("ops, why", _UNAPPLIABLE.values(), ids=_UNAPPLIABLE)
+def test_an_edit_that_cannot_apply_is_refused_before_anyone_is_asked(home, monkeypatch, ops, why):
+    (home / "locked-skill" / "assets").mkdir()
+    (home / "locked-skill" / "assets" / "plain").write_text("x\n")
+    (home / "locked-skill" / "assets" / "out").symlink_to(home / "open-skill" / "SKILL.md")
+    assert _create_skill("inner", SKILL.replace("locked-skill", "inner"), "cat")["success"]
+    before = _tree(home)
+    prompt = _Prompt()
+    with _cli(monkeypatch, prompt), _telegram() as telegram:
+        res = json.loads(skill_manage(action="", name="", operations=ops))
+        flat = json.loads(skill_manage(**ops[0])) if len(ops) == 1 else res
+    for refused in (res, flat):
+        assert refused["success"] is False and why in refused["error"] and "not asked" in refused["error"], refused
+    assert telegram.sent == [] and prompt.calls == [] and wa.list_pending(wa.SKILLS) == []
+    assert _tree(home) == before
+
+
+def test_a_flat_call_missing_an_argument_is_refused_not_staged(home, monkeypatch):
+    res, sent = _requested(monkeypatch, action="write_file", file_content="no path")
+    assert res["success"] is False and "file_path is required" in res["error"]
+    assert sent == [] and wa.list_pending(wa.SKILLS) == []
+
+
+def test_a_batch_that_builds_on_its_own_earlier_ops_is_asked_and_applies(home, monkeypatch):
+    """The check must not refuse what applies: later ops see what the earlier ones leave."""
+    ops = [_NOTES, _op("patch", file_path="references/a.md", old_string="one\ntwo", new_string="three"),
+           _op("patch", old_string="Do the thing", new_string="Do it"),
+           _op("patch", old_string="Do it quickly", new_string="Do it slowly")]
+    with _telegram() as telegram:
+        res = json.loads(skill_manage(action="", name="locked-skill",  # one op relies on the default name
+                                      operations=[{k: v for k, v in ops[0].items() if k != "name"}, *ops[1:]]))
+    assert len(telegram.sent) == 1 and not (home / "locked-skill" / "references").exists()
+    rec = wa.get_pending(wa.SKILLS, res["pending_id"])
+    assert "Approved 1" in handle_pending_subcommand(wa.SKILLS, ["approve", rec["id"], record_hash(rec)])
+    assert "Do it slowly" in _text(home) and (home / "locked-skill/references/a.md").read_text() == "three\n"
+
+
+_APPLIABLE = {
+    "delete": ([_op("delete")], lambda skills: not (skills / "locked-skill").exists()),
+    "create-then-its-category-name": (
+        [_NOTES, _op("create", name="fresh", category="cat", content=SKILL.replace("locked-skill", "fresh")),
+         _op("write_file", name="cat/fresh", file_path="references/x.md", file_content="x")],
+        lambda skills: (skills / "cat/fresh/references/x.md").exists()),
+    "remove-then-write-below": (
+        [_op("remove_file", file_path="assets/plain"), _op("write_file", file_path="assets/plain/a.md", file_content="x")],
+        lambda skills: (skills / "locked-skill/assets/plain/a.md").exists()),
+    "skill-md-linked-from-elsewhere": (
+        [_op("patch", old_string="Do the thing", new_string="Do it")],
+        lambda skills: "Do it" in (skills.parent / "real.md").read_text()),
+}
+
+
+@pytest.mark.parametrize("ops, applied", _APPLIABLE.values(), ids=_APPLIABLE)
+def test_an_edit_that_applies_is_staged_and_changes_nothing_until_approved(home, request, ops, applied):
+    skill = home / "locked-skill"
+    (skill / "assets").mkdir()
+    (skill / "assets" / "plain").write_text("x\n")
+    if "linked" in request.node.callspec.id:
+        (skill / "SKILL.md").rename(home.parent / "real.md")
+        (skill / "SKILL.md").symlink_to(home.parent / "real.md")
+    before = _tree(home)
+    with _telegram():
+        res = json.loads(skill_manage(action="", name="", operations=ops))
+    assert res.get("staged") and _tree(home) == before and not applied(home), res
+    rec = wa.get_pending(wa.SKILLS, res["pending_id"])
+    assert "Approved 1" in handle_pending_subcommand(wa.SKILLS, ["approve", rec["id"], record_hash(rec)])
+    assert applied(home)
+
+
+def test_evals_yaml_of_a_locked_skill_changes_only_through_the_approval(home, monkeypatch):
+    evals = home / "locked-skill" / "evals" / "evals.yaml"
+    evals.parent.mkdir()
+    evals.write_text("# with a recommendation. Not yet run.\ncases: []\n")
+    with _telegram() as telegram:
+        res = json.loads(skill_manage(action="", name="", operations=[
+            _op("patch", file_path="evals/evals.yaml", old_string=" Not yet run.", new_string="")]))
+    assert len(telegram.sent) == 1 and "Not yet run" in evals.read_text()
+    rec = wa.get_pending(wa.SKILLS, res["pending_id"])
+    assert "Approved 1" in handle_pending_subcommand(wa.SKILLS, ["approve", rec["id"], record_hash(rec)])
+    assert evals.read_text() == "# with a recommendation.\ncases: []\n" and skill_usage.is_locked("locked-skill")
 
 
 def test_a_group_home_channel_gets_no_request(home, monkeypatch):

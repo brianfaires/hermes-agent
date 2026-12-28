@@ -291,12 +291,14 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         return err
     if not _smt._skill_gate_bypass.get():
         # Approval gate for the WHOLE batch as one pending write.
+        ops = [{**op, "name": nm} for op, nm in zip(operations, names)]  # fork: the replay has no default name
+
         def _staging(wa):
             acts = ", ".join(op["action"] for op in operations)
             gist = f"batch({len(operations)} ops: {acts}) on {', '.join(sorted(set(names)))}"
-            return {"action": "batch", "operations": operations}, gist
+            return {"action": "batch", "operations": ops}, gist
         staged = _smt._run_write_gate(_staging, locked=_smt.locked_targets(
-            [(op["action"], names[i]) for i, op in enumerate(operations)]))
+            [(op["action"], op["name"]) for op in ops]), ops=ops)
         if staged is not None:
             return staged
     # Every target's lock is held from the snapshot through commit or rollback; the per-op
