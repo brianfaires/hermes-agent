@@ -290,6 +290,7 @@ _UNAPPLIABLE = {
     "file-then-below-it": ([_NOTES, _op("write_file", file_path="references/a.md/b.md", file_content="x")], "operations[1]"),
     "name-too-long": ([_op("write_file", file_path=f"references/{'a' * 300}", file_content="x")], "OSError"),
     "link-out-of-the-skill": ([_op("write_file", file_path="assets/out", file_content="x")], "escapes"),
+    "edit-after-removing-skill-md": ([_op("remove_file", file_path="SKILL.md"), _NOTES], "removed the SKILL.md"),
     "patch-after-remove": ([_op("remove_file", file_path="assets/plain"),
                             _op("patch", file_path="assets/plain", old_string="x", new_string="y")], "File not found"),
 }
@@ -362,6 +363,18 @@ def test_an_edit_that_applies_is_staged_and_changes_nothing_until_approved(home,
     rec = wa.get_pending(wa.SKILLS, res["pending_id"])
     assert "Approved 1" in handle_pending_subcommand(wa.SKILLS, ["approve", rec["id"], record_hash(rec)])
     assert applied(home)
+
+
+@pytest.mark.parametrize("action, fields", [("write_file", {"file_content": SKILL}), ("remove_file", {})])
+def test_a_skill_md_linked_from_elsewhere_is_refused_by_path_as_the_replay_would(home, action, fields):
+    """Only a plain patch goes through such a link; naming the file fails on apply, so it fails here."""
+    link, real = home / "locked-skill" / "SKILL.md", home.parent / "real.md"
+    link.rename(real)
+    link.symlink_to(real)
+    with _telegram() as telegram:
+        res = json.loads(skill_manage(action="", name="", operations=[_op(action, file_path="SKILL.md", **fields)]))
+    assert res["success"] is False and "escapes" in res["error"] and str(real) in res["error"], res
+    assert telegram.sent == [] and real.read_text() == SKILL and link.is_symlink()
 
 
 def test_evals_yaml_of_a_locked_skill_changes_only_through_the_approval(home, monkeypatch):

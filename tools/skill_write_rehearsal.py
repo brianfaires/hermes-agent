@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class _Rehearsal:
     root: Path
-    copies: dict[Path, Path] = field(default_factory=dict)  # real skill dir -> its scratch copy
+    copies: dict[Path, Path] = field(default_factory=dict)  # real path -> its scratch copy
     created: dict[str, Path] = field(default_factory=dict)  # name a later op may use -> real dir
 
 
@@ -51,8 +51,9 @@ def write_dir(skill_dir: Path, creating: bool = False) -> Path:
             run.created[skill_dir.relative_to(root).as_posix()] = skill_dir
     if real not in run.copies:
         copy = run.root / str(len(run.copies)) / skill_dir.name
-        _copy_skill(real, copy)
-        run.copies[real] = copy
+        run.copies |= _copy_skill(real, copy)
+    elif not (run.copies[real] / "SKILL.md").exists():  # the replay could no longer find the skill
+        raise FileNotFoundError(f"an earlier operation removed the SKILL.md of '{skill_dir.name}'")
     return run.copies[real]
 
 
@@ -70,26 +71,30 @@ def outside_scratch(target: Path) -> Optional[dict[str, Any]]:
     return _refusal(f"'{target.name}' is a link to a file outside the skill.")
 
 
-def _copy_skill(real: Path, copy: Path) -> None:
-    """Copy *real*. A link inside the skill points into the copy, and a SKILL.md linked from elsewhere (the
-    one file written through such a link) becomes a plain file, so no write reaches the original."""
+def _copy_skill(real: Path, copy: Path) -> dict[Path, Path]:
+    """Copy *real*; returns real path -> copy. A link inside the skill points into the copy, and a SKILL.md
+    linked from elsewhere (the one file written through such a link) links to a copy of that file, so no
+    write reaches the original."""
+    copies = {real: copy}
     copy.parent.mkdir(parents=True)
     if not real.is_dir():
         if real.exists():
             shutil.copy2(real, copy)
-        return
+        return copies
     shutil.copytree(real, copy, symlinks=True)
     for folder, dirs, files in os.walk(copy):
         for link in (Path(folder, entry) for entry in (*dirs, *files)):
             if not link.is_symlink():
                 continue
             goal = (real / link.relative_to(copy)).resolve()
-            if goal.is_relative_to(real):
-                link.unlink()
-                link.symlink_to(copy / goal.relative_to(real))
-            elif link == copy / "SKILL.md" and goal.is_file():
-                link.unlink()
-                shutil.copy2(goal, link)
+            new_goal = copy / goal.relative_to(real) if goal.is_relative_to(real) else goal
+            if link == copy / "SKILL.md" and new_goal == goal and goal.is_file():
+                new_goal = copies[goal] = copy.with_name(f"linked-{copy.name}") / goal.name
+                new_goal.parent.mkdir()
+                shutil.copy2(goal, new_goal)
+            link.unlink()
+            link.symlink_to(new_goal)
+    return copies
 
 
 def unappliable_error(ops: Sequence[dict]) -> Optional[dict[str, Any]]:
