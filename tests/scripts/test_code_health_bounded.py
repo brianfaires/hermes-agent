@@ -127,6 +127,25 @@ def test_a_stop_signal_ends_a_forked_worker_even_inside_a_finalizer(tmp_path: Pa
     assert proc.stdout.strip() == str(128 + 15), proc.stderr
 
 
+@pytest.mark.platforms("linux")
+def test_guard_pool_workers_do_not_keep_the_callers_stop_handler() -> None:
+    # A worker holding a Python SIGTERM handler can sleep through terminate(), hanging scripts/check.
+    driver = (
+        "import pathlib, signal, sys; sys.path.insert(0, sys.argv[1])\n"
+        "from scripts.code_health import bounded, guard_runner\n"
+        "def disposition(_root, _index):\n"
+        "    return 0, str(signal.getsignal(signal.SIGTERM) is signal.SIG_DFL)\n"
+        "guard_runner.IN_PROCESS_GUARDS.update(a=disposition, b=disposition)\n"
+        "guard_runner._can_fork_parallel = lambda _count: True\n"
+        "bounded.kill_owned_groups_on_signals()\n"
+        "results = guard_runner.run_guards(['a', 'b'], pathlib.Path(sys.argv[1]))\n"
+        "print(results['a'][1], results['b'][1], signal.getsignal(signal.SIGTERM) is signal.SIG_DFL)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", driver, str(REPO)],
+                          capture_output=True, text=True, timeout=120, check=False)
+    assert proc.stdout.split() == ["True", "True", "False"], proc.stderr
+
+
 def test_inside_the_scope_nothing_re_executes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_BOUNDED_CHECK_SCOPE", "hermes-bounded-check-1-2.scope")
     assert bounded.wrapper_for_this_run() is None

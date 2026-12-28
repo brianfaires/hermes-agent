@@ -13,6 +13,7 @@ import gc
 import importlib.util
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -304,6 +305,16 @@ def _invoke_guard_bounded(name: str, root: Path, index: RepoIndex, deadline: flo
     return box[0]
 
 
+def _init_fork_worker() -> None:
+    """Let the pool's ``terminate()`` always kill this worker.
+
+    A Python SIGTERM handler inherited from the caller (``bounded.kill_owned_groups_on_signals``)
+    never runs when the signal lands just before the worker blocks on the pool's task lock, and
+    the pool then joins that worker forever.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
 def _fork_worker(name: str) -> tuple[str, tuple[int, str]]:
     assert _FORK_ROOT is not None and _FORK_INDEX is not None
     return name, _invoke_guard(name, _FORK_ROOT, _FORK_INDEX)
@@ -365,7 +376,7 @@ def run_guards(
             workers = min(len(ordered), _available_cpus(), max_workers or len(ordered))
             ctx = multiprocessing.get_context("fork")
             try:
-                with ctx.Pool(processes=workers) as pool:
+                with ctx.Pool(processes=workers, initializer=_init_fork_worker) as pool:
                     async_res = pool.map_async(_fork_worker, ordered, chunksize=1)
                     if on_started is not None:
                         on_started()
