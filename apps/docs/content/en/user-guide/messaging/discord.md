@@ -1003,12 +1003,13 @@ for at least three seconds of quiet, plays no chime, and is dropped if the work 
 joins a call.
 
 When a tool needs your approval during a call, the bot asks aloud ("I need your approval to write to
-notes/AGENTS.md. Say approve or deny.") as well as posting the card. Answer by speaking: "approve",
+AGENTS dot md in the folder notes. Say approve or deny.") as well as posting the card. Answer by speaking: "approve",
 "yes, go ahead", "I approve writing to agents.md", "deny", or "no, put it in notes.md" (the reason
 reaches the agent). Anything else you say leaves the request open: it waits its turn and the bot asks
 again, as it does every 30 seconds without an answer. A conditional or partial answer ("approve it if the tests pass", or one file of two) approves
-nothing, and "approve" counts only once the request has been read out to its end (or could not be, and
-is only in the chat). A long command is not read out, so it takes "approve", not just "yes". "Stop" still cancels the turn.
+nothing, and "approve" counts only once the request has been read out to its end. A long or hard to
+say command is left to the chat (you hear the reason), so it takes "approve", not just "yes".
+Spoken answers are understood in English. "Stop" still cancels the turn.
 Clarifying questions are read out the same way, with their choices. Both use the spoken
 progress-line setting: with `progress_lines_enabled: false` they appear only in the chat.
 

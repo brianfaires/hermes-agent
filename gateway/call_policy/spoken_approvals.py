@@ -15,20 +15,33 @@ import re
 from itertools import permutations
 from typing import Optional
 
+from speech.synthesis.text_normalize import prepare_spoken_text
+
 # A command longer than this is not read out: the line gives its reason and points at the chat.
 _MAX_SPOKEN_COMMAND = 80
+_MAX_SPOKEN_FILES = 4
 _MAX_REASON = 160
 _WRITE_TO = "<write to "  # how the file gates display their request
 
 _APPROVE = frozenset({"approve", "approved"})
 _YES = frozenset({"yes", "yeah", "yep", "yup"})
 _GO = (("go", "ahead"), ("do", "it"))
+# A grant without the word "approve": whole phrases only, so "yeah, it ..." is not one.
+_YES_PHRASE = re.compile(
+    r"(?:(?:yes|yeah|yep|yup|go ahead(?: and (?:run|write|do) (?:it|that))?|do (?:it|that))(?: |$)"
+    r"|(?:ok|okay|please|thanks|thank you)(?: |$))+")
+# Speech drops paths and file names, so what is being approved is spelled out in words.
+_SPELLED = {
+    ".": "dot", "/": "slash", "-": "dash", "_": "underscore", "~": "tilde", ":": "colon", "=": "equals",
+    "|": "pipe", ">": "greater than", "<": "less than", "&": "ampersand", "*": "star", "@": "at",
+    "+": "plus", ",": "comma", ";": "semicolon", '"': "quote", "'": "quote", "$": "dollar",
+    "(": "open bracket", ")": "close bracket"}
 _NO = frozenset({"no", "nope"})
 _DENY = frozenset({"deny", "denied", "reject", "rejected"})
 _DENY_OPENINGS = (("do", "not"), ("dont",), ("i", "dont"), ("i", "do", "not"))
 _NOT_A_REFUSAL = (("no", "problem"), ("no", "worries"))
 # A sentence ending here was cut off by a pause ("Yeah, I ..."): the rest may take it back.
-_DANGLING = frozenset({"i", "and", "the", "a", "to", "of", "for", "my", "so", "do", "um", "uh", "well"})
+_DANGLING = frozenset({"i", "and", "the", "a", "to", "of", "for", "my", "so", "do", "in", "um", "uh", "well"})
 _LEAD_IN = frozenset({"uh", "um", "so", "well", "ok", "okay", "alright", "sorry", "hey"})
 # Words that hedge, limit or reverse a grant.
 _HEDGES = _NO | _DENY | frozenset({
@@ -39,7 +52,7 @@ _FILLER = _LEAD_IN | _YES | frozenset({
     "i", "it", "that", "this", "the", "a", "to", "for", "of", "my", "and", "go", "ahead", "please",
     "now", "thanks", "thank", "you", "write", "writing", "edit", "editing", "update", "updating",
     "change", "changing", "changes", "file", "files", "command", "run", "running", "request",
-    "md", "dot"})
+    "md", "dot", "in", "folder"})
 
 
 def _words(text: str) -> tuple[str, ...]:
@@ -103,27 +116,49 @@ def spoken_answer(text: str, command: str, *, heard: bool, shown: bool = False) 
     if said & _APPROVE:
         named = said - _APPROVE - _FILLER
         return ("approve", "") if (_names_request(named, command) if named else heard or shown) else None
-    if heard and _read_in_full(command) and (said & _YES or _starts(words, _GO)) and said <= _FILLER | {"do"}:
+    if heard and _spoken_target(command) and (said & _YES or _starts(words, _GO)) \
+            and _YES_PHRASE.fullmatch(" ".join(words)):
         return "approve", ""
     return None
 
 
-def _read_in_full(command: str) -> bool:
-    return bool(_targets(command)) or len(" ".join(command.split())) <= _MAX_SPOKEN_COMMAND
+def _spelled(text: str) -> Optional[str]:
+    """*text* with its symbols as words, or None when the call would not hear all of it."""
+    if not text.isascii() or "\n" in text or any(c not in _SPELLED for c in re.findall(r"[^\w\s]|_", text)):
+        return None
+    words = " ".join(re.sub(r"[^\w\s]|_", lambda m: f" {_SPELLED[m.group()]} ", text).split())
+    return words if words and prepare_spoken_text(words, max_chars=None) == words else None
+
+
+def _spoken_target(command: str) -> Optional[str]:
+    """What the request does, as the call hears it ("write to AGENTS dot md in the folder notes"), or
+    None when it cannot be read out in full and only the chat has it."""
+    targets = _targets(command)
+    if not targets:
+        spelled = _spelled(command.strip()) if len(command) <= _MAX_SPOKEN_COMMAND else None
+        return spelled and f"run {spelled}"
+    files = []
+    for target in targets:
+        *folders, name = target.split("/")
+        folder = _spelled(folders[-1]) if folders and folders[-1] else ""
+        spelled = _spelled(name)
+        if spelled is None or folder is None or len(targets) > _MAX_SPOKEN_FILES:
+            return None
+        files.append(f"{spelled} in the folder {folder}" if folder else spelled)
+    return f"write to {' and '.join(files)}"
 
 
 def approval_line(command: str, reason: str) -> str:
     """The spoken request. A file is named with its folder (the chat has the whole path); a short
-    command is read out, a long one is left to the chat, and both give the reason they were stopped."""
-    command, reason = " ".join(command.split()), " ".join(reason.split())
+    command is read out, one that is long or hard to say is left to the chat, and both give the reason
+    they were stopped."""
+    reason = " ".join(reason.split())
     if len(reason) > _MAX_REASON:
         reason = reason[:_MAX_REASON].rsplit(" ", 1)[0]
-    if targets := _targets(command):
-        wants = f"write to {' and '.join('/'.join(target.split('/')[-2:]) for target in targets)}."
-    elif _read_in_full(command):
-        wants = f"run {command}. Reason: {reason.rstrip('.')}."
-    else:
-        wants = f"run a long command; it's in the chat. Reason: {reason.rstrip('.')}."
+    target, writes = _spoken_target(command), _targets(command)
+    if target is None:
+        target = f"{'write to files' if writes else 'run a command'} I can't read out in full; see the chat"
+    wants = f"{target}." if writes else f"{target}. Reason: {reason.rstrip('.')}."
     return f"I need your approval to {wants} Say approve or deny."
 
 

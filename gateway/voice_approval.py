@@ -37,7 +37,7 @@ _REPEAT_SECONDS = 30.0
 class _Ask:
     owed: bool = True  # to be spoken (again)
     heard: bool = False  # spoken to its end at least once
-    unspeakable: bool = False  # could not be played: only the chat shows it
+    unspeakable: bool = False  # the call has no voice for it: only the chat shows it
 
 
 class SpokenApprovals:
@@ -56,7 +56,7 @@ class SpokenApprovals:
         return ask is not None and not ask.heard and not ask.unspeakable
 
     def shown_only(self, request_id: Any) -> bool:
-        """True once reading the request out has failed: the card in the chat is all there is."""
+        """True when the call cannot read requests out: the card in the chat is all there is."""
         ask = self._asks.get(str(request_id))
         return ask is not None and ask.unspeakable
 
@@ -73,7 +73,8 @@ class SpokenApprovals:
 
     async def ask(self, session_key: str, request_id: str, speak: Callable[[Callable[[], bool]], Any]) -> None:
         """Speak one approval when it is the session's oldest, and again whenever it is owed, until it
-        is settled. ``speak(still_wanted)`` returns True once the line played."""
+        is settled. ``speak(still_wanted)`` returns True once the line played to its end, None when the
+        call has no voice for it; talked over or failed, it is asked again and stays unheard."""
         ask = self._asks.setdefault(request_id, _Ask())
 
         def pending() -> bool:
@@ -87,8 +88,9 @@ class SpokenApprovals:
             while pending():
                 if (ask.owed or time.monotonic() - asked_at > _REPEAT_SECONDS) and is_oldest():
                     ask.owed = False
-                    ask.heard = bool(await speak(pending)) or ask.heard
-                    ask.unspeakable = not ask.heard
+                    played = await speak(pending)
+                    ask.heard = bool(played) or ask.heard
+                    ask.unspeakable = played is None and not ask.heard
                     asked_at = time.monotonic()
                 await asyncio.sleep(_POLL_SECONDS)
         finally:
@@ -102,7 +104,7 @@ def oldest_approval_id(session_key: str) -> Optional[str]:
 
 def approval_for_command(runner: Any, session_key: str, command: str) -> Optional[str]:
     """The approval a spoken ``/approve`` or ``/deny`` (the call's phrase aliases) may resolve: the oldest,
-    if the call was asked it or, when that failed, the chat shows it. Denying the only one is always allowed."""
+    if the call was asked it or can only be shown it. Denying the only one is always allowed."""
     asks, request_id = spoken_approvals(runner), oldest_approval_id(session_key)
     if asks.heard(request_id) or asks.shown_only(request_id):
         return request_id
@@ -115,20 +117,22 @@ def spoken_approvals(runner: Any) -> SpokenApprovals:
     return runner.__dict__.setdefault("_spoken_approvals", SpokenApprovals())
 
 
-async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[], bool]) -> bool:
-    """Say *line* in *source*'s call. False when there is no call to say it in, the prompt settled
-    first, or it could not be played. Grok Voice speaks its own notice."""
+async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[], bool]) -> Optional[bool]:
+    """Say *line* in *source*'s call. None when nothing can say it there (no call, spoken lines off, or
+    Grok Voice, which speaks its own notice); False when the prompt settled first or never played whole."""
     for _attempt in range(_MAX_ATTEMPTS):
         guild_id, adapter = runner._voice_ack_guild_for(source), runner._delivery_adapter_for(source)
-        if not still_wanted() or progress_lines_for(adapter, guild_id) is None:
+        if not still_wanted():
             return False
+        if progress_lines_for(adapter, guild_id) is None:
+            return None
         session_for = getattr(adapter, "voice_realtime_session", None)
         if session_for is not None and session_for(guild_id) is not None:
-            return False
+            return None
         if await speak_progress_line(adapter, source, guild_id, line, still_wanted, whole=True):
             return True
         await asyncio.sleep(_RETRY_SECONDS)
-    logger.warning("A prompt could not be spoken in the call; it is only in the chat (chat=%s)", source.chat_id)
+    logger.warning("A prompt could not be spoken in the call yet; it is in the chat (chat=%s)", source.chat_id)
     return False
 
 
