@@ -730,46 +730,108 @@ def _session_consumers(db: Path, paths: list[str], budget: _InventoryBudget, job
     return hits
 
 
+def _hermes_homes(budget: _InventoryBudget) -> list[Path]:
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    homes = {get_default_hermes_root(), get_hermes_home()}
+    profiles = get_default_hermes_root() / "profiles"
+    if _path_present(profiles):
+        homes.update(p for p in _bounded_entries(profiles, budget) if stat.S_ISDIR(p.stat().st_mode))
+    return sorted(homes)
+
+
+def _own_installs(paths: list[str]) -> dict[str, str]:
+    """Install state dir -> the checkout it was built for.
+
+    Both PM's key for the checkout and the checkout PM recorded must agree; an install that
+    fails either test stays an ordinary consumer of every path its metadata names.
+    """
+    from pm.environments import install_key
+    budget = _InventoryBudget()
+    owned = {}
+    for home in _hermes_homes(budget):
+        installs = home / "installs"
+        if installs.is_symlink() or not _path_present(installs):
+            continue
+        for path in paths:
+            install = installs / install_key(Path(path))
+            record = install / "inputs" / ".project-root"
+            if not install.is_symlink() and _path_present(record) and _bounded_text(record, budget).strip() == path:
+                owned[str(install)] = path
+    return owned
+
+
+def _install_users(owned: dict[str, str], checkouts) -> dict[str, list[str]]:
+    """Users of a checkout's own install that the path inventories cannot see: a process running
+    on it from elsewhere, and another registered checkout linked to or launched from it."""
+    from pm.install_state_policy import _held_by_a_process
+    budget = _InventoryBudget()
+    hits = {install: [] for install in owned}
+    for install in owned:
+        if _held_by_a_process(Path(install)):
+            hits[install].append(f"install-in-use:{install}")
+    for checkout in checkouts if owned else ():
+        root = Path(checkout)
+        uses = [str(link.resolve()) for link in (root / ".venv", root / "venv") if link.is_symlink()]
+        uses += [_bounded_text(launcher, budget) for name in ("hermes", "hermes-acp")
+                 if (launcher := root / ".hermes" / "bin" / name).is_file()]
+        for install, owner in owned.items():
+            if checkout != owner and any(install in use for use in uses):
+                hits[install].append(f"install-used-by-checkout:{checkout}")
+    return hits
+
+
+def _consumers(paths: list[str], checkouts) -> dict[str, list[str]]:
+    """Everything using each path. A checkout's own install is not a user of it, but whatever
+    else uses that install is: retiring the checkout orphans the install for PM to collect."""
+    owned = _own_installs(paths)
+    watched = [*paths, *owned]
+    hits = {path: [] for path in paths}
+    for inventory in (_process_consumers(watched), _stored_consumers(watched, owned), _install_users(owned, checkouts)):
+        for location, reasons in inventory.items():
+            hits[owned.get(location, location)].extend(reasons)
+    return hits
+
+
 def _install_metadata(home: Path, budget: _InventoryBudget):
-    """Only PM metadata levels, never dependency payloads or generation/venv contents."""
+    """(install, entry) at PM metadata levels only, never dependency payloads or generation/venv contents."""
     root = home / "installs"
     if root.is_symlink():
-        yield root
+        yield root, root
     elif _path_present(root):
         for install in _bounded_entries(root, budget):
             if install.is_symlink():
-                yield install
+                yield install, install
                 continue
             if not install.is_dir():
                 continue
             for entry in _bounded_entries(install, budget):
                 if entry.is_symlink() or entry.name in {"facts.json", ".project-root", "active.json"}:
-                    yield entry
+                    yield install, entry
                 elif entry.name in {"inputs", "test-environment", "environments"} and entry.is_dir():
                     for metadata in _bounded_entries(entry, budget):
                         if metadata.is_symlink() or metadata.name in {".project-root", "active.json", "facts.json"}:
-                            yield metadata
+                            yield install, metadata
 
 
-def _stored_consumers(paths: list[str]) -> dict[str, list[str]]:
-    """Bounded authoritative session/delegate bindings and install/launcher metadata."""
-    from hermes_constants import get_default_hermes_root, get_hermes_home
+def _stored_consumers(paths: list[str], owned: dict[str, str]) -> dict[str, list[str]]:
+    """Bounded authoritative session/delegate bindings and install/launcher metadata.
+
+    *owned* (``_own_installs``): an install's own metadata uses neither itself nor its checkout.
+    """
     # Load the job predicates before the deadline starts: it bounds store reads, not cold imports.
     import cron.jobs
     budget = _InventoryBudget()
-    homes = {get_default_hermes_root(), get_hermes_home()}
-    profiles = get_default_hermes_root() / "profiles"
-    if _path_present(profiles):
-        homes.update(p for p in _bounded_entries(profiles, budget) if stat.S_ISDIR(p.stat().st_mode))
     hits = {path: [] for path in paths}
 
-    def reference(value, label):
+    def reference(value, label, exempt=()):
         text = json.dumps(value, ensure_ascii=False, default=str)
         for path in paths:
+            if path in exempt:
+                continue
             if path in text or json.dumps(path, ensure_ascii=False)[1:-1] in text:
                 hits[path].append(label)
 
-    for home in sorted(homes):
+    for home in _hermes_homes(budget):
         jobs_file = home / "cron" / "jobs.json"
         jobs = []
         if _path_present(jobs_file):
@@ -785,9 +847,10 @@ def _stored_consumers(paths: list[str]) -> dict[str, list[str]]:
         if _path_present(db):
             for path, reasons in _session_consumers(db, paths, budget, jobs).items():
                 hits[path].extend(reasons)
-        for entry in _install_metadata(home, budget):
+        for install, entry in _install_metadata(home, budget):
             value = str(entry.resolve(strict=True)) if entry.is_symlink() else _bounded_text(entry, budget)
-            reference(value, f"install-or-job-reference:{entry}")
+            own = (str(install), owned[str(install)]) if str(install) in owned else ()
+            reference(value, f"install-or-job-reference:{entry}", exempt=own)
     locations = [sys.executable, str(Path(__file__).resolve()), *[p for p in sys.path if os.path.isabs(p)]]
     reference(locations, "running-install-reference")
     for candidate in locate_command("hermes").present:
@@ -836,9 +899,7 @@ def reconcile_report(scope: ReconcileScope) -> dict:
         errors.append(f"board-inventory (bounded read; inspect schema/size or narrow scope):{exc}")
     consumers = {path: [] for path in paths}
     try:
-        for inventory in (_process_consumers(sorted(paths)), _stored_consumers(sorted(paths))):
-            for path, why in inventory.items():
-                consumers[path].extend(why)
+        consumers = _consumers(sorted(paths), registrations)
     except (OSError, ValueError, ImportError, sqlite3.Error) as exc:
         errors.append(f"consumer-inventory (bounded read; inspect schema/size or narrow scope):{exc}")
     targets = []
@@ -1120,8 +1181,8 @@ def _verify_board_and_consumers(scope: ReconcileScope, report: dict, record: Che
         raise ValueError("Board discovery or ownership changed since report")
     reasons = _board_reasons(record, boards)
     paths = [record.path, *([custody] if custody else [])]
-    for inventory in (_process_consumers(paths), _stored_consumers(paths)):
-        reasons.extend(reason for values in inventory.values() for reason in values)
+    for values in _consumers(paths, registered_checkouts(scope.repo)).values():
+        reasons.extend(values)
     if reasons:
         raise ValueError("Consumer gate: " + "; ".join(sorted(set(reasons))))
 
