@@ -96,6 +96,8 @@ def _plugin_session_info(agent: Any) -> dict[str, Any]:
     info = {k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")}
     info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd,
                 conversation_id=conversation_id(agent),
+                chat_id=str(getattr(agent, "_chat_id", None) or ""),
+                parent_chat_id=str(getattr(agent, "_parent_chat_id", None) or ""),
                 skip_context_files=bool(getattr(agent, "skip_context_files", False)))
     # The creating client's self-declared label ("" when none): plugin data only, never prompt text.
     from hermes_cli.plugin_session import session_client

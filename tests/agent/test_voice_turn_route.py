@@ -256,6 +256,7 @@ def test_pre_llm_call_reads_live_voice_per_turn_and_sees_its_own_earlier_note(tm
             return []
         told = any("CALL-NOTE" in str(m.get("api_content")) for m in kwargs["conversation_history"])
         seen.append((kwargs["live_voice"], told))
+        assert (kwargs["chat_id"], kwargs["parent_chat_id"]) == ("", "")
         return [{"context": "CALL-NOTE"}] if kwargs["live_voice"] and not told else []
 
     monkeypatch.setattr(plugins, "invoke_hook", hook)
