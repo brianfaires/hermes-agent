@@ -8,12 +8,13 @@ failed to spawn Python child process``. These tests pin both defense layers:
   delete the running interpreter/venv/base — even under yolo;
 * the file-safety write classifier must deny writes/deletes to them.
 
-The ``_protected_snapshot`` cache is keyed on (executable, prefix), so tests
-swap ``sys`` attributes and let the cache key change with them.
+The ``_protected_snapshot`` cache is keyed on its inputs, so tests swap ``sys``
+attributes and let the cache key change with them.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -381,3 +382,84 @@ def test_a_bare_assignment_keeps_the_or_that_follows_it(fake_runtime, tmp_path, 
         for tail in (" ; rm -rf ../hermes-agent/venv", " && rm -rf ../hermes-agent/venv", "\nrm -rf ../hermes-agent/venv"):
             command = f"{assign} || cd ..{tail}"
             assert rsp.command_deletes_runtime(command) is not None, command
+
+
+# --- the dependency environment PM attaches through sys.path ------------------
+#
+# The gateway and Kanban workers run the store Python with the dependency
+# environment's site-packages on ``sys.path``: ``sys.prefix`` is the base Python,
+# so the folder holding every installed package used to be writable.
+
+
+def _package_env(venv: Path) -> Path:
+    """A venv holding one installed package; returns that package's file."""
+    lib = venv / "Lib" if sys.platform == "win32" else venv / "lib" / "python3.14"
+    package = lib / "site-packages" / "pkg" / "__init__.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("VALUE = 1\n", encoding="utf-8")
+    (venv / "pyvenv.cfg").write_text("home = /nonexistent\nversion = 3.14.9\n", encoding="utf-8")
+    return package
+
+
+@pytest.fixture
+def attached_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The store Python (no pyvenv.cfg) importing from a separate package environment."""
+    base = tmp_path / "tools" / "python"
+    (base / "bin").mkdir(parents=True)
+    exe = base / "bin" / "python3"
+    exe.write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.setattr(sys, "_base_executable", str(exe), raising=False)
+    monkeypatch.setattr(sys, "prefix", str(base))
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    venv = tmp_path / "installs" / "abc" / "environments" / "gen1" / "venv"
+    package = _package_env(venv)
+    monkeypatch.syspath_prepend(str(package.parent.parent))
+    rsp._protected_snapshot.cache_clear()
+    yield {"venv": venv, "package": package}
+    rsp._protected_snapshot.cache_clear()
+
+
+def _file_tool_results(package: Path) -> list[dict]:
+    """Create, edit and delete under *package*'s folder with the real file tools, in that order."""
+    from tools.builtin.files.tool import patch_tool, write_file_tool
+
+    return [json.loads(raw) for raw in (
+        write_file_tool(str(package.parent / "new.py"), "x = 1\n", task_id="attached"),
+        patch_tool(path=str(package), old_string="VALUE = 1", new_string="VALUE = 2", task_id="attached"),
+        patch_tool(patch=f"*** Begin Patch\n*** Delete File: {package}\n*** End Patch\n", task_id="attached"),
+    )]
+
+
+def test_file_tools_refuse_changes_to_the_attached_package_environment(attached_runtime):
+    package = attached_runtime["package"]
+    for result in _file_tool_results(package):
+        assert "denied" in (result.get("error") or "").lower(), result
+    assert package.read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert not (package.parent / "new.py").exists()
+
+
+def test_approval_floor_blocks_deleting_the_attached_package_environment(attached_runtime, monkeypatch):
+    from approval import gate as approval
+
+    monkeypatch.setattr(approval, "_yolo_active", lambda: True)
+    venv, package = attached_runtime["venv"], attached_runtime["package"]
+    for command in (f'rm "{package}"', f'rm -rf "{venv}"', f'cd "{venv.parent}" && rm -rf venv'):
+        assert (approval._floor_block(command) or {}).get("approved") is False, command
+
+
+def test_a_package_environment_this_process_does_not_import_from_stays_writable(attached_runtime, tmp_path):
+    package = _package_env(tmp_path / "project" / ".venv")
+    for result in _file_tool_results(package):
+        assert not result.get("error"), result
+    assert not package.exists()
+    assert (package.parent / "new.py").exists()
+
+
+def test_protection_follows_a_switch_to_another_package_environment(attached_runtime, monkeypatch):
+    environments = attached_runtime["venv"].parent.parent
+    package = _package_env(environments / "gen2" / "venv")
+    assert rsp.is_protected_path(str(package)) is None
+    monkeypatch.syspath_prepend(str(package.parent.parent))
+    assert rsp.is_protected_path(str(package)) is not None
