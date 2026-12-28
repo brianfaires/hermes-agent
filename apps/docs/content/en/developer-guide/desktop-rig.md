@@ -101,7 +101,9 @@ site-packages `PYTHONPATH` refuses to start without a committed env for the fake
 comes from `<tree>/.hermes/bin/hermes --version` run with the app's `HERMES_HOME`. That launcher
 finds its env through `<HERMES_HOME>/installs/<key>`, which a fake home lacks, so the row would
 read "Version unavailable". The rig links the fake home's `installs/<key>` to the tree's own
-record so legs show their real version.
+record so legs show their real version, but only for a ref the rig checked out. A leg given as a
+directory keeps "Version unavailable": it can be the live checkout, and a sync in the fake home
+would rebuild the environment that install runs on.
 
 ## Teardown guarantees
 

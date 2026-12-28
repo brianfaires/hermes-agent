@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from pm.environments import install_key, installs_root
+from scripts.desktop_rig import paths
 
 
 def model_config(provider_port: int) -> str:
@@ -76,9 +77,12 @@ def link_install_record(hermes_home: Path, tree: Path) -> None:
     Desktop's "Desktop app" row runs ``<tree>/.hermes/bin/hermes --version`` with the app's
     HERMES_HOME, and the launcher looks up ``<HERMES_HOME>/installs/<key>`` for the committed
     env; a fake home has none, so the launcher exits ("no dependency environment is committed")
-    and the row reads "Version unavailable". The record is the tree's own (the rig activated it),
-    never another checkout's.
+    and the row reads "Version unavailable". Only a tree the rig checked out is linked: a sync in
+    the fake home, whose plugin set differs, rebuilds and reselects the env of the record it links,
+    and a leg given as a directory can be the live checkout.
     """
+    if tree.parent != paths.trees_root():
+        return
     key = install_key(tree)
     record = installs_root() / key
     if record.is_dir():

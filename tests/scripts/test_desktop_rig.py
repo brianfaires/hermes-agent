@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts.desktop_rig import paths, procs, rig, trees
+from pm.environments import install_key, installs_root
+from scripts.desktop_rig import paths, procs, rig, seed, trees
 from tests.waiting import wait_until
 
 # A run's root that starts a grandchild in a NEW session, the way an Electron leg starts its
@@ -57,6 +58,16 @@ def test_a_run_owns_its_tree_and_slots_until_down(tmp_path: Path):
         bystander.kill()
         bystander.wait()
         trees.git("worktree", "remove", "--force", str(slot))
+
+
+def test_a_fake_home_links_only_the_record_of_a_tree_the_rig_checked_out(tmp_path: Path):
+    """A leg given as a directory can be the live checkout, whose record a fake home must not reach."""
+    slot, given = paths.trees_root() / "leg-head", tmp_path / "checkout"
+    for tree in (slot, given):
+        (installs_root() / install_key(tree)).mkdir(parents=True)
+        seed.link_install_record(tmp_path / "fake", tree)
+
+    assert [path.name for path in (tmp_path / "fake" / "installs").iterdir()] == [install_key(slot)]
 
 
 def test_allocated_ports_are_bindable_and_never_busy_or_taken(monkeypatch):

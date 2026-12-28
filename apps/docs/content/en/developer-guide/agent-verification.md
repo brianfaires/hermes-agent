@@ -68,10 +68,12 @@ To test hermes-extensions code, run its tests through this checkout's runner:
 
 **Throwaway homes.** Any other command that needs its own `HERMES_HOME` (a proof, a probe, a
 script exercising setup or a CLI) runs under `scripts/temp-home -- <command>`. It creates the home
-in the temp dir, points `HERMES_RUNTIME_DIR` at the developer data home's tool store (the one
+in the temp dir (in `/var/tmp` when the temp dir is inside `~/.hermes`, where Hermes would use the
+live `installs/` record), points `HERMES_RUNTIME_DIR` at the developer data home's tool store (the one
 `.venv` was built from above) and removes the home when the command exits, fails or is stopped. A
 hand-made `mktemp -d` home provisions its own ~1.5 GB tool store on first bootstrap and stays
-behind whenever its cleanup is skipped.
+behind whenever its cleanup is skipped. Never link `installs/` or a record in it into a throwaway
+home: a sync there rebuilds and reselects the environment of the install it links to.
 
 ## 5. Isolated runtime smoke: not defined yet
 
