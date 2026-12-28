@@ -17,6 +17,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
+from pm.filesystem import unlock_environments
 
 
 def _kanban_config() -> dict:
@@ -324,6 +325,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 continue
             if kbw._defer_shared_workspace_cleanup(conn, row["id"], path):
                 continue
+            unlock_environments(path)
             shutil.rmtree(path, ignore_errors=True)
             if not path.exists():
                 removed_ws += 1

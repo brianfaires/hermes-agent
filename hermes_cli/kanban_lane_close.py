@@ -40,6 +40,8 @@ import sys
 import uuid
 from pathlib import Path
 
+from pm.filesystem import unlock_environments
+
 logger = logging.getLogger(__name__)
 
 _TASK_ID = re.compile(r"t_[0-9a-f]{6,32}")
@@ -213,6 +215,7 @@ def remove_lane_scratch(scratch: Path, task_id: str, audit: logging.Logger = log
             continue
         if entry.is_dir() and not entry.is_symlink():
             repos |= _linked_worktree_repos(entry)
+            unlock_environments(entry)
             shutil.rmtree(entry, ignore_errors=True)
         else:
             with contextlib.suppress(OSError):

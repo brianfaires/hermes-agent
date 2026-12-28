@@ -17,6 +17,7 @@ from pathlib import Path
 
 from hermes_constants import get_hermes_home
 from pm.environments import install_key, installs_root
+from pm.filesystem import unlock_tree
 from scripts.desktop_rig import paths, procs, seed, trees
 from utils.files import atomic_json_write
 
@@ -335,7 +336,9 @@ def _gc(days: float) -> dict:
         try:
             with trees.claim(tree.name):  # an `up` still preparing this slot holds it
                 # The tree's PM install record (its env) is keyed by the tree path: it goes with it.
-                shutil.rmtree(installs_root() / install_key(tree), ignore_errors=True)
+                state = installs_root() / install_key(tree)
+                unlock_tree(state)
+                shutil.rmtree(state, ignore_errors=True)
                 if tree.exists():  # a tree deleted by hand leaves only its stamp behind
                     trees.git("worktree", "remove", "--force", str(tree))
                 stamp.unlink()

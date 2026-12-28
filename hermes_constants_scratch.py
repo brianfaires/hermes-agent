@@ -22,6 +22,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import hermes_constants_scratch_stuck as stuck
+from pm.filesystem import unlock_environments
 
 logger = logging.getLogger(__name__)
 
@@ -533,6 +534,7 @@ def _prune_idle_entries(
         denied: list[str] = []
         try:
             if entry.is_dir() and not entry.is_symlink():
+                unlock_environments(entry)
                 denied = stuck.rmtree_collecting_permission_errors(entry)
             else:
                 entry.unlink()

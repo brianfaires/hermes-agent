@@ -22,6 +22,7 @@ import { readDesktopLaunchConfig } from '../../../electron/renderer-heap-flags.t
 import { hasNvidiaProprietaryDriver, wslgLaunchArgs } from '../../../electron/wslg-launch.ts'
 
 import { CDP, requireDriver, sleep } from './cdp.mjs'
+import { removeHome } from './remove-home.mjs'
 import { seedConfigFrom } from './seed-home.mjs'
 
 const require = createRequire(import.meta.url)
@@ -149,9 +150,6 @@ function selectLaunchArgs(args, env) {
 
   return wslgLaunchArgs(args, env, process.platform, electronFlags, hasNvidiaProprietaryDriver()) ?? args
 }
-
-// Retries EBUSY/EPERM while a just-killed process still holds the home's files.
-const REMOVE_HOME = { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }
 
 // A run of the unpackaged electron.exe leaves a Start Menu Electron.lnk (target
 // electron.exe, no arguments) that opens a stock Electron window, not Hermes.
@@ -343,7 +341,7 @@ export async function startIsolatedInstance({
     for (const dir of tempDirs) {
       if (dir === home && preserveHome) continue
       try {
-        rmSync(dir, REMOVE_HOME)
+        removeHome(dir)
       } catch {
         // best-effort
       }
@@ -527,7 +525,7 @@ export async function coldStartSamples({ runs = 3, port = 9222, devPort = 5174, 
       for (const dir of [home, userDataDir]) {
         if (dir === home && preserveHome) continue
         try {
-          rmSync(dir, REMOVE_HOME)
+          removeHome(dir)
         } catch {
           // best-effort
         }

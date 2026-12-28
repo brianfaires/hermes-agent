@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from pm.filesystem import unlock_tree
 from pm.plugin_inputs import Members
 from tests.pm._fixtures import (
     _run,
@@ -762,6 +763,7 @@ def test_real_sync_retains_selection_until_commit(locked_project, tmp_path, monk
         assert selected_venv(source) == old
         assert paths.runtime_facts_path().read_bytes() == facts
     elif failure == "missing-cfg":
+        unlock_tree(old)
         (old / "pyvenv.cfg").unlink()
         engine.sync_venv(["chosen"], plugins=Members([]), explicit=True)
         assert selected_venv(source) != old

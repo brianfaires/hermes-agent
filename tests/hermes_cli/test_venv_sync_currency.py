@@ -10,6 +10,7 @@ import hermes_yaml as yaml
 from hermes_cli import venv_sync
 from pm.environments import install_state_dir, selected_venv
 from pm import paths
+from pm.filesystem import unlock_tree
 from pm.lock import Lockfile
 from pm.packages import Venv
 from tests.pm.test_plugin_survival_contract import admission_env
@@ -85,6 +86,7 @@ def test_check_uses_real_pm_selection_and_keeps_invalid_evidence(admission_env, 
     pins.set_pin('python', '1.0', {'any': {'url': 'https://example.invalid/python', 'sha256': 'a' * 64}})
     pins.save()
 
+    unlock_tree(selected)
     marker = selected / 'pyvenv.cfg'
     marker_bytes = marker.read_bytes()
     marker.unlink()
@@ -135,6 +137,7 @@ def test_own_tree_sync_reuses_pm_without_writing_an_extra_stamp(admission_env, m
     result = subprocess.run([str(python), '-I', '-c', 'import sys; print(sys.prefix)'],
                             cwd=home, capture_output=True, text=True, check=True, timeout=30)
     assert Path(result.stdout.strip()).resolve() == environment.resolve()
+    unlock_tree(environment)
     marker = environment / 'pyvenv.cfg'
     marker_bytes = marker.read_bytes()
     marker.unlink()

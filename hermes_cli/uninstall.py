@@ -1014,7 +1014,7 @@ def _remove_step(label: str, remove, success_fmt: str, none_msg: str) -> None:
 
 
 def _rmtree(path: Path) -> None:
-    """``shutil.rmtree`` that also clears Windows read-only bits.
+    """``shutil.rmtree`` that also clears Windows read-only bits and unlocks built environments.
 
     Git stores objects read-only, and the Windows installer puts the checkout
     inside HERMES_HOME, so a plain rmtree of the home fails there with WinError 5.
@@ -1023,6 +1023,8 @@ def _rmtree(path: Path) -> None:
         from hermes_cli.fs_utils import rmtree_force
         rmtree_force(path)
     else:
+        from pm.filesystem import unlock_tree
+        unlock_tree(path)
         shutil.rmtree(path)
 
 

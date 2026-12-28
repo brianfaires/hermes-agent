@@ -32,6 +32,7 @@ from pm.filesystem import (
     long_root,
     moved_lock,
     read_bytes_or_none as _bytes,
+    unlock_tree,
 )
 
 LOG = logging.getLogger(__name__)
@@ -367,6 +368,7 @@ def collect_generations(
                     continue
                 removed.append(generation)
             elif time.time() - marker.stat().st_mtime >= min_age_seconds:
+                unlock_tree(generation)
                 shutil.rmtree(long_root(generation))
                 removed.append(generation)
         collect_lease_dirs(root / "leases" / "environments", generations)
@@ -382,6 +384,7 @@ def _remove_interrupted_build(generation: Path) -> None:
     leaving an unmarked tree that no collection visits.
     """
     markers = (generation / INCOMPLETE_GENERATION_MARKER, generation / ".lease-managed")
+    unlock_tree(generation)  # killed between the lock and the finished mark
     for entry in generation.iterdir():
         if entry in markers:
             continue

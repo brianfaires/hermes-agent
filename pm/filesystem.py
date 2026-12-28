@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager, suppress
 import errno
 import hashlib
+import logging
 import ntpath
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 
+LOG = logging.getLogger(__name__)
 _LOCK_POLL_SECONDS = 0.05
 
 
@@ -500,6 +502,54 @@ def retry_held(operation):
             if delay is None or error.errno not in _HELD_ERRNOS:
                 raise
             time.sleep(delay)
+
+
+def _folders(root: Path):
+    """*root* and every folder under it, never through a link: a link's target is not the tree's."""
+    if root.is_symlink() or not root.is_dir():
+        return
+    for folder, children, _files in os.walk(root):
+        children[:] = [name for name in children if not os.path.islink(os.path.join(folder, name))]
+        yield folder
+
+
+def lock_tree(root: Path) -> None:
+    """Take write permission off every folder of *root*, so nothing is added, replaced or removed.
+
+    Folders only: package files are hard links into uv's cache and other environments, which a file
+    mode would change too. It stops accidents, not the owner, who can unlock it. Windows folders
+    have no such permission. A filesystem that refuses modes leaves the tree as usable as before.
+    """
+    if os.name == "nt":
+        return
+    try:
+        for folder in _folders(root):
+            os.chmod(folder, stat.S_IMODE(os.stat(folder).st_mode) & ~0o222)
+    except OSError as error:
+        LOG.warning("%s stays writable: %s", root, error)
+
+
+def unlock_tree(root: Path) -> None:
+    """Undo ``lock_tree`` for the owner. Call it before removing a tree that may hold a locked one:
+    rmtree cannot empty a read-only folder. One that cannot be unlocked is left for rmtree to report."""
+    if os.name == "nt":
+        return
+    for folder in _folders(root):
+        with suppress(OSError):
+            mode = stat.S_IMODE(os.stat(folder).st_mode)
+            if not mode & stat.S_IWUSR:
+                os.chmod(folder, mode | stat.S_IWUSR)
+
+
+def unlock_environments(root: Path) -> None:
+    """``unlock_tree`` for each environment Hermes locked anywhere under *root*: a throwaway home
+    about to be removed holds some. Any other read-only folder keeps its mode."""
+    if os.name == "nt" or root.is_symlink():
+        return
+    for folder, children, files in os.walk(root):
+        if ".lease-managed" in files:
+            unlock_tree(Path(folder) / "venv")
+            children.clear()
 
 
 def remove_tree(path: Path) -> None:

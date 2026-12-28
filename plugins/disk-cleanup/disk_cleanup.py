@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+from pm import unlock_environments
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +244,7 @@ def _delete_item(item: dict) -> Optional[str]:
         if p.is_file():
             p.unlink()
         elif p.is_dir():
+            unlock_environments(p)
             shutil.rmtree(p)
     except OSError as e:
         _log(f"ERROR deleting {p}: {e}")

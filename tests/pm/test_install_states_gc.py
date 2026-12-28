@@ -77,8 +77,9 @@ def test_held_orphan_is_kept(tmp_path):
 def test_partly_removed_orphan_keeps_its_record_until_retried(tmp_path):
     installs = tmp_path / "installs"
     state = _state(installs, "aaaa", tmp_path / "gone")
-    stuck = state / "environments" / "gen" / "venv"
-    (stuck / "pyvenv.cfg").write_text("", encoding="utf-8")
+    stuck = state / "stuck"  # outside environments/, whose folders the collector unlocks itself
+    stuck.mkdir()
+    (stuck / "file").write_text("", encoding="utf-8")
     stuck.chmod(0o500)  # its entries cannot be unlinked: the removal stops part-way
     try:
         assert collect_orphan_install_states(installs) == []

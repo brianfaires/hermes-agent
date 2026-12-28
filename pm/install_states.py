@@ -36,7 +36,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from pm.filesystem import long_root
+from pm.filesystem import long_root, unlock_tree
 from pm.install_state_policy import (
     _checkout_roots, _held_by_a_process, _missing, _store_setting, _trash, _trash_command, _trash_enabled,
 )
@@ -181,6 +181,7 @@ def _collect(candidates: list[Path], still_eligible: Callable[[Path], bool], *, 
             if not locked or not still_eligible(state) or _leased(state) or _held_by_a_process(state):
                 logger.debug("install state %s is held or back in use; skipped", state.name)
                 continue
+            unlock_tree(state / "environments")  # the trash too: emptying it must be able to delete them
             trashed = command is not None and _trash(state, command)
             emptied = command is None and _remove_contents(state)
             if emptied:  # still under the lock: only the record is left, so it goes last

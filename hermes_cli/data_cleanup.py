@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import stat
 
-from pm.filesystem import is_junction
+from pm.filesystem import is_junction, unlock_environments
 
 
 @dataclass(frozen=True)
@@ -217,6 +217,7 @@ def remove_data(plan: DataRemovalPlan) -> tuple[list[Path], list[tuple[Path, str
             elif is_junction(path):
                 path.rmdir()
             else:
+                unlock_environments(path)
                 shutil.rmtree(path)
             removed.append(path)
         except FileNotFoundError:

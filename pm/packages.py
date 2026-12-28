@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from pm.elf import ElfError, runpath, set_runpath
-from pm.filesystem import long_root, native, remove_tree, retry_held
+from pm.filesystem import long_root, native, remove_tree, retry_held, unlock_tree
 from pm.package import (
     DebPackage,
     InstallError,
@@ -953,7 +953,7 @@ class Venv(StatePackage):
         is left out (the caller reports it) instead of refusing the whole graph.
         """
         import uuid
-        from pm.environments import install_state_dir, mark_generation, runtime_facts_path
+        from pm.environments import install_state_dir, mark_generation, runtime_facts_path, venv_command
         from pm.environment import managed_environment  # noqa: TID251
         from pm.lock import Facts
         from pm.native_build import source_build_environment
@@ -1001,12 +1001,12 @@ class Venv(StatePackage):
                 shutil.copyfile(project / "uv.lock", resolved_lock.with_name(CORE_LOCK_RECORD))
             environment.check(resolved_lock)
             if repair:
-                from pm.environments import venv_command
                 from pm.recovery import validate_environment
                 validate_environment(venv_command(project, candidate, ("-I",)),
                                      env=dict(environment.env), cwd=resolved_lock.parent)
             mark_generation(generation, complete=True)
         except BaseException:
+            unlock_tree(generation)
             shutil.rmtree(long_root(generation), ignore_errors=True)
             raise
         return {"environment": candidate, "resolved_lock": resolved_lock}
