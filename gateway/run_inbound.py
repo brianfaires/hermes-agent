@@ -40,6 +40,7 @@ from gateway.run_inbound_unauthorized import (
 )
 from gateway.session import SessionSource, build_session_context, label_shared_sender
 from gateway.turn_lease import TurnLeaseTimeoutError
+from gateway.voice_approval import speech_holds_for_approval
 from hermes_cli.observability.shared_metrics_busy import (
     note_busy_admitting, note_busy_outcome, settle_busy_arrival, stamp_busy_arrival)
 from typing import Any, Dict, List, Optional, Tuple
@@ -887,6 +888,8 @@ class GatewayInboundMixin(
             _demote = "because the running agent has active subagents (#30170)"
         elif await self._session_has_compression_in_flight(_quick_key):
             _demote = "because context compression is in flight (#56391)"
+        elif speech_holds_for_approval(event, _quick_key):
+            _demote = "because a tool approval is waiting for a spoken answer"
         else:
             await self._hm_busy_interrupt(event, source, running_agent, _quick_key)
             return None
@@ -1847,7 +1850,9 @@ class GatewayInboundMixin(
         if typed := getattr(event, "_telegram_replied_voice_typed_text", None):  # adapter-private
             return typed
         if not self._pending_event_audio_paths(event):
-            return (event.text or "").strip()
+            text = (event.text or "").strip()
+            # Said in a call: the transcript's full stop is not part of the choice ("Blue.").
+            return text.rstrip(".! ") if event.message_type == MessageType.VOICE else text
         _, successful_transcripts = await self._transcribe_pending_audio_event_once(event, "")
         return "\n\n".join(t.strip() for t in successful_transcripts if t.strip())
 

@@ -226,3 +226,48 @@ def test_with_streamed_speech_off_the_call_keeps_the_whole_reply_path():
     adapter, _receiver, _mixer = call()
     assert adapter.supports_streaming_tts(str(CHAT), AudioFormat())
     assert not adapter.supports_streaming_tts("999", AudioFormat())  # a chat with no call
+
+
+@pytest.mark.asyncio
+async def test_an_approval_is_asked_aloud_while_the_streamed_reply_is_still_open(monkeypatch, tmp_path):
+    """The turn wrote commentary, then its tool blocked on an approval: the request plays after the
+    commentary, never over it, though the reply's stream has not finished."""
+    import json
+    from gateway import voice_approval
+    adapter, receiver, mixer = _heard_call()
+    adapter.voice_progress_lines._voice_mixer = adapter._mixer_module
+    turn = scripted_turn(monkeypatch, adapter, seconds=0.5)
+    line = tmp_path / "0.3"
+    synthesized = []
+
+    def tts(*, text, output_path=None):
+        synthesized.append(text)
+        line.write_bytes(b"ID3")
+        return json.dumps({"success": True, "file_path": str(line)})
+
+    monkeypatch.setattr("gateway.platforms.base.build_auto_tts_output_path", lambda _platform: str(line))
+    monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", tts)
+    monkeypatch.setattr("tools.tts_tool.check_tts_requirements", lambda: True)
+    monkeypatch.setattr(MODULE, "decode_to_pcm", lambda _path: b"\x01" + b"\x00" * 57599)
+    runner = SimpleNamespace(_voice_ack_guild_for=lambda _s: GID, _delivery_adapter_for=lambda _s: adapter)
+
+    turn.delta(COMMENTARY + " ")
+    turn.interim(COMMENTARY, already_streamed=True)
+    turn.delta(None)
+    await async_wait_until(lambda: mixer.speech_active, what="commentary playing")
+    assert adapter.voice_streamed_speech.writing(GID)
+    asked = await asyncio.wait_for(
+        voice_approval._speak(runner, turn.ctx.source, "I need your approval.", lambda: True), 20)
+    assert asked and synthesized == ["I need your approval."]
+    commentary, request = mixer.children
+    assert request.start >= commentary.start + commentary.queued - 0.05
+
+    # Talked over before its end: not heard, so it is asked again until it is.
+    asking = asyncio.ensure_future(voice_approval._speak(runner, turn.ctx.source, "Second request.", lambda: True))
+    monkeypatch.setattr(MODULE, "decode_to_pcm", lambda _path: b"\x01" + b"\x00" * (192000 * 3 - 1))
+    await async_wait_until(lambda: len(mixer.children) == 3 and mixer.speech_active, what="second request playing")
+    monkeypatch.setattr(MODULE, "decode_to_pcm", lambda _path: b"\x01" + b"\x00" * 57599)
+    await talk(receiver, 1.0)
+    assert await asyncio.wait_for(asking, 20)
+    assert len(mixer.children) == 4 and mixer.children[2].detached
+    await turn.finish()

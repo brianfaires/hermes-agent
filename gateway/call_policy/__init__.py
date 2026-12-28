@@ -18,6 +18,7 @@ Modules:
 - ``trace``: the per-call timing and spend record (one log line per spoken turn, one per call).
 - ``trace_wiring``: the gateway's side of a call's trace: made at join, handed to the adapter, fed
   the gateway's own marks, closed with the session cost at leave.
+- ``spoken_approvals``: how a tool approval is asked aloud and what speech answers it.
 - ``split_requests``: a request said in two breaths runs as one (:class:`SplitRequests`).
 - ``echo``: the bot's own voice heard back through open speakers: what it said lately
   (:class:`SpokenEcho`) and the gateway's hand-off of each line it will say (``note_spoken``).

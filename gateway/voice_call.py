@@ -23,6 +23,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource, parse_session_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.slash_commands_status import history_unreadable
+from gateway.voice_approval import prompt_waits_for_speech
 
 logger = logging.getLogger("gateway.run")  # log-record parity with the origin module
 
@@ -287,8 +288,11 @@ class GatewayVoiceCallMixin:
         turn is still running and its reply has not started playing, so a request said in two
         breaths restarts as one turn instead of the second half answering alone. Only under
         ``busy_input_mode: interrupt``, where the new utterance interrupts the running turn; queue
-        and steer keep the fragment as it is."""
+        and steer keep the fragment as it is. An utterance said while a prompt waits answers that
+        prompt, so it stands alone."""
         session_key = self._session_key_for_source(source)
+        if prompt_waits_for_speech(session_key):
+            return transcript
         unanswered = (self._effective_busy_input_mode(source) == "interrupt"
                       and self._is_session_running(session_key))
         text = self._split_voice_requests().text_for((session_key, source.user_id), transcript,

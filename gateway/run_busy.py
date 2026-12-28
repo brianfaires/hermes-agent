@@ -22,6 +22,7 @@ from approval.slash_confirm import approval_input_words  # catalog plugins impor
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.voice_approval import said_in_call, speech_holds_for_approval, spoken_approval_answer
 from gateway.voice_call import play_voice_event_ack
 from gateway.session import SessionSource
 from gateway.session_identity import receiving_bridge_home
@@ -928,7 +929,8 @@ class GatewayBusySessionMixin:
             # the draining-case send above).
             if event.allow_gateway_control and has_blocking_approval(session_key):
                 _raw_text = (event.text or "").strip().lower()
-                _match = self._plaintext_approval_words().get(_raw_text)
+                _match = (spoken_approval_answer(self, event, session_key) if said_in_call(event)
+                          else self._plaintext_approval_words().get(_raw_text))
                 if _match is not None:
                     _verb, _normalized_args = _match
                     _approval_handler = (
@@ -941,7 +943,7 @@ class GatewayBusySessionMixin:
                     _reply = await _approval_handler(event)
                     logger.info(
                         "Approval response via plain text: session=%s verb=%s args=%r",
-                        session_key, _verb, _normalized_args,
+                        session_key, _verb, _normalized_args if _verb == "approve" else "",
                     )
                     _adapter = self._delivery_adapter_for(event.source)
                     if _adapter and _reply:
@@ -974,6 +976,8 @@ class GatewayBusySessionMixin:
         )
         if demoted_for_compression:
             effective_mode = self._demote_interrupt(session_key, "context compression is in flight (#56391)")
+        if effective_mode == "interrupt" and speech_holds_for_approval(event, session_key):
+            effective_mode = self._demote_interrupt(session_key, "a tool approval is waiting for a spoken answer")
         steered = redirected = False
         agent_live = running_agent is not None and running_agent is not _AGENT_PENDING_SENTINEL
         plain_text = (

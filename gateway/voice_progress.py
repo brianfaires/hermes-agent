@@ -89,11 +89,11 @@ def progress_line(adapter: Any, text: str) -> Optional[str]:
 
 async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: str,
                               still_current: Callable[[], bool],
-                              turn_working: Optional[Callable[[], bool]] = None) -> bool:
+                              turn_working: Optional[Callable[[], bool]] = None, *, whole: bool = False) -> bool:
     """Synthesize ``line`` in ``source``'s profile secret scope (#145151) and play it in its turn.
     ``still_current`` turns false when the turn is interrupted or superseded; ``turn_working`` when
     the agent has its answer (a line not yet started is then dropped). Never raises; True when it
-    played."""
+    played (``whole``: to its end, not cut off)."""
     lines = adapter.voice_progress_lines
     speaker = getattr(source, "user_id", None)
     ticket = lines.reserve(guild_id)  # before any await: keeps the written order
@@ -125,7 +125,7 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
         if spoken and ticket.started_at is not None:
             logger.info("[%s] Voice progress line started %.1fs after it was written (%d chars)",
                         adapter.name, ticket.started_at - written, len(line))
-        return bool(spoken)
+        return bool(spoken) and not (whole and ticket.cut_reason is not None)
     except Exception:
         logger.warning("[%s] Voice progress line failed", adapter.name, exc_info=True)
         return False

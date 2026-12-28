@@ -253,7 +253,9 @@ async def test_spoken_answer_with_one_pending_resolves_it(approvals, command, ha
     runner = _runner()
     (only,) = approvals(runner, "rm -rf build")
 
-    await getattr(runner, handler)(_event(command, MessageType.VOICE))
+    event = _event(command, MessageType.VOICE)
+    event.spoken_approval_id = only.data["request_id"]  # stamped by the call when it was said
+    await getattr(runner, handler)(event)
 
     assert only.event.is_set() and only.result == result
 

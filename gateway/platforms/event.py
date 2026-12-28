@@ -158,6 +158,8 @@ class MessageEvent:
     # stays in the voice channel, so the bound text channel shows no typing indicator for it.
     voice_consult: bool = False
     voice_text_mirror: bool = False  # consult reply also posts to the bound text channel
+    # Call speech only: the approval this utterance was checked against, the one it may resolve.
+    spoken_approval_id: Optional[str] = None
     # The voice model spoke the reply (its own summary): adapters neither read it aloud again
     # (classic auto-TTS would talk over that summary) nor post it unless mirrored.
     voice_reply_consumed: bool = False
