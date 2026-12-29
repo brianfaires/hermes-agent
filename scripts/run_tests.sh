@@ -220,11 +220,35 @@ _store_has_pins() {
   python="$(HERMES_RUNTIME_DIR="$1" hermes_bootstrap_python "$REPO_ROOT")" || return 1
   PYTHONHOME= "$python" -I -B "$REPO_ROOT/scripts/tool_store_pins.py" "$REPO_ROOT" "$1" 2>/dev/null
 }
+# An agent's HOME is its profile home (~/.hermes/profiles/<name>/home), which outlives
+# the run: with no HERMES_HOME elsewhere, setup would leave an environment and a tool
+# store in it. Such a run uses the account's developer data home instead, the one
+# scripts/temp-home shares. Status 1: not such a run; 2: refused, as that home leads
+# into the live one.
+_use_dev_home() {
+  local account live dev path
+  case "${HERMES_HOME:-}" in "" | "$HOME/.hermes" | "$HOME/.hermes/"*) ;; *) return 1 ;; esac
+  account="$(_account_home)" && live="$(cd -P "$account/.hermes" 2>/dev/null && pwd)" || return 1
+  case "$(cd -P "$HOME" 2>/dev/null && pwd)" in "$live"/*) ;; *) return 1 ;; esac
+  dev="$account/.cache/hermes-dev"
+  for path in "$dev" "$dev/tools" "$dev/installs"; do
+    case "$(_resolved_path "$path")/" in
+      / | "$live"/*)
+        echo "error: agent profile home: $path leads into the live $live (or cannot be resolved); set HERMES_HOME and HERMES_RUNTIME_DIR to a developer data home" >&2
+        return 2 ;;
+    esac
+  done
+  export HERMES_HOME="$dev" HERMES_RUNTIME_DIR="$dev/tools"
+  export UV_PYTHON_INSTALL_DIR="$dev/uv-python" UV_CACHE_DIR="$dev/cache/uv"  # else uv writes both under HOME
+  echo "▶ agent profile home: using the shared developer data home $dev"
+}
 # Picks the tool store the setup below provisions; status 1 refuses the run.
 # Only a run that reaches setup asks: one that never provisions has no store
 # to keep off the account's.
 _choose_tool_store() {
-  local shared account
+  local shared account status=0
+  _use_dev_home || status=$?
+  [ "$status" = 1 ] || return "$status"
   shared="$(_account_tool_store)" || { _avoid_account_stores; return; }
   account="${shared%%$'\n'*}"
   export HERMES_RUNTIME_DIR="$account/.hermes/tools"
