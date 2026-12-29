@@ -132,6 +132,7 @@ def _run_runner(tmp_path: Path, account: Path, home: Path, naming: dict, *, boot
         if not real_setup:
             (root / "setup-hermes.sh").write_text(
                 'cd "$(dirname "$0")"\n'
+                'printf "%s\\n" "${HERMES_HOME:-}" "${UV_PYTHON_INSTALL_DIR:-}" "${UV_CACHE_DIR:-}" > setup-env\n'
                 f"'{sys.executable}' -I -B -c 'import sys\nsys.path.insert(0, sys.argv[1])\n"
                 "from pm.environments import store_root\nprint(store_root(sys.argv[1]), end=\"\")' "
                 f"'{root}' > '{root}/provisioned'\nexit 1\n", encoding="utf-8")
@@ -180,6 +181,43 @@ def test_faked_home_run_naming_the_account_store_never_provisions_other_pins_int
     before = _snapshot(store)
     assert _provisioned_store(tmp_path, account, home, naming) == (home / ".hermes" / "tools").resolve()
     assert _snapshot(store) == before
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("home_named", [False, True])
+def test_agent_profile_home_run_uses_the_shared_dev_store(tmp_path, home_named):
+    """An agent's HOME is a profile home inside the account's ~/.hermes and outlives the run: without a
+    HERMES_HOME of its own, a run there must not leave an environment in it, nor use the live store."""
+    account = tmp_path / "account"
+    home = account / ".hermes" / "profiles" / "agent" / "home"
+    home.mkdir(parents=True)
+    live = account / ".hermes" / "tools"
+    _matching_store(live)
+    dev = account / ".cache" / "hermes-dev"
+    before = _snapshot(live)
+    naming = {"HERMES_HOME": str(home / ".hermes")} if home_named else {}
+    run, store = _run_runner(tmp_path, account, home, naming)
+    assert store == dev / "tools", run.stdout + run.stderr
+    recorded = (tmp_path / "checkout" / "setup-env").read_text(encoding="utf-8").splitlines()
+    assert recorded == [str(dev), str(dev / "uv-python"), str(dev / "cache" / "uv")]
+    assert list(home.iterdir()) == []
+    assert _snapshot(live) == before
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("linked", ["", "tools", "installs"])
+def test_agent_profile_home_run_refuses_a_dev_store_inside_the_live_home(tmp_path, linked):
+    account = tmp_path / "account"
+    home = account / ".hermes" / "profiles" / "agent" / "home"
+    home.mkdir(parents=True)
+    link = account / ".cache" / "hermes-dev" / linked
+    link.parent.mkdir(parents=True)
+    link.symlink_to(account / ".hermes" / linked)
+    run, store = _run_runner(tmp_path, account, home, {})
+    assert store is None, f"setup reached {store}\n{run.stdout}{run.stderr}"
+    assert run.returncode != 0
+    assert "leads into the live" in run.stderr
+    assert list(home.iterdir()) == []
 
 
 def _naming(named_by: str, store: Path) -> dict:
