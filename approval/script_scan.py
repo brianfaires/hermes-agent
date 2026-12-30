@@ -163,8 +163,13 @@ _UV_VALUE_OPTIONS = frozenset({
     "--extra", "--group", "--env-file", "--index-url", "--package",
 })
 _SHELL_VALUE_CLUSTER_RE = re.compile(r"[-+][a-zA-Z]*[oO]")  # `-o pipefail`, `-euo pipefail`
+_DECLARATIONS = frozenset({"export", "declare", "typeset", "local", "readonly"})
 _SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"})
 _APPEND_RE = re.compile(r">>|\btee\s+(?:-\w*a|--append)")
+_PUNCTUATION_RE = re.compile(r"[;()]+|[^;()]+")
+# Quoted or escaped shell punctuation is text (`grep '>' file`): kept apart from operators until tokenized.
+_QUOTED_PUNCTUATION = {ord(char): 0xF700 + ord(char) for char in ";&|()<>"}
+_UNQUOTED_PUNCTUATION = {quoted: char for char, quoted in _QUOTED_PUNCTUATION.items()}
 _ASSIGNMENT_RE = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
 _VARIABLE_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 _SCRIPT_SUFFIXES = (".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts")
@@ -189,7 +194,7 @@ def _logical_lines(text: str) -> Iterator[tuple[str, list[str]]]:
         char = text[index]
         if char == "\\" and quote != "'":
             if text[index + 1:index + 2] != "\n":
-                line.append(text[index:index + 2])
+                line.append(text[index:index + 2].translate(_QUOTED_PUNCTUATION))
             index += 2
             continue
         if char == "#" and not quote and (not line or line[-1] in " \t;&|()"):
@@ -212,7 +217,7 @@ def _logical_lines(text: str) -> Iterator[tuple[str, list[str]]]:
                 substitutions.append(text[index + (1 if char == "`" else 2):end])
                 index = end + 1
                 continue
-        line.append(char)
+        line.append(char.translate(_QUOTED_PUNCTUATION) if quote else char)
         index += 1
     yield "".join(line), substitutions
 
@@ -232,14 +237,19 @@ def _closing_paren(text: str, start: int) -> int:
 
 def _tokens(line: str) -> list[str] | None:
     """Shell tokens of a line whose comments are gone, so ``#`` is an ordinary character (``$#``).
-    None when its quotes do not balance."""
+    None when its quotes do not balance. A word of nothing but quoted punctuation keeps its stand-ins, so
+    no caller takes it for an operator."""
     lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()<>")
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
-        return list(lexer)
+        # shlex glues adjacent punctuation: `(…)>out` ends a subshell, then redirects.
+        tokens = [part for token in lexer
+                  for part in (_PUNCTUATION_RE.findall(token) if set(token) <= set(";&|()<>") else [token])]
     except ValueError:
         return None
+    return [token if set(map(ord, token)) <= _UNQUOTED_PUNCTUATION.keys() else token.translate(_UNQUOTED_PUNCTUATION)
+            for token in tokens]
 
 
 class _Walk:
@@ -248,6 +258,8 @@ class _Walk:
     def __init__(self, cwd: str) -> None:
         self.cwd: str | None = cwd
         self.variables = _command_env()
+        for name in ("PWD", "OLDPWD"):  # this process's, not the command's
+            self.variables.pop(name, None)
         self.substitutions: list[str] = []  # of the line being walked
         # Files this command's heredocs write before running them: their text, and whether the old text stays.
         self.written: dict[Path, tuple[str, bool]] = {}
@@ -306,6 +318,7 @@ class _Walk:
             for number, inner in enumerate(self.substitutions):
                 if _placeholder(number) in joined and depth < _MAX_NESTING:
                     yield from self._child().scripts(inner, depth + 1)
+            self._saw(segment)
             words, stdin, has_heredoc = _strip_redirects(segment)
             while words and words[0] in _SHELL_KEYWORDS:
                 words = words[1:]
@@ -314,9 +327,12 @@ class _Walk:
                 feeds = body if has_heredoc or (piped and piped[0] == "cat") else None
                 yield from self._segment(words, stdin, piped, feeds, depth)
 
+    def _saw(self, segment: list[str]) -> None:
+        """Hook: one simple command with its redirections, before its own ``cd`` or assignments apply."""
+
     def _segment(self, words: list[str], stdin: str | None, piped: list[str] | None,
                  body: str | None, depth: int) -> Iterator[Script]:
-        assigned = words[1:] if words[0] == "export" else words
+        assigned = words[1:] if words[0] in _DECLARATIONS else words
         pairs = [_ASSIGNMENT_RE.fullmatch(word) for word in assigned]
         if pairs and all(pairs):
             for match in pairs:
@@ -338,9 +354,12 @@ class _Walk:
             words = expanded[index:] + words[1:]
         name = _executable_name(words[0])
         if name in ("cd", "pushd"):
-            target = next((word for word in words[1:] if not word.startswith("-")), "~")
-            path = self._path(target)
+            target = next((word for word in words[1:] if word == "-" or not word.startswith("-")), "~")
+            path = None if target == "-" else self._path(target)
             self.cwd = None if path is None else str(path)
+            return
+        if name == "popd":
+            self.cwd = None
             return
         if name == "uv" and words[1:2] == ["run"]:
             words = _drop_options(words[2:], _UV_VALUE_OPTIONS)
@@ -420,7 +439,8 @@ class _Walk:
     def _expand(self, word: str) -> str | None:
         """*word* with its variables filled in, or None when one is unknown here."""
         def value(match: re.Match) -> str:
-            return self.variables[match[1] or match[2]]
+            name = match[1] or match[2]
+            return self.cwd if name == "PWD" and self.cwd else self.variables[name]
         try:
             expanded = _VARIABLE_RE.sub(value, word)
         except KeyError:

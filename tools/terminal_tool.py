@@ -1112,9 +1112,10 @@ def _command_requires_pipe_stdin(command: str) -> bool:
     return normalized.startswith("gh auth login") and "--with-token" in normalized
 
 
+from tools.builtin.files.guards import check_protected_instruction_command
 from tools.terminal_tool_guards import (
     _ApprovalVerdict, _foreground_background_guidance, _safe_command_preview, _validate_workdir,
-    gateway_lifecycle_block, locked_skill_block, script_delete_block, self_repo_block,
+    gateway_lifecycle_block, locked_skill_block, protected_instruction_writes, script_delete_block, self_repo_block,
     trailing_amp_background_command,
 )
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
@@ -1770,6 +1771,12 @@ def terminal_tool(
             if not force and (blocked := script_delete_block(
                     command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=cwd_key)):
                 raise _Rejected(blocked)
+            # Always asked, as in write_file: neither force, yolo nor an allowlist answers for the user.
+            if protected := protected_instruction_writes(command=command, env=env, env_type=env_type, cwd=cwd,
+                                                         workdir=workdir, session_key=cwd_key, task_id=task_id or "default"):
+                if refused := check_protected_instruction_command(command, protected, task_id or "default"):
+                    raise _Rejected(_error_json(refused, status="blocked"))
+                verdict.approved_run = True
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:
