@@ -22,7 +22,7 @@ from approval.slash_confirm import approval_input_words  # catalog plugins impor
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.voice_approval import said_in_call, speech_holds_for_approval, spoken_approval_answer
+from gateway.voice_approval import answer_question_aloud, said_in_call, speech_holds_for_approval, spoken_approval_answer
 from gateway.voice_call import play_voice_event_ack
 from gateway.session import SessionSource
 from gateway.session_identity import receiving_bridge_home
@@ -908,7 +908,8 @@ class GatewayBusySessionMixin:
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.
 
-        Returns True when the message was consumed as an approval response.
+        Returns True when the message was consumed: an approval response, or a question asked in a call
+        about the waiting request, which is answered on the side.
         """
         # A bare "yes" while blocked on a dangerous-command approval must reach the approval handler,
         # not queue behind a turn that can't start until it resolves (auto-deny deadlock). Gated on
@@ -950,6 +951,8 @@ class GatewayBusySessionMixin:
                         _text, _eph_ttl = _adapter._unwrap_ephemeral(_reply)
                         if _text:
                             await self._send_busy_reply(event, _adapter, _text, plain_anchor=True)
+                    return True
+                if answer_question_aloud(self, event, session_key):
                     return True
         except Exception:
             logger.warning(

@@ -18,7 +18,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from agent.i18n import t
 from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, set_chat_mute
@@ -27,7 +27,7 @@ from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.voice_approval import said_in_call
 from gateway.voice_call import play_voice_event_ack
-from gateway.session import AsyncSessionStore, is_single_principal_session
+from gateway.session import AsyncSessionStore, SessionSource, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
@@ -1083,6 +1083,41 @@ class GatewaySlashCommandsMixin(
             media_urls=list(event.media_urls or []), media_types=list(event.media_types or [])))
         return t("gateway.background.started", preview=_preview(prompt), task_id=task_id)
 
+    async def _side_question_inputs(
+        self, source: SessionSource, *, mid_turn: bool = False,
+    ) -> tuple[Optional[str], list[dict[str, Any]], dict[str, Any]]:
+        """``(why not, history, options)`` for ``answer_side_question`` on *source*'s conversation.
+        ``mid_turn`` keeps the running turn's unanswered tool calls, which a replayable load prunes."""
+        session_entry = await self.async_session_store.get_or_create_session(source)
+        try:
+            history = await self.async_session_store.load_transcript(
+                session_entry.session_id, repair_alternation=not mid_turn)
+        except TranscriptReadError:
+            return history_unreadable(), [], {}
+        if not history:
+            return t("gateway.btw.no_history"), [], {}
+        try:
+            model, rt = self._resolve_session_agent_runtime(source=source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        except Exception:
+            logger.warning("Side question: no model runtime", exc_info=True)
+            model, rt = None, {}
+        if not rt.get("api_key"):
+            return t("gateway.btw.no_provider"), [], {}
+        main_runtime = {
+            "model": model,
+            **{k: rt.get(k) for k in ("provider", "base_url", "api_key", "api_mode")},
+            "session_id": session_entry.session_id,
+        }
+        # Prefer the cache-parity fork when a live cached AIAgent exists: it replays the snapshot
+        # against the warm provider prefix cache, giving FULL context at cache-read prices. With no
+        # cached agent the cache is cold anyway — answer_side_question's digest fallback handles it.
+        try:
+            parent_agent = self._cached_agent_for(self._session_key_for_source(source))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        except Exception:
+            logger.warning("Side question: no live agent to fork", exc_info=True)
+            parent_agent = None
+        return None, list(history), {"parent_agent": parent_agent, "main_runtime": main_runtime}
+
     async def _handle_btw_command(self, event: MessageEvent) -> str:
         """Handle /btw <question> — one-shot auxiliary LLM call on a transcript snapshot; live history
         is never touched (alternation + prompt cache intact, current turn keeps running). Unlike /bg,
@@ -1091,32 +1126,9 @@ class GatewaySlashCommandsMixin(
         if not question:
             return t("gateway.btw.usage")
         source = event.source
-        session_entry = await self.async_session_store.get_or_create_session(source)
-        try:
-            history = await self.async_session_store.load_transcript(session_entry.session_id)
-        except TranscriptReadError:
-            return history_unreadable()
-        if not history:
-            return t("gateway.btw.no_history")
-        try:
-            model, rt = self._resolve_session_agent_runtime(source=source)
-        except Exception:
-            model, rt = None, {}
-        if not rt.get("api_key"):
-            return t("gateway.btw.no_provider")
-        main_runtime = {
-            "model": model,
-            **{k: rt.get(k) for k in ("provider", "base_url", "api_key", "api_mode")},
-            "session_id": session_entry.session_id,
-        }
-        history_snapshot = list(history)
-        # Prefer the cache-parity fork when a live cached AIAgent exists: it replays the snapshot
-        # against the warm provider prefix cache, giving FULL context at cache-read prices. With no
-        # cached agent the cache is cold anyway — answer_side_question's digest fallback handles it.
-        try:
-            parent_agent = self._cached_agent_for(self._session_key_for_source(source))
-        except Exception:
-            parent_agent = None
+        refusal, history_snapshot, options = await self._side_question_inputs(source)
+        if refusal:
+            return refusal
         _thread_metadata = self._reply_metadata(event)
         adapter = self._delivery_adapter_for(source)
         preview = _preview(question)
@@ -1125,8 +1137,7 @@ class GatewaySlashCommandsMixin(
             from agent.side_question import answer_side_question
             try:
                 answer = await asyncio.to_thread(
-                    answer_side_question, question, history_snapshot,
-                    parent_agent=parent_agent, main_runtime=main_runtime)
+                    answer_side_question, question, history_snapshot, **options)
                 reply = t("gateway.btw.answer", preview=preview, answer=answer or "")
             except Exception as e:
                 logger.warning("/btw side question failed: %s", e)
