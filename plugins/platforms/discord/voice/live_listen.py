@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -50,6 +51,11 @@ _OPEN_AFTER_BYTES = _BYTES_PER_SECOND // 4
 _SILENCE_FILL_AFTER = 0.1
 # A live session that has not settled by then is abandoned for the upload.
 _FINALIZE_TIMEOUT_S = 5.0
+# The start of an utterance is measured in two halves of this: live transcription can lose words said
+# in the first 0.8 s when they are about 25 dB quieter than the rest.
+_START_HALF_S = 0.4
+# Loudness reads one channel at 8 kHz (every 12th sample of the 48 kHz stereo clip).
+_LOUDNESS_STEP, _LOUDNESS_RATE = 12, 8000
 
 
 class _Stream:
@@ -301,6 +307,27 @@ async def _finalize(guild_id: int, stream: _Stream) -> Optional[dict]:
     return result
 
 
+def _dbfs(samples: array) -> str:
+    """RMS level in dB below full scale; ``n/a`` when the utterance was too short to reach this part."""
+    if not samples:
+        return "n/a"
+    rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+    return f"{20 * math.log10(max(rms, 1.0) / 32768):.1f}"
+
+
+def _log_loudness(guild_id: int, user_id: int, pcm: bytes) -> None:
+    """How loud the utterance started against the rest, as it reached us (48 kHz stereo, silence
+    between packets left out). Tells a start the transcriber missed (quiet, but here) from one lost
+    on the way in (missing: the clip is short for its words). Numbers only; no audio is kept."""
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) - len(pcm) % 4])
+    mono = samples[::_LOUDNESS_STEP]
+    half = int(_START_HALF_S * _LOUDNESS_RATE)
+    logger.info("Voice utterance loudness (guild=%d, user=%d): audio %.2fs; first 0.4s %s, next 0.4s %s, rest %s dBFS",
+                guild_id, user_id, len(pcm) / (2 * _BYTES_PER_SECOND),
+                _dbfs(mono[:half]), _dbfs(mono[half:2 * half]), _dbfs(mono[2 * half:]))
+
+
 async def _upload(adapter: Any, pcm_data: bytes) -> dict:
     """The whole clip as a WAV to the STT provider, in the capturing bot's profile scope (set by the
     runner; ``to_thread`` copies it into the worker) so STT credential reads resolve under
@@ -325,6 +352,7 @@ async def transcribe(adapter: Any, guild_id: int, user_id: int, pcm_data: bytes)
     """The transcription envelope (``success`` / ``transcript``) for one ended utterance: its live
     session's final transcript when it has one, else the uploaded clip's. In speaker mode a
     transcript that is the bot's own recent words (``MicGuard.heard_itself``) comes back empty."""
+    _log_loudness(guild_id, user_id, pcm_data)
     listening = _listening(adapter, guild_id)
     stream = listening.take(user_id) if listening is not None else None
     result = await _finalize(guild_id, stream) if stream is not None else None
