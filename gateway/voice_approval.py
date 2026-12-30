@@ -3,8 +3,9 @@
 The agent thread blocks on the prompt while its card sits in the chat, where someone on a call cannot
 see it. Here the prompt is also spoken (on the progress-line lane: mid-turn, never over other speech
 or a person talking), one approval at a time, oldest first. While an approval waits, speech never
-interrupts the turn, because that would withdraw the request: an answer resolves it, anything else
-waits its turn and the request is asked again. What counts as an answer: ``call_policy.spoken_approvals``.
+interrupts the turn, because that would withdraw the request: an answer resolves it, a question is
+answered on the side (the ``/btw`` engine: no tools, the turn untouched), anything else waits its turn;
+then the request is asked again. What counts as an answer or a question: ``call_policy.spoken_approvals``.
 """
 
 from __future__ import annotations
@@ -16,8 +17,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from agent.i18n import t
+from agent.redact import redact_approval_display
+from agent.side_question import answer_side_question, render_history_for_side_question, trim_snapshot_for_fork
 from approval.gate import get_pending_gateway_approval, has_blocking_approval, list_gateway_approval_authority
-from gateway.call_policy.spoken_approvals import approval_line, question_line, spoken_answer
+from gateway.call_policy.spoken_approvals import approval_line, is_question, question_line, spoken_answer
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.voice_progress import progress_lines_for, speak_progress_line
 
@@ -31,6 +34,10 @@ _POLL_SECONDS = 0.25
 # An unanswered request is asked again this often: a short "approve" said over the bot's own speech is
 # dropped as an interjection, and someone hands-free has no other sign that it was not taken.
 _REPEAT_SECONDS = 30.0
+# A question about the request holds the asking this long at most; after that the call hears _NO_ANSWER.
+_ANSWER_SECONDS = 45.0
+_NO_ANSWER = "I couldn't answer that just now."
+_MAX_CALL_CHARS = 4000  # of each waiting tool call, as shown to the model answering the question
 
 
 @dataclass
@@ -39,6 +46,10 @@ class _Ask:
     owed: bool = True  # to be spoken (again)
     heard: bool = False  # spoken to its end at least once
     unspeakable: bool = False  # the call has no voice for it: only the chat shows it
+    answering: int = 0  # questions being answered: the request waits for them, then is asked again
+    # Something else was said to the call since it was read out: until it is again, a "yes" may be meant
+    # for that, so only "approve" grants it.
+    interrupted: bool = False
 
 
 class SpokenApprovals:
@@ -76,6 +87,23 @@ class SpokenApprovals:
         if (ask := self._asks.get(str(request_id))) is not None:
             ask.owed = True
 
+    def hold(self, request_id: Any) -> Optional[_Ask]:
+        """A question asked while the request waits is being answered: it is not asked until :meth:`release`."""
+        if (ask := self._asks.get(str(request_id))) is not None:
+            ask.answering += 1
+            ask.interrupted = True
+        return ask
+
+    @staticmethod
+    def release(held: Optional[_Ask]) -> None:
+        if held is not None:
+            held.answering -= 1
+            held.owed = held.interrupted = True
+
+    def interrupted(self, request_id: Any) -> bool:
+        ask = self._asks.get(str(request_id))
+        return ask is not None and ask.interrupted
+
     async def ask(self, session_key: str, request_id: str, speak: Callable[[Callable[[], bool]], Any]) -> None:
         """Speak one approval when it is the session's oldest, and again whenever it is owed, until it
         is settled. ``speak(still_wanted)`` returns True once the line played to its end, None when the
@@ -85,16 +113,20 @@ class SpokenApprovals:
         def pending() -> bool:
             return any(a["request_id"] == request_id for a in list_gateway_approval_authority(session_key))
 
+        def wanted() -> bool:
+            return not ask.answering and pending()
+
         def is_oldest() -> bool:
             return oldest_approval_id(session_key) == request_id
 
         try:
             asked_at = time.monotonic()
             while pending():
-                if (ask.owed or time.monotonic() - asked_at > _REPEAT_SECONDS) and is_oldest():
+                if not ask.answering and (ask.owed or time.monotonic() - asked_at > _REPEAT_SECONDS) and is_oldest():
                     ask.owed = False
-                    played = await speak(pending)
+                    played = await speak(wanted)
                     ask.heard = bool(played) or ask.heard
+                    ask.interrupted = ask.interrupted and not played
                     ask.unspeakable = played is None and not ask.heard
                     asked_at = time.monotonic()
                 await asyncio.sleep(_POLL_SECONDS)
@@ -122,9 +154,11 @@ def spoken_approvals(runner: Any) -> SpokenApprovals:
     return runner.__dict__.setdefault("_spoken_approvals", SpokenApprovals())
 
 
-async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[], bool]) -> Optional[bool]:
+async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[], bool], *,
+                 whole: bool = True) -> Optional[bool]:
     """Say *line* in *source*'s call. None when nothing can say it there (no call, spoken lines off, or
-    Grok Voice, which speaks its own notice); False when the prompt settled first or never played whole."""
+    Grok Voice, which speaks its own notice); False when it was no longer wanted or never played (``whole``:
+    to its end; a line cut off is said again)."""
     for _attempt in range(_MAX_ATTEMPTS):
         guild_id, adapter = runner._voice_ack_guild_for(source), runner._delivery_adapter_for(source)
         if not still_wanted():
@@ -134,7 +168,7 @@ async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[],
         session_for = getattr(adapter, "voice_realtime_session", None)
         if session_for is not None and session_for(guild_id) is not None:
             return None
-        if await speak_progress_line(adapter, source, guild_id, line, still_wanted, whole=True):
+        if await speak_progress_line(adapter, source, guild_id, line, still_wanted, whole=whole):
             return True
         await asyncio.sleep(_RETRY_SECONDS)
     logger.warning("A prompt could not be spoken in the call yet; it is in the chat (chat=%s)", source.chat_id)
@@ -190,13 +224,88 @@ def spoken_approval_answer(runner: Any, event: MessageEvent, session_key: str) -
     if pending is None or not speech_holds_for_approval(event, session_key):
         return None
     asks, request_id = spoken_approvals(runner), pending.get("request_id")
+    heard = asks.heard(request_id)
     answer = spoken_answer(event.text or "", asks.command(request_id) or str(pending.get("command") or ""),
-                           heard=asks.heard(request_id), shown=asks.shown_only(request_id))
+                           heard=heard and not asks.interrupted(request_id),
+                           shown=heard or asks.shown_only(request_id))
     event.spoken_approval_id = request_id if answer else None
     if answer is None:
         logger.info("Speech during a pending approval was not an answer; asking again (session=%s)", session_key)
         asks.ask_again(request_id)
     return answer
+
+
+def answer_question_aloud(runner: Any, event: MessageEvent, session_key: str) -> bool:
+    """True when *event* is a question said in the call while an approval waits: it is answered now, the
+    request stays open and is asked again after the answer. Nothing said here can settle the request.
+    Also True for a "yes" too close to such an answer to count: the repeated request is its reply."""
+    if not speech_holds_for_approval(event, session_key) or runner._mute_drops(event):
+        return False
+    asks, request_id = spoken_approvals(runner), oldest_approval_id(session_key)
+    if asks.interrupted(request_id) and \
+            (spoken_answer(event.text or "", asks.command(request_id), heard=True) or ("",))[0] == "approve":
+        return True
+    if not is_question(event.text or ""):
+        return False
+    held = asks.hold(request_id)  # now, or the asking loop would speak first
+    runner._track_background_task(_answer_question(runner, event, session_key, held))
+    return True
+
+
+async def _answer_question(runner: Any, event: MessageEvent, session_key: str, held: Optional[_Ask]) -> None:
+    source, asks = event.source, spoken_approvals(runner)
+    stops = runner._route_stop_epoch(session_key)
+
+    def wanted() -> bool:  # an approval given meanwhile leaves the question to be answered; /stop does not
+        return runner._route_stop_epoch(session_key) == stops
+
+    try:
+        try:
+            answer = await asyncio.wait_for(
+                _side_answer(runner, source, event.text or "", held.command if held else ""), _ANSWER_SECONDS)
+        except Exception:
+            logger.warning("A question asked during a pending approval was not answered (session=%s)",
+                           session_key, exc_info=True)
+            answer = ""
+        answer = answer or _NO_ANSWER
+        # That request may be settled by now: the next one must not take a "yes" said to this answer.
+        asks.release(held)
+        held = asks.hold(oldest_approval_id(session_key))
+        adapter = runner._delivery_adapter_for(source)
+        if adapter is not None and wanted():
+            await asyncio.gather(
+                runner._send_busy_reply(event, adapter, answer),
+                _speak(runner, source, adapter.prepare_tts_text(answer), wanted, whole=False),
+                return_exceptions=True)
+    finally:
+        asks.release(held)
+
+
+async def _side_answer(runner: Any, source: Any, question: str, command: str) -> str:
+    refusal, history, options = await runner._side_question_inputs(source, mid_turn=True)
+    if refusal:
+        raise RuntimeError(refusal)
+    return await asyncio.to_thread(answer_side_question, _question_in_context(question, command, history),
+                                   history, **options)
+
+
+def _question_in_context(question: str, command: str, history: list[dict[str, Any]]) -> str:
+    """*question* with what the side model's snapshot leaves out: the running turn, whose waiting tool
+    call is usually what "What's in it?" is about."""
+    turn = history[len(trim_snapshot_for_fork(history)):]
+    done = {message.get("tool_call_id") for message in turn}
+    waiting = [call.get("function") or {} for message in turn for call in message.get("tool_calls") or ()
+               if call.get("id") not in done]
+    calls = "\n".join(  # redacted like the request itself (this may be read out), before a cut can split a secret
+        redact_approval_display(f"{call.get('name')} {call.get('arguments')}")[:_MAX_CALL_CHARS] for call in waiting)
+    return (
+        f"{question}\n\n[Said aloud in a voice call while a tool request of yours waits for the user's approval. "
+        f"It has not run yet: {command}\nThe current turn so far, missing from the conversation above:\n"
+        f"{redact_approval_display(render_history_for_side_question(turn), prose=True)}\n"
+        f"Tool calls with no result yet:\n{calls}\n"
+        "Your answer is read out, so use one or two short spoken sentences without markdown. Do not ask for the "
+        "approval or anything else: the request is repeated after your answer. You cannot change it; if they want "
+        "something else, tell them to say no and what to do instead.]")
 
 
 def prompt_waits_for_speech(session_key: str) -> bool:

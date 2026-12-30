@@ -1,13 +1,15 @@
 """A tool approval in a live voice call is asked aloud and answered by speaking.
 
 Covers what counts as a spoken answer, that anything else said while an approval waits neither
-withdraws it nor is lost, that the request is read out (again), and the whole path: a protected write
+withdraws it nor is lost, that a question is answered while it waits, that the request is read out
+(again), and the whole path: a protected write
 blocks on the prompt, the call hears it, "I approve writing to ..." lets that write through.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,7 +18,7 @@ import pytest
 from approval import gate
 from approval.gateway_wait import _ApprovalEntry
 from gateway import voice_approval
-from gateway.call_policy.spoken_approvals import approval_line, spoken_answer
+from gateway.call_policy.spoken_approvals import approval_line, is_question, spoken_answer
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
@@ -40,7 +42,7 @@ APPROVED = ("approve", "")
     ("Approve it if the tests pass", SHELL, None),
     ("Approve the other one", SHELL, None),
     ("Should I approve that?", SHELL, None),
-    ("Say approve or deny", SHELL, None),  # the bot's own line heard back
+    ("Approve or deny", SHELL, None),
     ("Okay.", SHELL, None),
     ("What does it change", ONE, None),
     ("No, go ahead.", SHELL, None),
@@ -51,6 +53,52 @@ APPROVED = ("approve", "")
 ])
 def test_spoken_answer_once_the_request_was_asked(said, command, expected):
     assert spoken_answer(said, command, heard=True) == expected
+
+
+@pytest.mark.parametrize("said", [
+    "I approve", "Approved", "Yes", "Agree.", "I agree.", "Agreed", "Yes, I agree to that.", "Sure.", "Sure, go ahead.",
+    "Absolutely", "Of course.", "Go for it", "I accept", "Confirmed."])
+def test_everyday_words_for_yes_approve(said):
+    assert spoken_answer(said, ONE, heard=True) == APPROVED
+
+
+@pytest.mark.parametrize("said", [
+    "No", "Denied", "Nah.", "Declined", "I decline", "Disagree.", "I disagree", "I refuse", "Never mind.",
+    "No, of course not"])
+def test_everyday_words_for_no_deny(said):
+    assert spoken_answer(said, ONE, heard=True)[0] == "deny"
+
+
+@pytest.mark.parametrize("said", [
+    "Not sure.", "I'm not sure", "Sure?", "Agreed?", "I agree with John", "Sure, if it's small", "I agree but not yet",
+    "I agree to writing notes.md", "Of course it", "I'll allow", "Never mind the noise in here", "I refuse to believe it"])
+def test_a_hedge_a_question_or_another_target_is_still_no_answer(said):
+    assert spoken_answer(said, ONE, heard=True) is None
+
+
+@pytest.mark.parametrize("said", ["Yes", "Agree", "Sure", "Of course", "Go for it"])
+def test_no_word_for_yes_approves_a_command_that_was_not_read_out_or_heard(said):
+    assert spoken_answer(said, "z" * 200, heard=True) is None
+    assert spoken_answer(said, ONE, heard=False) is None
+    assert spoken_answer(said, ONE, heard=False, shown=True) is None
+
+
+@pytest.mark.parametrize("said,asks", [
+    ("What's in it?", True), ("what is that file", True), ("Uh, which folder", True), ("Should I approve that?", True),
+    ("Can you tell me what's in it?", True), ("Hold on. What's in it?", True), ("Before I approve that, what's in it?", True),
+    ("What's in it? Which folder?", True), ("Will it overwrite the old one?", True), ("Would you recommend it?", True),
+    ("Can you tell Bob I'll be late?", False), ("Will you send that to Bob?", False),
+    ("Can we put it in notes.md instead?", False), ("How about you put it in notes.md instead?", False),
+    ("What is that? Put it in notes.md instead.", False), ("Is it done yet? When it is, email Bob.", False),
+    ("What's in it, and which folder?", True), ("What's the difference between this and that?", True),
+    ("Does it add or remove lines?", True), ("Can you explain it and tell me which folder?", True),
+    ("What's in it, can you add a test?", False), ("Can you explain it and add a test?", False),
+    ("What is it, and then push it.", False), ("Why is it failing, fix it first.", False),
+    ("Could it go in notes.md instead?", False), ("What's in it, and can you email it to Bob?", False), ("What I want is notes.md", False),
+    ("Put it in notes.md, is that ok?", False), ("Can you put it in notes.md?", False), ("Could you check my mail?", False),
+    ("Write to it again. Cancel.", False), ("When that's done, call mum", False), ("Hmm.", False), ("?", False)])
+def test_a_question_is_told_from_a_request_for_work(said, asks):
+    assert is_question(said) is asks
 
 
 @pytest.mark.parametrize("said,expected", [
@@ -142,8 +190,9 @@ def test_side_talk_does_not_deny():
 def test_the_line_names_files_with_their_folder_and_keeps_long_commands_out():
     assert approval_line(TWO, "x") == (
         "I need your approval to write to CLAUDE dot md in the folder dot claude and "
-        "AGENTS dot md in the folder work. Say approve or deny.")
-    assert "run make deploy. Reason: touches production." in approval_line(SHELL, "touches production")
+        "AGENTS dot md in the folder work.")
+    assert approval_line(SHELL, "touches production") == \
+        "I need your approval to run make deploy. Reason: touches production."
     assert "zzzz" not in approval_line("z" * 200, "touches production")
 
 
@@ -182,7 +231,8 @@ def call(tmp_path, monkeypatch):
     def say(text: str, **kw) -> MessageEvent:
         return MessageEvent(text=text, source=source, message_id="v1", message_type=MessageType.VOICE, **kw)
 
-    yield SimpleNamespace(runner=runner, key=key, agent=agent, spoken=spoken, say=say, source=source)
+    yield SimpleNamespace(runner=runner, key=key, agent=agent, spoken=spoken, say=say, source=source,
+                          adapter=adapter)
     gate._gateway_queues.pop(key, None)
     runner.session_store.close_all_db_handles()
 
@@ -205,15 +255,178 @@ async def test_other_speech_keeps_the_request_and_asks_again_then_an_answer_reso
     asking = asyncio.ensure_future(asks.ask(call.key, request_id, speak))
     await async_wait_until(lambda: asks.heard(request_id))
 
-    question = call.say("what is that file")
-    assert not await call.runner._route_plaintext_approval_while_busy(question, call.key)
-    await call.runner._hm_busy_preempt(question, call.source, call.key)
+    aside = call.say("put the other one in notes")
+    assert not await call.runner._route_plaintext_approval_while_busy(aside, call.key)
+    await call.runner._hm_busy_preempt(aside, call.source, call.key)
     assert call.agent.interrupts == [] and not entry.event.is_set()
     await async_wait_until(lambda: len(call.spoken) == 2)
 
     answer = call.say("I approve writing to agents.md.")
     assert await call.runner._route_plaintext_approval_while_busy(answer, call.key)
     assert entry.result == "once"
+    await asyncio.wait_for(asking, 5)
+
+
+@pytest.fixture
+def asked(call, monkeypatch):
+    """The call's turn waits for approval of a write it has already been asked about; the side model is
+    a stub that answers once released."""
+    store = call.runner.session_store
+    session_id = store.get_or_create_session(call.source).session_id
+    write = {"id": "c1", "type": "function", "function": {
+        "name": "write_file", "arguments": json.dumps({"path": "AGENTS.md", "content": "be kind"})}}
+    for message in ({"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"},
+                    {"role": "user", "content": "write the rules"},
+                    {"role": "assistant", "content": "", "tool_calls": [write]}):
+        store.append_to_transcript(session_id, message)
+    monkeypatch.setattr(call.runner, "_resolve_session_agent_runtime", lambda **_kw: ("m", {"api_key": "k"}))
+    call.adapter.prepare_tts_text = lambda text: text
+    call.entry, call.release, call.prompts = _wait_for(call), threading.Event(), []
+    call.reply = "It says be kind."
+
+    def answer(question, _history, **_options):
+        call.prompts.append(question)
+        assert call.release.wait(10)
+        if isinstance(call.reply, Exception):
+            raise call.reply
+        return call.reply
+
+    monkeypatch.setattr(voice_approval, "answer_side_question", answer)
+    return call
+
+
+async def _ask(call) -> asyncio.Future:
+    asks, request_id = voice_approval.spoken_approvals(call.runner), call.entry.data["request_id"]
+    asks.expect(request_id, ONE)
+    asking = asyncio.ensure_future(asks.ask(
+        call.key, request_id, lambda wanted: voice_approval._speak(call.runner, call.source, "asked", wanted)))
+    await async_wait_until(lambda: call.spoken == ["asked"])
+    return asking
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_question_is_answered_while_the_request_waits_then_the_request_is_asked_again(asked, monkeypatch, fails):
+    monkeypatch.setattr(voice_approval, "_REPEAT_SECONDS", 0.0)  # even a request due again waits for the answer
+    polls, pending = [], voice_approval.list_gateway_approval_authority
+    monkeypatch.setattr(voice_approval, "list_gateway_approval_authority", lambda key: polls.append(key) or pending(key))
+    if fails:
+        asked.reply = RuntimeError("provider down")
+    asking = await _ask(asked)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("What's in it?"), asked.key)
+    await async_wait_until(lambda: asked.prompts)
+    before, polled = len(asked.spoken), len(polls)
+    await async_wait_until(lambda: len(polls) >= polled + 3)
+    assert len(asked.spoken) == before  # silent until the answer is ready
+    asked.release.set()
+    await async_wait_until(lambda: len(asked.spoken) >= before + 2)
+    answer = voice_approval._NO_ANSWER if fails else "It says be kind."
+    assert asked.spoken[before:before + 2] == [answer, "asked"]
+    assert asked.adapter._send_with_retry.await_args.kwargs["content"] == answer
+    assert "be kind" in asked.prompts[0] and "write the rules" in asked.prompts[0] and ONE in asked.prompts[0]
+    assert asked.agent.interrupts == [] and not asked.entry.event.is_set()
+
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("Yes."), asked.key)
+    assert asked.entry.result == "once"
+    await asyncio.wait_for(asking, 5)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_given_before_the_question_is_answered_settles_the_request(asked):
+    asking = await _ask(asked)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("What's in it?"), asked.key)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("I approve."), asked.key)
+    assert asked.entry.result == "once"
+    asked.release.set()
+    await async_wait_until(lambda: "It says be kind." in asked.spoken)
+    await asyncio.wait_for(asking, 5)
+    assert asked.spoken == ["asked", "It says be kind."]
+
+
+@pytest.mark.asyncio
+async def test_a_yes_to_the_answer_is_not_a_yes_to_the_request_until_it_is_asked_again(asked):
+    """"Sure" may be meant for what the answer said; it is neither a grant nor kept for a later turn."""
+    asking = await _ask(asked)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("What's in it?"), asked.key)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("Sure."), asked.key)
+    assert not asked.entry.event.is_set()
+    asked.release.set()
+    asks, request_id = voice_approval.spoken_approvals(asked.runner), asked.entry.data["request_id"]
+    await async_wait_until(lambda: asked.spoken == ["asked", "It says be kind.", "asked"])
+    await async_wait_until(lambda: not asks.interrupted(request_id))
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("Sure."), asked.key)
+    assert asked.entry.result == "once"
+    await asyncio.wait_for(asking, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_yes_to_a_late_answer_does_not_approve_the_next_request(asked):
+    asks, following = voice_approval.spoken_approvals(asked.runner), _wait_for(asked, SHELL)
+    asking = await _ask(asked)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("What's in it?"), asked.key)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("Approve."), asked.key)
+    asks.expect(following.data["request_id"], SHELL)
+    asks._asks[following.data["request_id"]].heard = True
+    asked.release.set()
+    await async_wait_until(lambda: "It says be kind." in asked.spoken)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("Yes."), asked.key)
+    assert not following.event.is_set()
+    await asyncio.wait_for(asking, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_during_a_question_is_not_swallowed(asked):
+    """The request was cut off before its end, so "no, ..." does not deny it: it must still reach the agent."""
+    asks, request_id = voice_approval.spoken_approvals(asked.runner), asked.entry.data["request_id"]
+    asks.expect(request_id, ONE)
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("What's in it?"), asked.key)
+    said = asked.say("No, put it in notes.md instead")
+    assert not await asked.runner._route_plaintext_approval_while_busy(said, asked.key)
+    asked.release.set()
+    await async_wait_until(lambda: asked.spoken == ["It says be kind."])
+
+
+@pytest.mark.asyncio
+async def test_a_question_said_before_the_request_is_known_does_not_stop_its_asking(asked):
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("What's in it?"), asked.key)
+    asking = asyncio.ensure_future(_ask(asked))
+    asked.release.set()
+    await async_wait_until(lambda: "asked" in asked.spoken and "It says be kind." in asked.spoken)
+    gate._gateway_queues.pop(asked.key)
+    asking.cancel()
+
+
+def test_a_secret_in_the_waiting_call_is_not_given_to_the_answer():
+    secret = "sk-" + "a1B2c3D4e5F6" * 4
+    history = [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "function": {"name": "terminal", "arguments": json.dumps({"command": f"OPENAI_API_KEY={secret} make"})}}]}]
+    prompt = voice_approval._question_in_context("What's the command?", "make", history)
+    assert "terminal" in prompt and secret not in prompt
+    key = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(["MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" * 2] * 90) + "\n-----END PRIVATE KEY-----"
+    history[0]["tool_calls"][0]["function"] = {"name": "write_file", "arguments": json.dumps({"path": "k", "content": key})}
+    assert "MIIEvQIBADAN" not in voice_approval._question_in_context("What's in it?", ONE, history)
+
+
+@pytest.mark.asyncio
+async def test_a_request_being_repeated_stops_for_a_question(asked):
+    """Cut off by "What's in it?", the request must not start over before the answer."""
+    asks, request_id, wants = voice_approval.spoken_approvals(asked.runner), asked.entry.data["request_id"], []
+
+    async def speak(wanted):
+        wants.append(wanted)
+        while wanted():
+            await asyncio.sleep(0)
+        return False
+
+    asking = asyncio.ensure_future(asks.ask(asked.key, request_id, speak))
+    await async_wait_until(lambda: wants)
+    assert wants[0]()
+    assert await asked.runner._route_plaintext_approval_while_busy(asked.say("What's in it?"), asked.key)
+    assert not wants[0]()
+    asked.release.set()
+    await async_wait_until(lambda: len(wants) == 2)
+    assert asked.spoken == ["It says be kind."]
+    gate._gateway_queues.pop(asked.key)
     await asyncio.wait_for(asking, 5)
 
 
