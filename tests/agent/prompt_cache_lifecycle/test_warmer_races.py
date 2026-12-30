@@ -221,12 +221,16 @@ def test_every_keep_alive_is_bracketed_by_the_auxiliary_call_events(tmp_path, mo
     fired = []
     for name in ("pre_auxiliary_call", "post_auxiliary_call", "pre_api_request", "post_api_request"):
         ctx.register_hook(name, lambda _name=name, **kw: fired.append((_name, kw)))
-    with _endpoint() as (client, srv):
-        _agent, warmer, run, db = _armed(tmp_path, client)
+    from agent.auxiliary_client import scoped_runtime_main
+
+    # The turn started on another model and fell back: the timer's context still names the first one.
+    with _endpoint() as (client, srv), scoped_runtime_main({"provider": "openrouter", "model": "turn-start"}):
+        agent, warmer, run, db = _armed(tmp_path, client)
         warmer._refresh(run)
         (posted,) = srv.requests
         db.close()
     assert [name for name, _ in fired] == ["pre_auxiliary_call", "post_auxiliary_call"]
+    assert {(kw["session_provider"], kw["session_model"]) for _, kw in fired} == {(agent.provider, agent.model)}
     pre, post = fired[0][1], fired[1][1]
     assert pre["aux_task"] == post["aux_task"] == "cache_warm" and pre["api_request_id"] == post["api_request_id"]
     assert pre["request"]["body"]["max_tokens"] == posted["max_tokens"] == 1

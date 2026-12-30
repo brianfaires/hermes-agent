@@ -73,3 +73,21 @@ def test_raising_subscriber_does_not_break_the_auxiliary_call(manager, aux_clien
     response = call_llm(task="compression", messages=[{"role": "user", "content": "summarize"}])
 
     assert response is aux_client.chat.completions.create.return_value
+
+
+@pytest.mark.parametrize("bound, passed, expected", [
+    ({"provider": "anthropic", "model": "claude-sonnet-5-6"}, None, ("anthropic", "claude-sonnet-5-6")),
+    ({"provider": "anthropic", "model": "claude-opus-5-6"}, {"provider": "xai-oauth", "model": "grok-4.5"},
+     ("xai-oauth", "grok-4.5")),  # a caller that names the session's runtime wins over the turn's
+    (None, None, ("", "")),  # no session: say so, never the config.yaml default
+])
+def test_the_event_names_the_main_model_the_session_runs_on(manager, aux_client, bound, passed, expected):
+    from agent.auxiliary_client import scoped_runtime_main
+
+    fired = []
+    for name in ("pre_auxiliary_call", "post_auxiliary_call"):
+        manager.register_hook(name, lambda **kw: fired.append(kw))
+    with scoped_runtime_main(bound or {}):
+        call_llm(task="compression", messages=[{"role": "user", "content": "summarize"}], main_runtime=passed)
+    assert [(kw["session_provider"], kw["session_model"]) for kw in fired] == [expected] * 2
+    assert {(kw["provider"], kw["model"]) for kw in fired} == {("openrouter", "mock-model")}

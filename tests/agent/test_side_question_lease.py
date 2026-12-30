@@ -291,7 +291,9 @@ def _observed_turn_with_side_question(monkeypatch, side_reply) -> list[dict]:
         f"EVENTS = pathlib.Path({str(events)!r})\n\n"
         "def _log(name, **kw):\n"
         "    row = {'event': name, 'aux_task': kw.get('aux_task'), 'usage': kw.get('usage'),\n"
-        "           'error_type': kw.get('error_type'), 'plugin_id': kw.get('plugin_id')}\n"
+        "           'error_type': kw.get('error_type'), 'plugin_id': kw.get('plugin_id'),\n"
+        "           'route': [kw.get('provider'), kw.get('model')],\n"
+        "           'session_route': [kw.get('session_provider'), kw.get('session_model')]}\n"
         "    with EVENTS.open('a') as fh:\n"
         "        fh.write(json.dumps(row, default=str) + '\\n')\n\n"
         "def register(ctx):\n"
@@ -341,6 +343,7 @@ def test_side_request_fires_auxiliary_hooks_not_turn_request_hooks(monkeypatch):
         "pre_api_request", "post_api_request", "pre_auxiliary_call", "post_auxiliary_call"]
     assert rows[2]["aux_task"] == rows[3]["aux_task"] == "plugin_side_question"
     assert rows[2]["plugin_id"] == rows[3]["plugin_id"] == "observer"
+    assert rows[3]["session_route"] == rows[3]["route"] and rows[3]["route"][1] == "test/model"
     assert rows[0]["plugin_id"] is None  # the turn's own request names no plugin
     assert rows[3]["usage"]["output_tokens"] == 7 and rows[3]["error_type"] is None
 

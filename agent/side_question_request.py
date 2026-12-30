@@ -232,6 +232,8 @@ def _send(fork: Any, capture: SideQuestionCapture, prompt: str, audit: _Audit,
         client=fork.client,
         kwargs=built.api_kwargs, provider=str(fork.provider or ""), model=str(fork.model or ""),
         api_mode=str(fork.api_mode or ""), streaming=False,
+        # ``runtime_key`` order; the parent was checked to be still on it.
+        session_route=(capture.runtime[1], capture.runtime[0]),
     )
     api_start_time = time.time()
     # One hook bracket around the whole attempt: a reply that fails after the provider returned
