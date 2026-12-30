@@ -1023,6 +1023,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             async def on_message_delete(message: DiscordMessage):
                 await adapter_self._on_platform_message_delete(message)
 
+            self._client.event(self.on_raw_reaction_add)
+
             @self._client.event
             async def on_thread_create(thread):
                 await adapter_self._on_platform_thread_create(thread)
@@ -4100,7 +4102,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 chat_name = f"{interaction.channel.guild.name} / #{chat_name}"
         # Forum threads inherit the parent forum's topic.
         chat_topic = self._get_effective_topic(interaction.channel, is_thread=is_thread)
-        # guild_id/parent_chat_id feed profile_routes matching, as on_message does.
         # guild_id/parent_chat_id feed profile_routes matching in build_source, exactly as on_message passes
         # them — without them a guild- or channel-routed profile never matches a native slash command
         # (#69178).

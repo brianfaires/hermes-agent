@@ -502,6 +502,8 @@ Controls whether the bot adds emoji reactions to messages as visual feedback:
 
 Disable this if you find the reactions distracting or if the bot's role doesn't have the **Add Reactions** permission.
 
+This setting covers only the bot's own reactions. Your reaction to one of the bot's messages (👍, 👎 or any other emoji) always reaches the conversation as your message, such as `[Reacted 👍 to message 1234]`, together with the text you reacted to. It follows the same user and channel rules as a typed message. It never runs a slash command or answers an approval or question prompt: use the buttons for those.
+
 #### `discord.ignored_channels`
 
 **Type:** string or list — **Default:** `[]`
