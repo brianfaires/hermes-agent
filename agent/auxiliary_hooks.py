@@ -44,11 +44,17 @@ def _parent_turn_identity() -> dict[str, str]:
     return ident
 
 
-def _session_main_route() -> tuple[str, str]:
-    """``(provider, model)`` of the main runtime bound to this context: what an auxiliary task with
-    no route of its own inherits. Empty strings when no session's runtime is bound."""
-    from agent.auxiliary_client import _runtime_main_value
+def _session_main_route() -> tuple[Any, Any]:
+    """``(provider, model)`` the session runs on now: the runtime the caller named, else the turn's
+    live agent (the runtime bound to the context is the turn's starting one, stale after a fallback),
+    else that bound runtime. Empty strings when no session is bound."""
+    from agent.auxiliary_client import _RELAY_AUX_CALL_CONTEXT, _runtime_main_value
+    from agent.subagent_lifecycle import get_active_subagent_parent
 
+    named = (_RELAY_AUX_CALL_CONTEXT.get() or {}).get("names_runtime")
+    agent = None if named else get_active_subagent_parent()
+    if agent is not None:
+        return getattr(agent, "provider", ""), getattr(agent, "model", "")
     return _runtime_main_value("provider"), _runtime_main_value("model")
 
 
@@ -111,7 +117,7 @@ class _AuxCallHooks:
         session_route: Optional[tuple[Any, Any]] = None,
     ) -> None:
         """``session_route`` = ``(provider, model)`` the session runs on now, for a caller that holds
-        the agent; by default the runtime bound to this context, which is the turn's starting one."""
+        the agent itself; by default :func:`_session_main_route`."""
         self.streaming = streaming
         self.kwargs = kwargs
         self.started_at = time.time()
