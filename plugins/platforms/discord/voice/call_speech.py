@@ -174,6 +174,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
                 continue
             if not self.is_in_voice_channel(gid):
                 break
+            await self.voice_streamed_speech.wait_turn(gid)
             self._voice_log.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
             return SendResult(success=await self.play_in_voice_channel(gid, audio_path))
         else:
@@ -247,9 +248,10 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         ``complete`` is the producer's word that every clip arrived (for the delivery ledger)."""
         gid = self._streaming_voice_guild(chat_id)
         mixer = self._voice_mixers.get(gid) if gid is not None else None
-        if mixer is None:
+        if gid is None or mixer is None:
             await close_clip_source(clips)
             return SendResult(success=False, error="not in a mixed voice call")
+        await self.voice_streamed_speech.wait_turn(gid)
         return SendResult(success=await play_clips(self, self._mixer_module(), gid, mixer, clips, complete))
 
     async def _text_to_speech(self, phrase: str, audio_path: str) -> dict[str, Any]:

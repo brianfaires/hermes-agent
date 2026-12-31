@@ -136,14 +136,15 @@ class VoiceProgressLines:
     async def play(self, ticket: ProgressTicket, audio: Any, *,
                    still_current: Optional[Callable[[], bool]] = None,
                    turn_working: Optional[Callable[[], bool]] = None) -> bool:
-        """Speak one line (its file or its ``LineStream``; None when it has no audio) in its turn: after
-        the lines queued before it, never over other speech, never started while someone is talking. Not started once a reply started since it was
-        queued, the call changed, ``turn_working`` turned false (the answer is ready) or it went
-        stale; cut when ``still_current`` turns false (the turn was interrupted). Always releases
+        """Speak one line (its file or its ``LineStream``; None when it has no audio) in its turn:
+        after the lines queued before it, never over other speech, never started while someone is
+        talking. Not started once a reply started since it was queued, the call changed,
+        ``turn_working`` turned false (the answer is ready) or it went stale; cut when ``still_current`` turns false (the turn was interrupted). Always releases
         the ticket. True when the line played."""
         adapter, gid, state = self._adapter, ticket.guild_id, ticket.state
         mixer = adapter._voice_mixers.get(gid)
         speech: Optional[MixerSpeech] = None
+        live: Optional[LiveLine] = None
         guard = contextlib.AsyncExitStack()
 
         def skip(reason: str) -> bool:
@@ -203,7 +204,7 @@ class VoiceProgressLines:
         finally:
             if speech is not None and not speech.done:
                 speech.abort()  # cancelled mid-line
-                ticket.delivery = speech.delivery()
+                ticket.delivery = speech.delivery() if live is None else live.delivery(speech)
             if speech is not None and state.playing is speech:
                 state.playing = None
             await guard.aclose()

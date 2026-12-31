@@ -11,7 +11,7 @@ delegate here.
 - **Write:** the first audio of a segment opens a mixer utterance (``streamed_reply.MixerSpeech``);
   later audio is appended. 24 kHz mono is upsampled to 48 kHz stereo with a carry between chunks.
 - **Segments:** where the model stops writing to call a tool, the utterance plays out and ends, and
-  the next audio opens a new one once it has (never layered), so a long tool call never sits inside
+  the next audio opens a new one once it has (never layered, nor over an earlier reply's), so a long tool call never sits inside
   an open utterance (bed ducked, mic held). An utterance left without audio for
   ``STREAMED_TTS_STALL_SECONDS`` ends there.
 - **Finish** returns at once: what is queued plays out in the background. The turn waits on the
@@ -33,7 +33,7 @@ import time
 from array import array
 from dataclasses import dataclass, field
 from itertools import chain
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from gateway.platforms.base import AudioFormat, StreamingTTSHandle
 from plugins.platforms.discord.voice.delivery import REPLY, current_reply_speaker, record_spoken
@@ -174,6 +174,13 @@ class StreamedSpeech:
         utterances (a tool call mid-reply) included."""
         return any(s.guild_id == guild_id for s in self._streams)
 
+    async def wait_turn(self, guild_id: int, stopped: Callable[[], bool] = lambda: False) -> None:
+        """Until no streamed utterance is playing in the call (or ``stopped``), so two never layer. A
+        stream returns while its audio still plays, so the next reply can be ready before it ends."""
+        while not stopped() and (playing := {task for s in self._streams if s.guild_id == guild_id
+                                             for _speech, task in s.utterances if not task.done()}):
+            await asyncio.wait(playing, timeout=_POLL_SECONDS)
+
     async def begin(self, chat_id: str, audio_format: AudioFormat) -> Optional[CallStream]:
         gid = self._guild_for(chat_id)
         if gid is None or not _accepted(audio_format):
@@ -200,10 +207,11 @@ class StreamedSpeech:
                 return
             self._silence(stream)  # stopped or the call left: nothing more will play
             return
-        if stream.utterances and not (previous := stream.utterances[-1][1]).done():
-            await asyncio.wait({previous})  # the last segment is still playing out: never layer the two
-            if stream.aborted or stream.talked_over:
-                return
+        # This turn's last segment or an earlier reply may still be playing out. Waited for here, not in
+        # ``begin``: only a write in flight keeps ``StreamingTTSConsumer.wait_complete`` from giving up.
+        await self.wait_turn(stream.guild_id, lambda: stream.aborted or stream.talked_over)
+        if stream.aborted or stream.talked_over:
+            return
         self._open_utterance(stream, pcm)
 
     def _open_utterance(self, stream: CallStream, pcm: bytes) -> None:

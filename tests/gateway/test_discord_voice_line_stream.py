@@ -115,6 +115,80 @@ async def test_a_cancelled_command_reply_goes_quiet(in_call):
     voice.more.set()
 
 
+def _command():
+    return MessageEvent(source=SOURCE, text="/status", message_type=MessageType.VOICE, message_id="m1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("breaks", ["scope", "config"])
+async def test_a_command_reply_that_cannot_be_set_up_still_leaves_its_text(in_call, monkeypatch, breaks):
+    """An error out of here would end the reply before its text was sent."""
+    voice = Voice()
+    adapter, mixer = in_call(voice)
+
+    def refuse(*_args):
+        raise RuntimeError("no such profile")
+
+    if breaks == "scope":
+        adapter.gateway_runner = SimpleNamespace(_async_profile_scope_for_source=refuse)
+    else:
+        monkeypatch.setattr("tools.tts_tool._load_tts_config", refuse)
+    delivered = []
+    assert await voice_reply.speak_streamed(adapter, _command(), "The new session is ready.", delivered.append) is None
+    assert delivered == [] and voice.asked == [] and mixer.children == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", ["streamed", "file"])
+async def test_a_reply_waits_for_the_one_still_playing(in_call, second):
+    """A streamed reply returns while its audio still plays: the next must not talk over it."""
+    voice = Voice()
+    voice.more.set()
+    adapter, mixer = in_call(voice)
+    assert await voice_reply.speak_streamed(adapter, _command(), "The new session is ready.", print) is True
+    assert mixer.speech_active  # returned with the first reply still playing
+    first = mixer.children[0]
+    if second == "file":
+        played = []
+
+        async def play_file(_gid, _path):
+            played.append(mixer.speech_active)
+            return True
+        adapter.play_in_voice_channel = play_file
+        await adapter.play_tts(str(CHAT), "0.2")
+        assert played == [False]
+        return
+    layered = []
+    attach = mixer.attach_speech_stream
+
+    def watched(child):
+        layered.append(mixer.speech_active)
+        attach(child)
+    mixer.attach_speech_stream = watched
+    assert await voice_reply.speak_streamed(adapter, _command(), "The model is switched now.", print) is True
+    await async_wait_until(lambda: not mixer.speech_active, what="the second reply played out")
+    assert layered == [False] and len(mixer.children) == 2
+    assert min(first.queued, mixer.children[1].queued) > 0.59  # both whole
+
+
+@pytest.mark.asyncio
+async def test_a_reply_cancelled_while_it_waits_its_turn_is_never_heard(in_call):
+    voice = Voice()
+    adapter, mixer = in_call(voice)
+    first = asyncio.ensure_future(voice_reply.speak_streamed(adapter, _command(), "The new session is ready.", print))
+    await async_wait_until(lambda: mixer.speech_active, what="the first reply playing")
+    second = asyncio.ensure_future(voice_reply.speak_streamed(adapter, _command(), "The model is switched now.", print))
+    await async_wait_until(lambda: len(adapter.voice_streamed_speech._streams) == 2, what="the second reply waiting")
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    await async_wait_until(lambda: len(adapter.voice_streamed_speech._streams) == 1, what="the second reply given up")
+    voice.more.set()
+    assert await asyncio.wait_for(first, 10) is True
+    await async_wait_until(lambda: not mixer.speech_active, what="the first reply played out")
+    assert len(mixer.children) == 1
+
+
 @pytest.mark.asyncio
 async def test_with_streamed_speech_off_nothing_is_streamed(in_call):
     voice = Voice()

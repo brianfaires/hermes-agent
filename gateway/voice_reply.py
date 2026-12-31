@@ -97,23 +97,29 @@ async def _speak_as_made(adapter, source, text_content: str, record_delivery: Ca
         return None
     from gateway.streaming_tts_consumer import StreamingTTSConsumer
     from tools.tts_tool import _load_tts_config
-    async with _profile_scope(adapter, source):
-        speech = StreamingTTSConsumer(adapter, source.chat_id, _load_tts_config(), asyncio.get_running_loop())
-        if not speech.active:
-            return None
-        speech.start()
-        speech.on_delta(adapter.prepare_tts_text(text_content))
-        speech.finish()
-        # Waited on from outside: cancelling the reply then stops its speech instead of being swallowed.
-        waiting = asyncio.ensure_future(speech.wait_complete())
-        try:
-            await asyncio.wait({waiting})
-        except asyncio.CancelledError:
-            speech.abort("the reply was cancelled")
-            raise
-        if not speech.done:
-            speech.abort("streaming TTS finalisation timeout")
-    if not speech.suppress_whole_file:
+    speech = None
+    try:
+        async with _profile_scope(adapter, source):
+            speech = StreamingTTSConsumer(adapter, source.chat_id, _load_tts_config(), asyncio.get_running_loop())
+            if not speech.active:
+                return None
+            speech.start()
+            speech.on_delta(adapter.prepare_tts_text(text_content))
+            speech.finish()
+            # Waited on from outside: cancelling the reply then stops its speech instead of being swallowed.
+            waiting = asyncio.ensure_future(speech.wait_complete())
+            try:
+                await asyncio.wait({waiting})
+            except asyncio.CancelledError:
+                speech.abort("the reply was cancelled")
+                raise
+            if not speech.done:
+                speech.abort("streaming TTS finalisation timeout")
+    except Exception as err:  # never fail the text reply: the older paths speak it if nothing played
+        logger.warning("[%s] Speaking the reply as it is made failed: %s", adapter.name, err, exc_info=True)
+        if speech is not None:
+            speech.abort("the reply failed")
+    if speech is None or not speech.suppress_whole_file:
         return None
     record_delivery(SendResult(success=True))
     await report_voice_reply(adapter, source, None)  # audio played: re-arm the failure notice
