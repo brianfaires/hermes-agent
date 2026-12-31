@@ -1,7 +1,8 @@
 """Spoken progress lines in a call: the queue behind ``gateway/voice_progress.py``.
 
-A turn's short mid-turn commentary ("Checking the logs.") reaches the adapter as one synthesized
-file per line. :class:`VoiceProgressLines` plays them one at a time in the order they were written,
+A turn's short mid-turn commentary ("Checking the logs.") or approval request reaches the adapter as one
+synthesized file per line, or as audio still being synthesized (``gateway/voice_line_stream.py``), which
+plays as it arrives. :class:`VoiceProgressLines` plays them one at a time in the order they were written,
 never over other speech (an ack, an earlier line, the reply) and never while someone in the call is
 talking; a line not yet started is dropped once the reply starts, the call changes, the turn ends or
 it goes stale. A line plays as a closed :class:`MixerSpeech` under the call's mic guard like every
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from plugins.platforms.discord.voice.streamed_reply import TALKED_OVER, MixerSpeech
+from plugins.platforms.discord.voice.streaming_sink import LiveLine
 
 logger = logging.getLogger(__name__)
 
@@ -131,11 +133,11 @@ class VoiceProgressLines:
             return "it went stale"
         return None
 
-    async def play(self, ticket: ProgressTicket, audio_path: Optional[str], *,
+    async def play(self, ticket: ProgressTicket, audio: Any, *,
                    still_current: Optional[Callable[[], bool]] = None,
                    turn_working: Optional[Callable[[], bool]] = None) -> bool:
-        """Speak one line in its turn: after the lines queued before it, never over other speech,
-        never started while someone is talking. Not started once a reply started since it was
+        """Speak one line (its file or its ``LineStream``; None when it has no audio) in its turn: after
+        the lines queued before it, never over other speech, never started while someone is talking. Not started once a reply started since it was
         queued, the call changed, ``turn_working`` turned false (the answer is ready) or it went
         stale; cut when ``still_current`` turns false (the turn was interrupted). Always releases
         the ticket. True when the line played."""
@@ -152,12 +154,13 @@ class VoiceProgressLines:
         try:
             if ticket.prev is not None:
                 await asyncio.shield(ticket.prev)
-            if audio_path is None:
+            if audio is None:
                 return skip(self._stale(ticket, mixer, still_current, turn_working) or "speech synthesis failed")
             if reason := self._stale(ticket, mixer, still_current, turn_working):
                 return skip(reason)
             voice_mixer = self._voice_mixer()
-            pcm = await asyncio.to_thread(voice_mixer.decode_to_pcm, audio_path)
+            live = None if isinstance(audio, str) else LiveLine(audio, float(adapter.STREAMED_TTS_STALL_SECONDS))
+            pcm = await asyncio.to_thread(voice_mixer.decode_to_pcm, audio) if live is None else live.pcm()
             if not pcm:
                 return skip("the synthesized audio did not decode")
             deadline = time.monotonic() + self.WAIT_SECONDS
@@ -176,28 +179,20 @@ class VoiceProgressLines:
                                       name="progress-line")
             if speech is None:
                 return skip("the voice call closed")
-            speech.close()
+            if live is None:
+                speech.close()
             if ticket.waiting:
                 ticket.waiting = False
                 state.waiting -= 1
             state.playing = speech
             ticket.started_at = time.monotonic()
             logger.info("[%s] Playing voice progress line (guild=%d)", adapter.name, gid)
-            limit = time.monotonic() + speech.remaining_seconds() + float(adapter.PLAYBACK_TIMEOUT_PADDING)
-            while not speech.done:
-                if still_current is not None and not still_current():
-                    logger.info("[%s] Voice progress line cut: the turn was interrupted (guild=%d)", adapter.name, gid)
-                    ticket.cut_reason = "the turn was interrupted"
-                    break
-                if time.monotonic() > limit:
-                    ticket.cut_reason = "playback timed out"
-                    break
-                await asyncio.sleep(0.05)
+            ticket.cut_reason = await self._play_out(gid, speech, live, still_current)
             if hold.stopped:
                 logger.info("[%s] Voice progress line cut: someone started talking (guild=%d)", adapter.name, gid)
                 ticket.cut_reason, ticket.talked_over = TALKED_OVER, True
             speech.abort()  # a no-op once it played out
-            ticket.delivery = speech.delivery()
+            ticket.delivery = speech.delivery() if live is None else live.delivery(speech)
             if ticket.cut_reason is None and ticket.delivery[0]:
                 ticket.cut_reason = ("your reply started" if state.yield_cut is speech
                                      else "the voice call ended" if getattr(mixer, "closed", False)
@@ -213,6 +208,24 @@ class VoiceProgressLines:
                 state.playing = None
             await guard.aclose()
             self.release(ticket)
+
+    async def _play_out(self, gid: int, speech: MixerSpeech, live: Optional[LiveLine],
+                        still_current: Optional[Callable[[], bool]]) -> Optional[str]:
+        """Until the line ended, fed as it arrives when ``live``; why it stopped early, if it did."""
+        adapter, limit = self._adapter, None
+        while not speech.done:
+            if still_current is not None and not still_current():
+                logger.info("[%s] Voice progress line cut: the turn was interrupted (guild=%d)", adapter.name, gid)
+                return "the turn was interrupted"
+            if live is not None and not live.closed:
+                await live.feed(speech)
+                continue
+            now = time.monotonic()
+            limit = limit or now + speech.remaining_seconds() + float(adapter.PLAYBACK_TIMEOUT_PADDING)
+            if now > limit:
+                return "playback timed out"
+            await asyncio.sleep(0.05)
+        return live.cut_reason if live is not None else None
 
     async def yield_to_reply(self, guild_id: int) -> None:
         """A reply is about to play in the call: drop lines that have not started, and let one that

@@ -83,6 +83,45 @@ class Upsampler:
         return out.tobytes()
 
 
+class LiveLine:
+    """One spoken line (``gateway/voice_line_stream.py``) fed to its utterance while it is still being
+    synthesized."""
+
+    def __init__(self, stream: Any, stall_seconds: float):
+        self._stream, self._stall_seconds = stream, stall_seconds
+        self._upsampler = Upsampler() if stream.audio_format.sample_rate == 24000 else None
+        self._starved_since: Optional[float] = None
+        self.closed = False  # nothing more to feed: the utterance plays out
+        self.cut_reason: Optional[str] = None  # why the end of the line will never play
+
+    def pcm(self) -> bytes:
+        """What arrived since the last call, as the mixer plays it."""
+        pcm = self._stream.take()
+        return self._upsampler.feed(pcm) if self._upsampler is not None else pcm
+
+    async def feed(self, speech: MixerSpeech) -> None:
+        """Hand over what arrived, close ``speech`` once that was all of it (or the rest is not
+        coming), else wait for more."""
+        if pcm := self.pcm():
+            speech.append(pcm)
+        now = time.monotonic()
+        self._starved_since = (self._starved_since or now) if speech.starved else None
+        if self._stream.ended:
+            self.cut_reason = "a later part could not be synthesized" if self._stream.failed else None
+        elif self._starved_since is not None and now - self._starved_since > self._stall_seconds:
+            self.cut_reason = "a later part stalled"
+        else:
+            await self._stream.wait(_POLL_SECONDS)
+            return
+        self.closed = True
+        speech.close()
+
+    def delivery(self, speech: MixerSpeech) -> tuple[bool, float, Optional[float]]:
+        """``speech.delivery()``, cut with no full length when the rest of the line never came."""
+        cut, heard, total = speech.delivery()
+        return (cut, heard, total) if self.closed and self.cut_reason is None else (True, heard, None)
+
+
 @dataclass(eq=False)
 class CallStream(StreamingTTSHandle):
     """One turn's streamed speech in a call: the open utterance, every one it opened, and how it ended."""

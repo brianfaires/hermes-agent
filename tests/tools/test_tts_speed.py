@@ -65,6 +65,7 @@ class TestElevenLabsSpeed:
         client = mock_import.return_value.return_value
         client.voices.get_settings.return_value.model_dump.return_value = stored
         client.text_to_speech.convert.side_effect = lambda **kw: iter([b"audio"])
+        client.text_to_speech.convert_as_stream.side_effect = lambda **kw: iter([b"audio"])
         return client
 
     def _kwargs(self, tts_config, tmp_path, stored=None):
@@ -170,11 +171,11 @@ class TestElevenLabsSpeed:
 
         with patch("tools.tts_tool._import_elevenlabs") as mock_import:
             client = self._client(mock_import, {"stability": 0.4})
-            client.text_to_speech.convert.side_effect = lambda **kw: iter([b"pcm"])
+            client.text_to_speech.convert_as_stream.side_effect = lambda **kw: iter([b"pcm"])
             streamer = streaming.ElevenLabsStreamer({}, {"speed": 1.1})
             assert list(streamer.stream("hi")) == [b"pcm"]
             assert list(streamer.stream("again")) == [b"pcm"]
-            assert client.text_to_speech.convert.call_args.kwargs["voice_settings"] == {"stability": 0.4, "speed": 1.1}
+            assert client.text_to_speech.convert_as_stream.call_args.kwargs["voice_settings"] == {"stability": 0.4, "speed": 1.1}
             assert client.voices.get_settings.call_count == 1  # once per voice, not per sentence
 
     def test_streamer_uses_global_speed(self):
@@ -183,7 +184,7 @@ class TestElevenLabsSpeed:
         with patch("tools.tts_tool._import_elevenlabs") as mock_import:
             client = self._client(mock_import, {"stability": 0.4})
             assert list(streaming.ElevenLabsStreamer({"speed": 0.9}, {}).stream("hi")) == [b"audio"]
-            assert client.text_to_speech.convert.call_args.kwargs["voice_settings"] == {"stability": 0.4, "speed": 0.9}
+            assert client.text_to_speech.convert_as_stream.call_args.kwargs["voice_settings"] == {"stability": 0.4, "speed": 0.9}
 
 
 # ---------------------------------------------------------------------------

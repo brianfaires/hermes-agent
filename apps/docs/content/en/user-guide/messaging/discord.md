@@ -1040,6 +1040,21 @@ Memo mode (`/voice memo`), calls without the mixer and calls with Grok Voice kee
 whole-reply path. Set `voice_streamed_speech: false` to synthesize each reply once the model
 finishes, as before. Read when the bot joins a call.
 
+Approval requests, progress lines and the answers to spoken commands play the same way: as the provider
+makes them, not once their audio is complete.
+
+#### When speech sounds choppy
+
+Every stretch of speech in a call leaves one line in `agent.log`:
+
+```text
+Voice playback: guild=... kind=streamed-speech played_s=9.2 gaps=1 gap_ms=260 longest_gap_ms=260 gaps_at_s=1.0 late_frames=0 longest_frame_ms=22
+```
+
+`gaps` are silences where the audio ran out mid-speech (the voice provider or the model was slower than
+playback). `late_frames` are 20 ms frames this machine sent more than 40 ms after the one before (it was
+too busy). With both at 0, the audio left the machine whole and was broken up on the way to you.
+
 
 ### Voice Channel Listening
 
