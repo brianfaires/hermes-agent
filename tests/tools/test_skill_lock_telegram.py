@@ -722,6 +722,39 @@ def test_hidden_characters_are_marked_in_the_inline_prompt_and_the_diff_command(
     assert len(prompt.calls) == 1
 
 
+def test_hidden_characters_are_marked_in_a_rewrites_description_wherever_it_is_listed(home, monkeypatch):
+    hidden = _HIDDEN.replace("\x07", "")  # YAML refuses a control character
+    marks = "".join(f"⟨U+{ord(ch):04X}⟩" for ch in hidden)
+    prompt = _Prompt("timeout")
+    rewrite = SKILL.replace("A locked skill.", f"A{hidden}locked skill.")
+    with _cli(monkeypatch, prompt), _telegram({"error": "Telegram send failed: Forbidden"}):
+        skill_manage(name="locked-skill", action="edit", content=rewrite)
+    (asked,) = prompt.calls
+    for text in (asked.splitlines()[0], handle_pending_subcommand(wa.SKILLS, ["pending"])):
+        assert f"A{marks}locked skill." in text and not set(hidden) & set(text)
+
+
+@pytest.mark.parametrize("bom, eol, said", [
+    ("", "\r\n", "8 carriage returns (Windows line endings)"),
+    ("\ufeff", "\n", "a byte-order mark (U+FEFF)"),
+    ("\ufeff", "\r\n", "8 carriage returns (Windows line endings) and a byte-order mark (U+FEFF)"),
+], ids=["crlf", "bom", "both"])
+@pytest.mark.parametrize("call", [dict(action="edit", content=SKILL), PATCH], ids=["rewrite", "patch"])
+def test_an_edit_that_drops_line_endings_or_a_bom_says_so(home, monkeypatch, bom, eol, said, call):
+    exact = bom + SKILL.replace("\n", eol)
+    (home / "locked-skill" / "SKILL.md").write_bytes(exact.encode())
+    prompt = _Prompt("timeout")
+    with _cli(monkeypatch, prompt), _telegram({"error": "Telegram send failed: Forbidden"}):
+        res = json.loads(skill_manage(name="locked-skill", **call))
+    shown = handle_pending_subcommand(wa.SKILLS, ["diff", res["pending_id"]])
+    for text in (*prompt.calls, shown):
+        assert f"This also removes {said} from SKILL.md" in text and "no textual change" not in text
+    assert len(prompt.calls) == 1
+    # Writing the file exactly as it is changes nothing, and says nothing.
+    same = {"payload": {"action": "edit", "name": "locked-skill", "content": exact}}
+    assert wa.skill_pending_diff(same) == "(no textual change)"
+
+
 def test_a_marked_edit_applies_its_original_characters(home, monkeypatch):
     res, _sent = _requested(monkeypatch, **_HIDING)
     rec = wa.get_pending(wa.SKILLS, res["pending_id"])
