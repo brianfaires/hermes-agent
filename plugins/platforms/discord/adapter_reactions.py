@@ -1,8 +1,16 @@
-"""Discord processing reactions: 👀 while a message is handled, then ✅ or ❌ by its outcome."""
+"""Discord reactions, both ways.
+
+Outbound: 👀 while a message is handled, then ✅ or ❌ by its outcome.
+
+Inbound: an authorized human's reaction to one of this bot's messages reaches the conversation as their
+turn, ``[Reacted 👍 to message 472]``, as on Telegram (``telegram_reactions``). It passes the gates of a
+typed message and is never a slash command, a native exec approval or a prompt answer.
+"""
 from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
@@ -17,6 +25,9 @@ class DiscordReactionsMixin:
     _resolve_channel: Any
     _record_discord_processing_start: Any
     _record_discord_processing_complete: Any
+    _evaluate_slash_authorization: Any
+    _build_slash_event: Any
+    handle_message: Any
 
     async def _add_reaction(self, message: Any, emoji: str) -> bool:
         """Add an emoji reaction to a Discord message."""
@@ -81,3 +92,39 @@ class DiscordReactionsMixin:
                 await self._add_reaction(message, "✅")
             elif outcome == ProcessingOutcome.FAILURE:
                 await self._add_reaction(message, "❌")
+
+    async def on_raw_reaction_add(self, payload: Any) -> None:
+        """Deliver a reaction to this bot's own message as the reacting human's turn, or drop it.
+
+        Only the bot whose message is marked takes the turn, so a reaction counts as addressed wherever
+        a reply to that message would. Discord sends no reaction time, so unlike Telegram there is no
+        age limit: one missed in a short disconnect arrives when the connection resumes.
+        """
+        bot_id = self._client.user.id
+        if payload.message_author_id != bot_id or payload.user_id == bot_id:
+            return
+        channel = await self._resolve_channel(payload.channel_id)
+        # A server event carries the member; a DM names only the user's id.
+        user = payload.member if payload.guild_id else (
+            self._client.get_user(payload.user_id) or await self._client.fetch_user(payload.user_id))
+        if user is None or user.bot:
+            return
+        # The slash gate and builder read only who and where: same checks, session and prompt inputs
+        # as a message typed here.
+        actor = SimpleNamespace(
+            channel=channel, channel_id=payload.channel_id, user=user, guild=getattr(channel, "guild", None))
+        if not self._evaluate_slash_authorization(actor)[0]:
+            return
+        target = str(payload.message_id)
+        try:
+            reacted_to = (await channel.fetch_message(payload.message_id)).content or None
+        except Exception as e:  # health: allow BLE001 -- the turn still names the message by id
+            logger.info("[%s] reaction target %s is unreadable (%s)", self.name, target, type(e).__name__)
+            reacted_to = None
+        emoji = payload.emoji.name if payload.emoji.is_unicode_emoji() else "a custom emoji"
+        event = self._build_slash_event(actor, f"[Reacted {emoji} to message {target}]")
+        event.raw_message = None  # not an interaction: nothing to defer or answer
+        event.reply_to_message_id = event.reply_anchor_override = target
+        event.reply_to_text, event.reply_to_is_own_message = reacted_to, True
+        event.allow_gateway_control = False
+        await self.handle_message(event)
