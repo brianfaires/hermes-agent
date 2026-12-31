@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional
 from gateway.call_policy import note_tts_chars, note_turn_start
 from gateway.call_policy.echo import note_spoken
 from gateway.platforms.base_auto_tts import _profile_scope, _synthesize
+from gateway.voice_line_stream import open_line_stream
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +92,8 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
                               still_current: Callable[[], bool],
                               turn_working: Optional[Callable[[], bool]] = None, *, whole: bool = False,
                               on_talked_over: Optional[Callable[[], None]] = None) -> bool:
-    """Synthesize ``line`` in ``source``'s profile secret scope (#145151) and play it in its turn.
+    """Synthesize ``line`` in ``source``'s profile secret scope (#145151) and play it in its turn: as it
+    is made where the call takes streaming speech, else once its file is ready.
     ``still_current`` turns false when the turn is interrupted or superseded; ``turn_working`` when
     the agent has its answer (a line not yet started is then dropped). Never raises; True when it
     played (``whole``: to its end, not cut off). ``on_talked_over`` is called when the call
@@ -107,11 +109,16 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
     written = time.monotonic()
     requested: Optional[str] = None
     paths: list[str] = []
+    stream = None
     try:
         try:
             from gateway.platforms.base import build_auto_tts_output_path
             from tools.tts_tool import check_tts_requirements
-            if still_current() and lines.ticket_current(ticket):  # no paid request for a dead line
+            wanted = still_current() and lines.ticket_current(ticket)  # no paid request for a dead line
+            if wanted and (stream := await open_line_stream(adapter, source, line)) is not None:
+                note_tts_chars(adapter, source.chat_id, len(line))
+                note_spoken(adapter, source.chat_id, line)
+            elif wanted:
                 async with _profile_scope(adapter, source):
                     if check_tts_requirements():
                         requested = build_auto_tts_output_path(adapter.platform)
@@ -120,7 +127,7 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
                         note_spoken(adapter, source.chat_id, line if paths else "")
         except Exception:  # a line that fails to synthesize still releases its place below
             logger.warning("[%s] Voice progress line synthesis failed", adapter.name, exc_info=True)
-        spoken = await lines.play(ticket, paths[0] if paths else None,
+        spoken = await lines.play(ticket, stream or (paths[0] if paths else None),
                                   still_current=still_current, turn_working=turn_working)
         _record_outcome(adapter, guild_id, line, ticket, speaker)
         recorded = True
@@ -134,6 +141,8 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
         logger.warning("[%s] Voice progress line failed", adapter.name, exc_info=True)
         return False
     finally:
+        if stream is not None:
+            stream.stop()
         lines.release(ticket)
         if not recorded:  # cancelled or failed before its outcome was known
             ticket.cut_reason = ticket.drop_reason = "the turn was interrupted"

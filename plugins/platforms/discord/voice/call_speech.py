@@ -26,6 +26,7 @@ from plugins.platforms.discord.voice.announcer import VoiceAnnouncer
 from plugins.platforms.discord.voice.call_trace import DiscordCallTraceMixin
 from plugins.platforms.discord.voice.heard_cue import DiscordHeardCueMixin
 from plugins.platforms.discord.voice.mic_guard import MicGuard
+from plugins.platforms.discord.voice.playback_meter import measure
 from plugins.platforms.discord.voice.quiet_progress import QuietProgress
 from plugins.platforms.discord.voice.streamed_reply import close_clip_source, play_clips
 from plugins.platforms.discord.voice.streaming_sink import StreamedSpeech
@@ -173,6 +174,7 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
                 continue
             if not self.is_in_voice_channel(gid):
                 break
+            await self.voice_streamed_speech.wait_turn(gid)
             self._voice_log.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
             return SendResult(success=await self.play_in_voice_channel(gid, audio_path))
         else:
@@ -192,6 +194,8 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         synthesizing the call's acknowledgements."""
         async with self._owner_scope():
             discord_cfg = await asyncio.to_thread(_config_section, "discord")
+        if self.voice_mixer_active(guild_id):
+            measure(self._voice_mixers[guild_id], guild_id)
         self.voice_mic_guard.join(guild_id, discord_cfg)
         self.voice_streamed_speech.join(guild_id, discord_cfg)
         self.voice_quiet_progress.join(guild_id, discord_cfg)
@@ -244,9 +248,10 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         ``complete`` is the producer's word that every clip arrived (for the delivery ledger)."""
         gid = self._streaming_voice_guild(chat_id)
         mixer = self._voice_mixers.get(gid) if gid is not None else None
-        if mixer is None:
+        if gid is None or mixer is None:
             await close_clip_source(clips)
             return SendResult(success=False, error="not in a mixed voice call")
+        await self.voice_streamed_speech.wait_turn(gid)
         return SendResult(success=await play_clips(self, self._mixer_module(), gid, mixer, clips, complete))
 
     async def _text_to_speech(self, phrase: str, audio_path: str) -> dict[str, Any]:

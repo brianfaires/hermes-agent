@@ -233,7 +233,10 @@ def _capped(chunks: Iterator[bytes], label: str) -> Iterator[bytes]:
 
 @register("elevenlabs")
 class ElevenLabsStreamer(StreamingTTSProvider):
-    """ElevenLabs chunked HTTP → pcm_24000 (the original reference path)."""
+    """ElevenLabs chunked HTTP → pcm_24000 (the original reference path).
+
+    The ``/stream`` endpoint, not ``convert``: ``convert`` also answers in chunks, but sends the first
+    only when the clip is nearly done (measured 6.1 s against 1.0 s for 240 characters)."""
 
     @staticmethod
     def available() -> bool:
@@ -249,7 +252,7 @@ class ElevenLabsStreamer(StreamingTTSProvider):
         client = _import_elevenlabs()(api_key=api_key, **_elevenlabs_environment_kwargs(self.section))
         voice_id = self.section.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID)
         try:
-            yield from client.text_to_speech.convert(
+            yield from client.text_to_speech.convert_as_stream(
                 text=text, voice_id=voice_id,
                 model_id=self.section.get("streaming_model_id",
                                           self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID)),

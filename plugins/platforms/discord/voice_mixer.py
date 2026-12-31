@@ -13,7 +13,7 @@ import os
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import discord
 
@@ -131,6 +131,7 @@ class StreamSpeechChild:
         self._fade_done = 0
         self._buf = bytearray()
         self._ended = False
+        self.starving = False  # the last frame read was a wait for audio, not audio
         self._lock = threading.Lock()
 
     def feed(self, pcm: bytes) -> None:
@@ -178,6 +179,7 @@ class StreamSpeechChild:
 
     def read_frame(self) -> Optional[np.ndarray]:
         with self._lock:
+            self.starving = not self._ended and len(self._buf) < FRAME_SIZE
             if len(self._buf) < FRAME_SIZE:
                 if self._ended and self._buf:
                     chunk = bytes(self._buf) + b"\x00" * (FRAME_SIZE - len(self._buf))
@@ -243,6 +245,9 @@ class VoiceMixer(discord.AudioSource):
         # audible after silence: a call trace's "first audio" (gateway/call_policy/trace.py).
         self.on_speech_heard: Optional[Callable[[], None]] = None
         self._speech_heard = False
+        # Told of every frame of speech and of its end, under the lock, to log how smoothly it played
+        # (voice/playback_meter.py).
+        self.meter: Optional[Any] = None
         # The cue lane (:meth:`play_cue`): a short sound played as is, outside the speech lane.
         self._cue, self._cue_pos = b"", 0
 
@@ -375,6 +380,8 @@ class VoiceMixer(discord.AudioSource):
             self._speech_ended_at = self._clock()
         self._speech_active = self._speech_heard = False
         self._duck_release_left = self._duck_release_frames
+        if self.meter is not None:
+            self.meter.end()
 
     def _speech_level_ramp(self, size: int):
         """Per-sample speech gain for this frame: from where the last frame ended to the target."""
@@ -384,32 +391,38 @@ class VoiceMixer(discord.AudioSource):
         np = _require_numpy()
         return np.linspace(start, self._speech_level, size, dtype=np.float32)
 
+    def _speech_frame_locked(self) -> Optional[np.ndarray]:
+        """This tick's speech, or None. Drops exhausted one-shots; keeps starving streams
+        (finished=False despite a None frame)."""
+        acc: Optional[np.ndarray] = None
+        still_live: list[MixerChild] = []
+        starving, kind = True, ""
+        for child in self._speech:
+            frame = child.read_frame()
+            if frame is None:
+                if not child.finished:
+                    still_live.append(child)
+                continue
+            starving = starving and getattr(child, "starving", False)
+            kind = kind or getattr(child, "name", "clip")
+            acc = frame if acc is None else acc + frame
+            still_live.append(child)
+        self._speech = still_live
+        if acc is not None and self.meter is not None:
+            self.meter.frame(kind, acc, starving)
+        return acc
+
     def read(self) -> bytes:
         """One 20 ms mixed PCM frame (always FRAME_SIZE bytes) — never b"", which would stop
         discord.py's player; the mixer must run for the lifetime of the connection."""
         with self._lock:
             if self._closed:
                 return SILENCE_FRAME
-            acc: Optional[np.ndarray] = None
-
-            # Speech children. Drop exhausted one-shots; keep starving
-            # streams (finished=False despite a None frame). Ducking follows
-            # audibility: engaged while any child produced a frame this tick,
-            # released as soon as none did — so a starving realtime stream
-            # lets the ambient bed swell back between sentences.
-            audible = False
-            if self._speech:
-                still_live: list[MixerChild] = []
-                for child in self._speech:
-                    frame = child.read_frame()
-                    if frame is None:
-                        if not child.finished:
-                            still_live.append(child)
-                        continue
-                    audible = True
-                    acc = frame if acc is None else acc + frame
-                    still_live.append(child)
-                self._speech = still_live
+            # Ducking follows audibility: engaged while any child produced a
+            # frame this tick, released as soon as none did — so a starving
+            # realtime stream lets the ambient bed swell back between sentences.
+            acc = self._speech_frame_locked()
+            audible = acc is not None
             if acc is not None and (self._speech_level != 1.0 or self._speech_level_now != 1.0):
                 acc = acc * self._speech_level_ramp(acc.size)
             if audible and not self._speech_heard and self.on_speech_heard is not None and acc.any():
@@ -465,6 +478,8 @@ class VoiceMixer(discord.AudioSource):
             self._ambient = None
             self._speech.clear()
             self._speech_active = False
+            if self.meter is not None:
+                self.meter.end()
 
 
 def ambient_bed_pcm(fx_cfg: dict) -> Optional[bytes]:

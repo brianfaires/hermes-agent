@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 
 from gateway.call_policy import SpokenReply, note_tts_chars, spoken_line
 from gateway.call_policy.echo import note_spoken
+from gateway.platforms.base import AudioFormat, SendResult
 from gateway.platforms.base_auto_tts import _profile_scope, _synthesize, report_voice_reply
 
 logger = logging.getLogger("gateway.platforms.base_auto_tts")  # log-record parity with the origin module
@@ -87,6 +88,44 @@ async def _plan_clips(adapter, source, text_content: str) -> list[str]:
         return []
 
 
+async def _speak_as_made(adapter, source, text_content: str, record_delivery: Callable) -> Optional[bool]:
+    """Speak a finished reply (a command's answer) as the provider makes it, through the stream a reply
+    still being written uses. True once all of it is with the call, which plays on; None when the call
+    or the provider does not stream, or nothing became audible."""
+    supports = getattr(adapter, "supports_streaming_tts", None)
+    if not callable(supports) or not supports(source.chat_id, AudioFormat()):
+        return None
+    from gateway.streaming_tts_consumer import StreamingTTSConsumer
+    from tools.tts_tool import _load_tts_config
+    speech = None
+    try:
+        async with _profile_scope(adapter, source):
+            speech = StreamingTTSConsumer(adapter, source.chat_id, _load_tts_config(), asyncio.get_running_loop())
+            if not speech.active:
+                return None
+            speech.start()
+            speech.on_delta(adapter.prepare_tts_text(text_content))
+            speech.finish()
+            # Waited on from outside: cancelling the reply then stops its speech instead of being swallowed.
+            waiting = asyncio.ensure_future(speech.wait_complete())
+            try:
+                await asyncio.wait({waiting})
+            except asyncio.CancelledError:
+                speech.abort("the reply was cancelled")
+                raise
+            if not speech.done:
+                speech.abort("streaming TTS finalisation timeout")
+    except Exception as err:  # never fail the text reply: the older paths speak it if nothing played
+        logger.warning("[%s] Speaking the reply as it is made failed: %s", adapter.name, err, exc_info=True)
+        if speech is not None:
+            speech.abort("the reply failed")
+    if speech is None or not speech.suppress_whole_file:
+        return None
+    record_delivery(SendResult(success=True))
+    await report_voice_reply(adapter, source, None)  # audio played: re-arm the failure notice
+    return True
+
+
 async def speak_streamed(adapter, event, text_content: str, record_delivery: Callable) -> Optional[bool]:
     """Speak a reply as it synthesizes, on an adapter that can play clips as they land (a mixed
     Discord call): ``plan_reply_clips`` cuts it into sentence clips, synthesized in order two at a
@@ -95,12 +134,16 @@ async def speak_streamed(adapter, event, text_content: str, record_delivery: Cal
 
     ``None`` when this path does not apply or nothing became audible (one clip only, the first
     clip failed, the call went away): the caller synthesizes the whole reply as before. A later
-    clip failing ends the reply after what already played; it never restarts from the top."""
+    clip failing ends the reply after what already played; it never restarts from the top.
+
+    A call that takes streaming speech hears it as it is made instead (:func:`_speak_as_made`)."""
     probe: Any = getattr(adapter, "streams_tts_for_chat", None)
     play: Any = getattr(adapter, "play_tts_clips", None)
     source = event.source
     if not (callable(probe) and callable(play) and probe(source.chat_id)):
         return None
+    if await _speak_as_made(adapter, source, text_content, record_delivery):
+        return True
     from gateway.platforms.base import build_auto_tts_output_path  # base imports this module
     clips = await _plan_clips(adapter, source, text_content)
     if len(clips) < 2:
