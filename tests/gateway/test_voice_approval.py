@@ -77,8 +77,9 @@ def test_a_hedge_a_question_or_another_target_is_still_no_answer(said):
 
 
 @pytest.mark.parametrize("said", ["Yes", "Agree", "Sure", "Of course", "Go for it"])
-def test_no_word_for_yes_approves_a_command_that_was_not_read_out_or_heard(said):
-    assert spoken_answer(said, "z" * 200, heard=True) is None
+def test_a_word_for_yes_approves_only_a_request_that_was_asked_to_its_end(said):
+    assert spoken_answer(said, "z" * 200, heard=True) == APPROVED  # asked, though the command is only in the chat
+    assert spoken_answer(said, ONE, heard=False, begun=True) is None
     assert spoken_answer(said, ONE, heard=False) is None
     assert spoken_answer(said, ONE, heard=False, shown=True) is None
 
@@ -140,10 +141,14 @@ def test_what_is_approved_survives_the_real_speech_cleanup(command, hears):
     "git checkout 73688014f78", "export API_KEY=*** -v", "<write_file> (plugin approval rule)", "ls\nmake deploy", "echo \u0430", "<write to /u/73688014f78.md>",
     "<write to /a/1.md, /a/2.md, /a/3.md, /a/4.md, /a/5.md>",
 ])
-def test_a_target_the_call_would_not_hear_is_left_to_the_chat_and_needs_approve(command):
+def test_a_target_the_call_would_not_hear_is_left_to_the_chat_and_takes_every_answer(command):
     assert "I can't read out in full; see the chat" in approval_line(command, "why")
-    assert spoken_answer("Yes", command, heard=True) is None
-    assert spoken_answer("Approve", command, heard=True) == APPROVED
+    for said in ("Yes", "Agreed", "Go ahead.", "Approve"):
+        assert spoken_answer(said, command, heard=True) == APPROVED
+    for said in ("No", "Nope", "Denied", "Don't"):
+        assert spoken_answer(said, command, heard=True) == ("deny", "")
+    for said in ("Yes, if it's small", "Yes?", "I approve writing to notes.md", "Not sure"):
+        assert spoken_answer(said, command, heard=True) is None
 
 
 @pytest.mark.parametrize("said,expected", [
@@ -178,11 +183,6 @@ def test_a_sentence_cut_off_by_a_pause_grants_nothing(said):
     assert spoken_answer(said, SHELL, heard=True) is None
 
 
-def test_yes_is_not_enough_for_a_command_that_was_not_read_out():
-    assert spoken_answer("Yes", "z" * 200, heard=True) is None
-    assert spoken_answer("Approve", "z" * 200, heard=True) == APPROVED
-
-
 def test_side_talk_does_not_deny():
     assert spoken_answer("Don't forget the milk", SHELL, heard=True) is None
 
@@ -194,6 +194,52 @@ def test_the_line_names_files_with_their_folder_and_keeps_long_commands_out():
     assert approval_line(SHELL, "touches production") == \
         "I need your approval to run make deploy. Reason: touches production."
     assert "zzzz" not in approval_line("z" * 200, "touches production")
+
+
+@pytest.mark.parametrize("reason,hears", [
+    ("recursive delete (long flag)", "Reason: recursive delete."),
+    ("[machine: laptop] recursive delete; SQL DROP", "Reason: recursive delete, and more in the chat."),
+    (gate._CODE_GATES["execute_code"][1], "Reason: running a Python script."),
+    (gate._CODE_GATES["browser_exec"][1], "Reason: running a browser script."),
+    ("locked skill edit, approve once or deny. Full diff: /skills diff 12", "Reason: editing a locked skill."),
+    ("Deletes the event. It cannot be undone.", "Reason: Deletes the event. It cannot be undone."),
+    ("Sends mail e.g. to the whole team", "Reason: Sends mail e.g. to the whole team."),
+    ("a scanner's long explanation " * 9 + "; SQL DROP", "Reason: SQL DROP, and more in the chat."),
+    ("Reads a file. Write to protected agent-instruction file(s): a.md. These files " + "x" * 70, "The reason is in the chat."),
+    ("a plugin's own explanation " * 9, "The reason is in the chat."),
+    ("moves /home/u/a.txt away", "The reason is in the chat."),  # the call would not hear the path
+    ("", "The reason is in the chat."),
+])
+def test_the_reason_is_a_few_whole_words_or_left_to_the_chat(reason, hears):
+    assert approval_line(SHELL, reason) == f"I need your approval to run make deploy. {hears}"
+
+
+def test_every_known_danger_has_a_short_reason_that_is_never_cut():
+    from approval.detection.patterns import DANGEROUS_PATTERNS
+    for _pattern, danger in DANGEROUS_PATTERNS:
+        reason = approval_line(SHELL, danger).removeprefix("I need your approval to run make deploy. ")
+        said = reason.removeprefix("Reason: ").removesuffix(".")
+        assert reason == "The reason is in the chat." or \
+            (len(said) <= 70 and set(said.removesuffix(", and more in the chat").split()) <= set(danger.split())), reason
+
+
+@pytest.mark.parametrize("paths,command,hears", [
+    (["/u/work/agents.md"], "z" * 200, "Reason: writing to an agents dot md file."),
+    (["/u/work/SOUL.md"], "z" * 200, "Reason: writing to a SOUL dot md file."),
+    (["/u/a/AGENTS.md", "/u/b/CLAUDE.md"], "z" * 200, "Reason: writing to agent instruction files."),
+])
+def test_a_shell_write_to_an_instruction_file_is_asked_in_a_few_words(monkeypatch, paths, command, hears):
+    """The gate's own text, so rewording it for the chat cannot bring the long version back into the call."""
+    from tools.builtin.files import guards
+
+    asked = []
+    monkeypatch.setattr(gate, "_gateway_notify_cb", lambda _key: lambda _data: None)
+    monkeypatch.setattr("approval.gateway_wait._await_gateway_decision",
+                        lambda _key, _cb, data, **_kw: asked.append(data) or {"resolved": True, "choice": "deny"})
+    guards._request_protected_instruction_approval([p.rsplit("/", 1)[-1] for p in paths], "t", paths, command=command)
+    assert "approval is always required" in asked[0]["description"]  # the card keeps all of it
+    assert approval_line(asked[0]["command"], asked[0]["description"]) == \
+        f"I need your approval to run a command I can't read out in full; see the chat. {hears}"
 
 
 class _Agent:
@@ -446,8 +492,30 @@ async def test_an_answer_is_judged_against_what_was_read_out_not_the_unmasked_co
     asks, request_id = voice_approval.spoken_approvals(call.runner), entry.data["request_id"]
     asks.expect(request_id, "export API_KEY=***")
     asks._asks[request_id].heard = True
-    assert voice_approval.spoken_approval_answer(call.runner, call.say("Yes"), call.key) is None
-    assert voice_approval.spoken_approval_answer(call.runner, call.say("Approve"), call.key) == APPROVED
+    said = "I approve export api key abc"
+    assert voice_approval.spoken_approval_answer(call.runner, call.say(said), call.key) is None
+    assert voice_approval.spoken_approval_answer(call.runner, call.say("Yes"), call.key) == APPROVED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said,result", [("No.", "deny"), ("Yes.", None)])
+async def test_a_request_talked_over_can_be_refused_but_not_granted(call, monkeypatch, said, result):
+    """Brian's "No." 5 s into a 16 s request: it was not heard to its end, but he was answering it."""
+    monkeypatch.setattr(voice_approval, "_RETRY_SECONDS", 0.0)
+
+    async def talked_over(*_args, on_talked_over=None, **_kw):
+        on_talked_over()
+        return False
+
+    monkeypatch.setattr(voice_approval, "speak_progress_line", talked_over)
+    entry = _wait_for(call, "z" * 200)
+    turn = SimpleNamespace(_runner=call.runner, _ctx=SimpleNamespace(source=call.source, session_key=call.key),
+                           _schedule=lambda coro, _why: asyncio.ensure_future(coro))
+    voice_approval.ask_approval_aloud(turn, entry.data["request_id"], "z" * 200, "why")
+    asks = voice_approval.spoken_approvals(call.runner)
+    await async_wait_until(lambda: asks.begun(entry.data["request_id"]))
+    assert await call.runner._route_plaintext_approval_while_busy(call.say(said), call.key) is (result is not None)
+    assert entry.result == result
 
 
 @pytest.mark.asyncio
@@ -456,6 +524,17 @@ async def test_a_second_approve_does_not_grant_a_request_not_read_out_yet(call):
     voice_approval.spoken_approvals(call.runner).expect(entry.data["request_id"])
     assert not await call.runner._route_plaintext_approval_while_busy(call.say("Approve"), call.key)
     assert not entry.event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_deny_command_may_refuse_the_request_it_was_said_over(call):
+    first, _second = _wait_for(call), _wait_for(call, SHELL)
+    asks, request_id = voice_approval.spoken_approvals(call.runner), first.data["request_id"]
+    asks.expect(request_id, ONE)
+    assert voice_approval.approval_for_command(call.runner, call.key, "/deny") is None
+    asks.talked_over(request_id)
+    assert voice_approval.approval_for_command(call.runner, call.key, "/deny") == request_id
+    assert voice_approval.approval_for_command(call.runner, call.key, "/approve") is None
 
 
 @pytest.mark.asyncio

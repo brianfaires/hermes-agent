@@ -502,8 +502,9 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
         if not consult and asks.being_asked(waiting) and transcript.startswith("/approve"):
             logger.info("Spoken approval ignored: the waiting request has not been read out yet (guild=%s)", guild_id)
             return
-        # A second "approve" is not a repeat once the next approval has been asked aloud.
-        if not consult and not asks.heard(waiting) and self._is_duplicate_voice_transcript(binding, user_id, transcript):
+        # A second "approve" or "no" is not a repeat once the next approval has been asked aloud.
+        asked = asks.heard(waiting) or asks.begun(waiting)
+        if not consult and not asked and self._is_duplicate_voice_transcript(binding, user_id, transcript):
             logger.info("Suppressing duplicate voice transcript for guild=%s user=%s (%d chars)",
                         guild_id, user_id, len(transcript))
             return

@@ -4,9 +4,10 @@ utterance answers it or asks about it.
 Speech is a looser channel than a tapped button, so :func:`spoken_answer` only grants what was plainly
 granted: the word "approve" with nothing else in the sentence but filler or the request's own target
 ("I approve writing to agents.md"). A sentence that names another target, asks something, or hedges is
-no answer. A bare "yes" (or "agreed", "sure") counts only for a request the call heard in full, a bare "approve" also for one
-that could only be shown in the chat; before that, only an answer that names the request counts, since
-the rest may be meant for something else. Refusing is easier than granting, on purpose.
+no answer. A bare "yes" (or "agreed", "sure") counts once the request was read out to its end, also when that
+had to leave the command itself to the chat; a bare "approve" also when the call has no voice to ask with.
+Before that, only an answer that names the request counts, since the rest may be meant for something else.
+Refusing is easier than granting, on purpose: "no" counts as soon as the call heard the request begin.
 """
 
 from __future__ import annotations
@@ -20,8 +21,14 @@ from speech.synthesis.text_normalize import prepare_spoken_text
 # A command longer than this is not read out: the line gives its reason and points at the chat.
 _MAX_SPOKEN_COMMAND = 80
 _MAX_SPOKEN_FILES = 4
-_MAX_REASON = 160
+_MAX_REASON = 70
 _WRITE_TO = "<write to "  # how the file gates display their request
+# Why a request was stopped, for the gates whose text is made for the chat; the others say it in a few words.
+_INSTRUCTION_FILES = re.compile(r"(?:Shell command: )?Write to protected agent-instruction file\(s\): (.+?)\. These files ")
+_SHORT_REASONS = {
+    "execute_code script execution": "running a Python script",
+    "browser_exec script execution": "running a browser script",
+    "locked skill edit": "editing a locked skill"}
 
 _APPROVE = frozenset({"approve", "approved"})
 _YES = frozenset({"yes", "yeah", "yep", "yup"})
@@ -121,14 +128,15 @@ def _names_request(named: set[str], command: str) -> bool:
     return named <= everything and all(name and name <= named for name in files or [everything])
 
 
-def spoken_answer(text: str, command: str, *, heard: bool, shown: bool = False) -> Optional[tuple[str, str]]:
+def spoken_answer(text: str, command: str, *, heard: bool, shown: bool = False,
+                  begun: bool = False) -> Optional[tuple[str, str]]:
     """``("approve", "")``, ``("deny", <what they said>)`` or None when *text* does not plainly answer
     the request to run *command*. ``heard``: that request was read out in the call to its end;
-    ``shown``: it could not be, and only the chat has it."""
+    ``shown``: it could not be, and only the chat has it; ``begun``: the call heard part of it."""
     words = _drop_lead_in(_words(text))
     if not words or text.rstrip().endswith("?"):
         return None
-    if _refuses(words, heard or shown):
+    if _refuses(words, heard or shown or begun):
         # "No, put it in notes.md" carries its reason to the agent; a bare "no" has none.
         return "deny", " ".join(text.split()) if len(words) > 2 else ""
     said = set(words)
@@ -137,8 +145,7 @@ def spoken_answer(text: str, command: str, *, heard: bool, shown: bool = False) 
     if said & _APPROVE:
         named = said - _APPROVE - _FILLER
         return ("approve", "") if (_names_request(named, command) if named else heard or shown) else None
-    if heard and _spoken_target(command) and (said & (_YES | _AGREE) or _starts(words, _GO)) \
-            and _YES_PHRASE.fullmatch(" ".join(words)):
+    if heard and (said & (_YES | _AGREE) or _starts(words, _GO)) and _YES_PHRASE.fullmatch(" ".join(words)):
         return "approve", ""
     return None
 
@@ -195,18 +202,33 @@ def _spoken_target(command: str) -> Optional[str]:
     return f"write to {' and '.join(files)}"
 
 
+def _short_reason(reason: str) -> Optional[str]:
+    """*reason* in a few words ("writing to an agents dot md file"), or None when only the chat can give it."""
+    if match := _INSTRUCTION_FILES.match(reason):
+        names = list(dict.fromkeys(_spelled(path.rsplit("/", 1)[-1]) for path in match[1].split(", ")))
+        if len(names) > 1 or names[0] is None:
+            return "writing to agent instruction files"
+        return f"writing to {'an' if names[0][0].lower() in 'aeiou' else 'a'} {names[0]} file"
+    # "[machine: x] recursive delete (long flag); SQL DROP": one of the findings, whole, without its asides.
+    text = re.sub(r"\s*(?:\([^()]*\)|\[[^\[\]]*\])", "", " ".join(reason.split())).strip()
+    if short := next((short for known, short in _SHORT_REASONS.items() if text.startswith(known)), None):
+        return short
+    findings = [finding.rstrip(".") for finding in text.split("; ")]
+    said = next((f for f in findings if 0 < len(f) <= _MAX_REASON and prepare_spoken_text(f, max_chars=None) == f), None)
+    return f"{said}, and more in the chat" if said and len(findings) > 1 else said
+
+
 def approval_line(command: str, reason: str) -> str:
     """The spoken request. A file is named with its folder (the chat has the whole path); a short
     command is read out, one that is long or hard to say is left to the chat, and both give the reason
-    they were stopped."""
-    reason = " ".join(reason.split())
-    if len(reason) > _MAX_REASON:
-        reason = reason[:_MAX_REASON].rsplit(" ", 1)[0]
+    they were stopped in a few words (the chat has all of it)."""
     target, writes = _spoken_target(command), _targets(command)
     if target is None:
         target = f"{'write to files' if writes else 'run a command'} I can't read out in full; see the chat"
-    wants = f"{target}." if writes else f"{target}. Reason: {reason.rstrip('.')}."
-    return f"I need your approval to {wants}"
+    if writes:
+        return f"I need your approval to {target}."
+    short = _short_reason(reason)
+    return f"I need your approval to {target}. {f'Reason: {short}' if short else 'The reason is in the chat'}."
 
 
 def question_line(question: str, choices: Optional[list[str]]) -> str:
