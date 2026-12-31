@@ -89,11 +89,12 @@ def progress_line(adapter: Any, text: str) -> Optional[str]:
 
 async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: str,
                               still_current: Callable[[], bool],
-                              turn_working: Optional[Callable[[], bool]] = None, *, whole: bool = False) -> bool:
+                              turn_working: Optional[Callable[[], bool]] = None, *, whole: bool = False,
+                              on_cut: Optional[Callable[[], None]] = None) -> bool:
     """Synthesize ``line`` in ``source``'s profile secret scope (#145151) and play it in its turn.
     ``still_current`` turns false when the turn is interrupted or superseded; ``turn_working`` when
     the agent has its answer (a line not yet started is then dropped). Never raises; True when it
-    played (``whole``: to its end, not cut off)."""
+    played (``whole``: to its end, not cut off). ``on_cut`` is called when only part of it was heard."""
     lines = adapter.voice_progress_lines
     speaker = getattr(source, "user_id", None)
     ticket = lines.reserve(guild_id)  # before any await: keeps the written order
@@ -122,6 +123,9 @@ async def speak_progress_line(adapter: Any, source: Any, guild_id: int, line: st
                                   still_current=still_current, turn_working=turn_working)
         _record_outcome(adapter, guild_id, line, ticket, speaker)
         recorded = True
+        if on_cut is not None and ticket.delivery is not None and ticket.delivery[0] \
+                and ticket.delivery[1] >= AUDIBLE_SECONDS:
+            on_cut()
         if spoken and ticket.started_at is not None:
             logger.info("[%s] Voice progress line started %.1fs after it was written (%d chars)",
                         adapter.name, ticket.started_at - written, len(line))

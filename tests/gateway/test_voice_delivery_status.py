@@ -341,6 +341,21 @@ class TestAdapterRecordsOutcomes:
         assert '"Reading the config now."' in body and "HEARD in full" not in body
 
     @pytest.mark.asyncio
+    async def test_only_a_line_heard_in_part_is_reported_as_cut_to_its_caller(self, decode, tts):
+        adapter, cuts = _adapter(), []
+        decode.pcm = _AnyPcm(0.2)
+        await asyncio.wait_for(_speak(adapter, "Heard.", on_cut=lambda: cuts.append("heard")), 5)
+        await _speak(adapter, "Dropped.", still_current=lambda: False, on_cut=lambda: cuts.append("dropped"))
+        decode.pcm = _AnyPcm(2.0)
+        current = [True]
+        task = asyncio.ensure_future(_speak(adapter, "Cut.", still_current=lambda: current[0],
+                                            on_cut=lambda: cuts.append("cut")))
+        await _played_for(adapter._voice_mixers[111], 0.3)
+        current[0] = False
+        await asyncio.wait_for(task, 5)
+        assert cuts == ["cut"]
+
+    @pytest.mark.asyncio
     async def test_line_cut_when_the_reply_takes_over(self, decode, tts):
         adapter = _adapter()
         adapter.voice_progress_lines.YIELD_SECONDS = 0.1

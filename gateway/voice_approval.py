@@ -45,6 +45,7 @@ class _Ask:
     command: str = ""  # as it was put to the call (redacted): what an answer is judged against
     owed: bool = True  # to be spoken (again)
     heard: bool = False  # spoken to its end at least once
+    begun: bool = False  # spoken in part: someone talked over it, maybe to refuse it
     unspeakable: bool = False  # the call has no voice for it: only the chat shows it
     answering: int = 0  # questions being answered: the request waits for them, then is asked again
     # Something else was said to the call since it was read out: until it is again, a "yes" may be meant
@@ -61,6 +62,15 @@ class SpokenApprovals:
     def heard(self, request_id: Any) -> bool:
         ask = self._asks.get(str(request_id))
         return ask is not None and ask.heard
+
+    def begun(self, request_id: Any) -> bool:
+        ask = self._asks.get(str(request_id))
+        return ask is not None and ask.begun
+
+    def cut_off(self, request_id: str) -> None:
+        """The call heard the request begin, then someone talked over it: enough to refuse it, not to grant it."""
+        if (ask := self._asks.get(request_id)) is not None:
+            ask.begun = True
 
     def being_asked(self, request_id: Any) -> bool:
         """True while the request is still to be read out: until then an "approve" is not for it."""
@@ -155,10 +165,10 @@ def spoken_approvals(runner: Any) -> SpokenApprovals:
 
 
 async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[], bool], *,
-                 whole: bool = True) -> Optional[bool]:
+                 whole: bool = True, on_cut: Optional[Callable[[], None]] = None) -> Optional[bool]:
     """Say *line* in *source*'s call. None when nothing can say it there (no call, spoken lines off, or
     Grok Voice, which speaks its own notice); False when it was no longer wanted or never played (``whole``:
-    to its end; a line cut off is said again)."""
+    to its end; a line cut off is said again, after ``on_cut``)."""
     for _attempt in range(_MAX_ATTEMPTS):
         guild_id, adapter = runner._voice_ack_guild_for(source), runner._delivery_adapter_for(source)
         if not still_wanted():
@@ -168,7 +178,8 @@ async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[],
         session_for = getattr(adapter, "voice_realtime_session", None)
         if session_for is not None and session_for(guild_id) is not None:
             return None
-        if await speak_progress_line(adapter, source, guild_id, line, still_wanted, whole=whole):
+        if await speak_progress_line(adapter, source, guild_id, line, still_wanted, whole=whole,
+                                     on_cut=on_cut):
             return True
         await asyncio.sleep(_RETRY_SECONDS)
     logger.warning("A prompt could not be spoken in the call yet; it is in the chat (chat=%s)", source.chat_id)
@@ -190,7 +201,8 @@ def ask_approval_aloud(turn: Any, request_id: Optional[str], command: str, reaso
     line, asks = approval_line(command, reason), spoken_approvals(runner)
     asks.expect(request_id, command)
     if turn._schedule(asks.ask(ctx.session_key or "", request_id,
-                               lambda wanted: _speak(runner, ctx.source, line, wanted)),
+                               lambda wanted: _speak(runner, ctx.source, line, wanted,
+                                                     on_cut=lambda: asks.cut_off(request_id))),
                       "Spoken approval failed to schedule") is None:
         asks.forget(request_id)
 
@@ -227,7 +239,7 @@ def spoken_approval_answer(runner: Any, event: MessageEvent, session_key: str) -
     heard = asks.heard(request_id)
     answer = spoken_answer(event.text or "", asks.command(request_id) or str(pending.get("command") or ""),
                            heard=heard and not asks.interrupted(request_id),
-                           shown=heard or asks.shown_only(request_id))
+                           shown=heard or asks.shown_only(request_id), begun=asks.begun(request_id))
     event.spoken_approval_id = request_id if answer else None
     if answer is None:
         logger.info("Speech during a pending approval was not an answer; asking again (session=%s)", session_key)
