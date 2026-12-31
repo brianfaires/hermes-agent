@@ -95,6 +95,7 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
                 self._handle_voice_channel_input, adapter=adapter)
             adapter._voice_stt_scope = functools.partial(self._voice_capture_scope, adapter)
             adapter._voice_listen_policy = functools.partial(self._voice_listen_policy, adapter)
+            adapter._voice_speaker_paused = functools.partial(self._voice_speaker_paused, adapter=adapter)
         # Grok Voice calls: the adapter offers its side (audio, roster, text channel) as a
         # transport; the session owner lives here in core. Bound once, so a re-bind keeps the calls.
         transport = getattr(adapter, "voice_call_transport", None)
@@ -524,6 +525,7 @@ class GatewayVoiceMixin(GatewayVoiceCallMixin, GatewayVoiceRealtimeMixin):
                         _track_echo(asyncio.get_running_loop().create_task(echo))
         if not consult:  # after the echo: the channel shows what was heard, the turn runs on the request
             transcript = self._join_split_voice_request(source, transcript)
+            self._recall_ahead_soon(source, transcript)  # continues the one begun when they stopped talking
         # Bound text channel's channel_prompt and skills: voice input (consults included) gets the
         # same per-channel context, and a first spoken turn opens the session, the only point skills load.
         # A thread inherits its parent's bindings, as its typed messages do.

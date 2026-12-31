@@ -196,8 +196,17 @@ class MemoryProvider(ABC):
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Formatted recall context for the upcoming turn ("" if none). Must be fast — recall
-        in the background and return cached results; ``session_id`` scopes concurrent sessions."""
+        in the background and return cached results; ``session_id`` scopes concurrent sessions.
+
+        A signature that also names ``timeout`` gets the seconds this turn will wait when that is
+        shorter than usual (a live voice call): return the best you have by then, since a later
+        answer is dropped. It is not passed on other turns."""
         return ""
+
+    def recall_ahead(self, query: str, *, session_id: str = "") -> None:
+        """Start looking up ``query``, which someone in a voice call has probably just finished saying,
+        so the turn's :meth:`prefetch` finds it under way. Return at once. It may never become a turn,
+        or arrive slightly reworded, and it can be called again as the words settle."""
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         """Queue a background recall after each turn; prefetch() consumes it next turn."""

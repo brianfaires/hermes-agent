@@ -211,6 +211,7 @@ manager yields no rows. Do not keep the reader across initializations.
 | `system_prompt_block()` | System prompt assembly | Static provider info |
 | `prefetch(query, *, session_id="")` | Before each API call | Return recalled context |
 | `queue_prefetch(query, *, session_id="")` | After each turn | Pre-warm for next turn |
+| `recall_ahead(query, *, session_id="")` | Someone in a Discord voice call stops talking | Start the lookup early; the turn's `prefetch()` collects it |
 | `sync_turn(user, assistant, *, session_id="", messages=None)` | After each completed turn | Persist conversation |
 | `on_session_end(messages)` | Conversation ends | Final extraction/flush |
 | `on_pre_compress(messages)` | Before context compression | Save insights before discard |
@@ -250,6 +251,18 @@ self.versions.mark_examined(examined)                    # after it succeeds
 
 `mark_examined` clears only the versions that review saw. A scope written again
 while the review ran stays pending for the next one.
+
+### Voice calls
+
+A turn in a live Discord call waits at most 2 seconds for external recall. Name a `timeout`
+keyword in `prefetch(query, *, session_id="", timeout=None)` and it carries that limit, so you can
+return the best you have by then. Without the keyword the call is cut off and the turn gets nothing
+from you. Other turns don't pass it.
+
+`recall_ahead()` runs while the call is still checking whether the speaker has finished, so there is
+time to use before the turn starts. Return at once and do the work on a background thread. The text can
+arrive slightly reworded, be called again as it settles, or never become a turn: don't record anything
+as shown to the user until `prefetch()` returns it.
 
 ### Oversized prefetch results
 

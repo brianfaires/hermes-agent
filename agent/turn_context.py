@@ -29,7 +29,7 @@ from session_rules.turns import (
 from agent.lsp.deferred import forward_to_agent as forward_lsp_verdicts
 from agent.plugin_live_notes import pop_plugin_notices
 from agent.skills_index_delta import stage_skills_index_note
-from agent.stream_diag import turn_trace_mark
+from agent.stream_diag import turn_trace_mark, turn_trace_span
 from agent.prompt_refresh import refresh_warm_prompt
 from agent.prompt_cache_lifecycle.tier import maybe_upgrade_cache_tier
 from agent.message_metadata import (
@@ -224,6 +224,8 @@ def append_notes_to_multimodal_content(content: Any, notes: Optional[str]) -> bo
 # Cron sessions are never auto-titled: cron names its own session and its opener is a delivery hint.
 # Subagent runs get a cheap ``Subagent: <goal>`` title instead of a model call (apply_subagent_title).
 _UNTITLED_PLATFORMS = frozenset({"cron"})
+# Someone in a live call hears every second of the wait; the lookup usually started before the turn.
+_CALL_MEMORY_WAIT_S = 2.0
 
 
 def _maybe_title_session_at_turn_start(
@@ -1190,6 +1192,13 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
     return ""
 
 
+def _call_memory_wait(agent: Any) -> Optional[float]:
+    """This turn's own limit on waiting for memory: set in a live Discord call, else None (the usual one)."""
+    from agent.voice_turn_route import is_live_voice_turn
+    in_call = is_live_voice_turn(agent) and getattr(agent, "platform", None) == "discord"
+    return _CALL_MEMORY_WAIT_S if in_call else None
+
+
 def _memory_turn_start_and_prefetch(
     agent: Any, original_user_message: Any, turn_author: Optional[dict[str, Any]], previous_message: str,
 ) -> str:
@@ -1212,7 +1221,12 @@ def _memory_turn_start_and_prefetch(
     ext_prefetch_cache = ""
     with suppress(Exception):
         if not is_trivial_prompt(_query):
-            ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
+            wait = _call_memory_wait(agent)
+            limit = {} if wait is None else {"timeout": wait}
+            started = time.monotonic()
+            ext_prefetch_cache = agent._memory_manager.prefetch_all(
+                _query, session_id=agent.session_id, **limit) or ""
+            turn_trace_span("memory", started)
     # Deterministic recall indicator via _emit_status so the model can't silently
     # drop injected memory.
     if ext_prefetch_cache:

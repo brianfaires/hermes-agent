@@ -42,6 +42,8 @@ _LEGACY_PRE_COMPRESS_API_VERSION = 1
 # blocks interpreter exit.
 _SYNC_DRAIN_TIMEOUT_S = 5.0
 _EXTERNAL_PREFETCH_TIMEOUT_S = 8.0
+# A provider told how long the turn waits gets this much more to hand over what it has by then.
+_PREFETCH_HANDOVER_S = 0.25
 # A background provider call (sync_turn / queue_prefetch) running longer than this is treated as
 # stuck. Well above the shutdown drain bound and the prefetch timeout so a slow-but-healthy backend
 # is never counted.
@@ -362,8 +364,9 @@ class MemoryManager:
     # providers get just the user's instruction (None for a bare invocation).
     _strip_skill_scaffolding = staticmethod(extract_user_instruction_from_skill_message)
 
-    def prefetch_all(self, query: str, *, session_id: str = "") -> str:
-        """Merge non-empty prefetch context from all providers (failures are non-fatal)."""
+    def prefetch_all(self, query: str, *, session_id: str = "", timeout: Optional[float] = None) -> str:
+        """Merge non-empty prefetch context from all providers (failures are non-fatal). ``timeout``
+        shortens how long the turn waits for an external provider."""
         if self._fork_turn_hooks_suppressed():
             return ""
         clean_query = self._strip_skill_scaffolding(query)
@@ -371,11 +374,25 @@ class MemoryManager:
             return ""
         clean_query = _redact_for_provider(clean_query)
         parts = self._each_provider(
-            "prefetch failed (non-fatal)", lambda p: self._prefetch_provider(p, clean_query, session_id=session_id),
+            "prefetch failed (non-fatal)", lambda p: self._prefetch_provider(
+                p, clean_query, session_id=session_id, timeout=timeout),
         )
         return "\n\n".join(p for p in parts if p and p.strip())
 
-    def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "") -> str:
+    def recall_ahead(self, query: str, *, session_id: str = "") -> None:
+        """Let providers start on a message that is about to become a turn (:meth:`prefetch_all`
+        collects it). Same gates as a prefetch; providers return at once."""
+        if self._fork_turn_hooks_suppressed():
+            return
+        clean_query = self._strip_skill_scaffolding(query)
+        if not clean_query or not self._owner_allows("recall_ahead"):
+            return
+        clean_query = _redact_for_provider(clean_query)
+        self._each_provider("recall_ahead failed (non-fatal)",
+                            lambda p: p.recall_ahead(clean_query, session_id=session_id))
+
+    def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "",
+                           timeout: Optional[float] = None) -> str:
         """Run one provider's prefetch; external providers are bounded by a timeout. A stuck external
         call keeps running on its daemon thread; _PREFETCH_GATE decides whether later turns call again."""
         if provider.name == "builtin":
@@ -384,17 +401,22 @@ class MemoryManager:
         result_box: dict[str, Any] = {}
 
         key = self._registry_key(provider)
+        limit, extra = self._external_prefetch_timeout, {}
+        if timeout is not None and timeout < limit:
+            limit = timeout
+            if self._prefetch_accepts_timeout(provider):
+                extra, limit = {"timeout": timeout}, timeout + _PREFETCH_HANDOVER_S
 
         def _run() -> None:
             try:
-                result_box["value"] = provider.prefetch(query, session_id=session_id) or ""
+                result_box["value"] = provider.prefetch(query, session_id=session_id, **extra) or ""
             except Exception as exc:  # pragma: no cover - re-raised by caller
                 result_box["error"] = exc
             finally:
                 self._PREFETCH_GATE.leave(key, thread, ok="error" not in result_box)
 
         thread = spawn_context_thread(_run, name=f"memory-prefetch-{provider.name}")
-        skipped = self._PREFETCH_GATE.enter(key, thread, self._external_prefetch_timeout)
+        skipped = self._PREFETCH_GATE.enter(key, thread, limit)
         if skipped:
             logger.debug("Memory provider '%s' prefetch skipped (%d stuck, %d in flight)",
                          provider.name, *skipped[:2])
@@ -406,12 +428,12 @@ class MemoryManager:
             self._PREFETCH_GATE.leave(key, thread, ok=False)
             raise
 
-        thread.join(self._external_prefetch_timeout)
+        thread.join(limit)
         if thread.is_alive():
             logger.warning(
                 "Memory provider '%s' prefetch timed out after %.1fs; the call keeps running in the "
                 "background (later turns may skip it while the provider stays stuck)", provider.name,
-                self._external_prefetch_timeout,
+                limit,
             )
             return ""
 
@@ -454,6 +476,12 @@ class MemoryManager:
             lambda p: self._call_unless_stalled(p, lambda: p.queue_prefetch(clean_query, session_id=session_id)),
             providers=providers,
         ), kind="prefetch")
+
+    @staticmethod
+    def _prefetch_accepts_timeout(provider: MemoryProvider) -> bool:
+        """Whether ``prefetch`` names ``timeout``; one that doesn't is cut off from outside."""
+        params = _signature_params(provider.prefetch)
+        return params is not None and (_has_var_kwargs(params) or "timeout" in params)
 
     @staticmethod
     def _provider_sync_accepts(provider: MemoryProvider, keyword: str) -> bool:
