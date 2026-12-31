@@ -471,6 +471,23 @@ def my_callback(job_id: str, execution_id: str, success: bool, error: str | None
 
 **Return value:** Ignored. A callback that raises is logged and skipped; the run is recorded as usual. Callbacks are bounded by `plugins.hook_callback_timeout`; a hung callback is abandoned and never stalls the scheduler beyond that bound.
 
+### `cron_job_changed`
+
+Fires after a cron job is created, edited or removed, once the change is saved, so a plugin can mirror the schedule elsewhere.
+
+```python
+def my_callback(job_id: str, action: str, **kwargs):
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `job_id` | `str` | The job that changed. |
+| `action` | `str` | `create`, `update` (edit, pause, resume, run-now, re-arm) or `remove`. |
+
+**Fires:** in the process that made the change (agent tool, CLI, API, gateway), after the jobs lock is released. An `update` fires only when the name, schedule, enabled state, timezone or repeat budget is written, not for per-run bookkeeping. Changes the scheduler makes itself (advancing the next run, retiring a finished one-shot) do not fire it; reconcile those periodically.
+
+**Return value:** Ignored. A callback that raises is logged and skipped, and callbacks are bounded by `plugins.hook_callback_timeout`; the job change always stands.
+
 ### Shipped plugin-hook catalog
 
 Payload fields below are the exact event-specific fields supplied by each call site. For backward compatibility, `PluginManager` also adds `telemetry_schema_version="hermes.observer.v1"` to every plugin-hook callback. That legacy envelope marker does not mean all hook payloads share one semantic schema; new versioned contracts belong to their concrete event or capability family.
@@ -507,6 +524,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `post_compaction` | Observer | Once per committed compaction, on every path: automatic and manual compaction in the agent loop (CLI, TUI, Desktop, gateway hygiene, overflow recovery), the gateway's `/compress` (`session.mutate compress`), Codex app-server compactions, micro-compaction and proactive tool-result pruning. Not fired for attempts that changed nothing (aborted, blocked, refused). Timeout-bounded; return ignored. | `session_id`, `old_session_id`, `kind`, `reason`, `before_tokens`, `after_tokens`, `messages_removed` | Identifiers and counts only. |
 | `post_curator_run` | Observer | After a curator pass wrote its per-run report (`logs/curator/<run>/run.json` + `REPORT.md`), in the process that ran the pass. Return ignored. | `run_dir`, `run_json_path`, `report_md_path`, `dry_run` | Local filesystem paths; the report names skills. |
 | `post_cron_run` | Observer | Once per completed cron run, after save and delivery; return ignored. | `job_id`, `execution_id`, `success`, `error`, `final_response`, `output_file` | Full final response and output path. |
+| `cron_job_changed` | Observer | After a cron job create, edit or removal is saved; return ignored. | `job_id`, `action` | Job identifier only. |
 | `pre_background_review` | Directive/control | Once per automatic memory/skill review (never `/refine`), after the review fork is built and before its first request. Python plugins only; fail-open. | `model`, `provider`, `routed`, `parent_model`, `parent_provider`, `review_memory`, `session_id`, `platform` | Model routing identifiers only; no conversation content, base URL or credentials. |
 | `agent_loop_stopped` | Observer | Immediately after a real running agent is interrupted — gateway `_interrupt_and_clear_session` or TUI/desktop `session.interrupt`; return ignored. | `session_key`, `platform`, `reason`, `invalidation_reason` | Session/routing identifiers and interruption reasons; no message body. |
 | `on_skill_lifecycle` | Observer | After an authoritative skill-usage state change; return ignored. | `action`, `skill_name`, `provenance`, `task_id`, `session_id`, `use_count`, `reused`, `reuse_after_patch` | Exposes the local skill name and provenance. |

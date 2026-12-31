@@ -2072,6 +2072,7 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 | `post_compaction` | `agent/compaction_events.py` `fire_post_compaction` |
 | `post_curator_run` | `agent/curator.py` `_notify_post_curator_run` |
 | `post_cron_run` | `cron/scheduler_bookkeeping.py` `fire_post_cron_run`, called from `cron/scheduler.py` `_run_one_job_body` (in-process fires and the restart-safe external worker) |
+| `cron_job_changed` | `cron/job_change_hook.py` `notify_job_changed`, called from `create_job`, `update_job`, `rearm_oneshot` and `remove_job` in `cron/jobs.py` |
 | `pre_background_review` | `agent/background_review.py` `_plugin_skips_skill_review`, called from `_run_review_fork` |
 
 ### `pre_llm_call` context injection
