@@ -359,16 +359,19 @@ def _page(title: str, body: str, footer: str, css: str) -> str:
 
 
 def render(sections: list[tuple[str, str, str]], *, title: str = "", footer: str = "",
-           context: int = CONTEXT) -> DiffPage | None:
+           context: int = CONTEXT, name_symbols: str = "") -> DiffPage | None:
     """The diff of ``(label, old, new)`` sections as a page and its PNG, or None when nothing
-    changed. Raises :class:`Unavailable` when this renderer cannot draw it."""
+    changed. Each character of *name_symbols* (emoji a font may lack) is followed by its code point,
+    so it reads even where it draws as an empty box. Raises :class:`Unavailable` when this renderer
+    cannot draw it."""
     diff = unified_diff(sections, context)
     if not diff:
         return None
     if len(diff) > MAX_DIFF_CHARS:
         raise Unavailable(f"the diff is {len(diff)} characters (limit {MAX_DIFF_CHARS})")
     exe, css = _tools()
-    page = _page(title, diff_body(sections, context), footer, css)
+    names = {ord(ch): f"{ch}{_mark(f'U+{ord(ch):04X}')}" for ch in name_symbols}
+    page = _page(title, diff_body(sections, context).translate(names), footer, css)
     with tempfile.TemporaryDirectory(prefix="hermes-diff-html-") as tmp:
         with _Chromium(exe, Path(tmp)) as browser:
             path = Path(tmp) / "diff.html"

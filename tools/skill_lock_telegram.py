@@ -67,6 +67,8 @@ _PICTURE_MAX_CHANGED_CHARS = 10_000  # ~170 wrapped lines on the picture: about 
 _PICTURE_MAX_TOKEN = 200           # one unbroken run of characters in a changed line
 _CAPTION_TEXT_MAX = 300            # gist / skill list, so the caption stays on the picture (1024)
 _PAGE_MIN_CHANGED_LINES = 11       # "over 10 lines" (added + removed) also sends the HTML page
+# Format characters inside emoji (the joiner in a family, the tags in a flag): the page shows each as its code point.
+_EMOJI_FORMAT_CHARS = frozenset(map(chr, (0x200D, *range(0xE0020, 0xE0080))))
 APPROVE_PREFIX = "sk:a:"
 REJECT_PREFIX = "sk:r:"
 
@@ -123,23 +125,31 @@ def _text_diff(changes: list[tuple[str, str, str]]) -> str:
                                                 f"b/{label}")) for label, old, new in changes)
 
 
+def _symbol(ch: str) -> bool:
+    """An emoji or other symbol that never reorders the text around it."""
+    return unicodedata.category(ch) in ("So", "Sk") and unicodedata.bidirectional(ch) in ("ON", "L")
+
+
 def _write_page(record: dict, changes: list[tuple[str, str, str]], title: str,
                 folder: Path) -> tuple[Path | None, int, Path | None]:
     """``(page picture, its height, the page)`` in *folder*, the paths None when not made: the
     page only for a change of more than 10 lines, the picture only when it fits
-    (``diff_html.MAX_HEIGHT``). Neither for a change with a character the fallback font lacks
-    (Chromium has no way to say it drew an empty box, and a box hides the change) nor with a format
-    character (U+202E and kin): Chromium would reorder or hide what the approval binds."""
+    (``diff_html.MAX_HEIGHT``). Chromium has no way to say it drew an empty box, and a box hides the
+    change: an emoji the fallback font lacks gets its code point beside it, and a change with any
+    other such character gets neither. Nor does one with a format character (U+202E and kin) from
+    outside an emoji: Chromium would reorder or hide what the approval binds."""
     try:
         if sum(len(old) + len(new) for _label, old, new in changes) > diff_html.MAX_DIFF_CHARS:
             raise diff_html.Unavailable("the change is too big to compare cheaply")
         removed, added = diff_html.changed_lines(changes)
         changed = "".join(removed + added)
-        if any(unicodedata.category(ch) == "Cf" for ch in changed):
+        if any(unicodedata.category(ch) == "Cf" and ch not in _EMOJI_FORMAT_CHARS for ch in changed):
             raise diff_html.Unavailable("a changed line holds a direction or invisible format character")
-        if missing_glyphs(changed):
+        undrawable = missing_glyphs(changed)
+        if not all(map(_symbol, undrawable)):
             raise diff_html.Unavailable("a changed character may not be drawable")
-        page = diff_html.render(changes, title=title, footer=f"{len(added)} added · {len(removed)} removed")
+        page = diff_html.render(changes, title=title, footer=f"{len(added)} added · {len(removed)} removed",
+                                name_symbols=undrawable)
     except diff_html.Unavailable as exc:
         logger.info("locked skill approval: no diff2html picture for %s (%s); drawing it instead", record["id"], exc)
         return None, 0, None
