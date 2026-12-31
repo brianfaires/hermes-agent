@@ -293,9 +293,11 @@ def _find_skill_path(name: str) -> Optional[Path]:
     return found["path"] if found else None
 
 
-def _staged_base(name: str, target_label: str, staged: Optional[dict[str, dict[str, str]]]) -> str:
+def _staged_base(name: str, target_label: str, staged: Optional[dict[str, dict[str, str]]],
+                 *, exact: bool = False) -> str:
     """What an op diffs against: the content earlier ops of the same batch left in this file,
-    else the on-disk copy (empty for a file that does not exist yet)."""
+    else the on-disk copy (empty for a file that does not exist yet). The copy is read as a patch
+    reads it, newlines and BOM normalized; ``exact`` (fork) keeps both."""
     files = (staged or {}).get(name)
     if files and target_label in files:
         return files[target_label]
@@ -305,8 +307,18 @@ def _staged_base(name: str, target_label: str, staged: Optional[dict[str, dict[s
     with suppress(Exception):
         p = skill_dir / target_label
         if p.exists():
-            return p.read_text(encoding="utf-8-sig")
+            with p.open(encoding="utf-8" if exact else "utf-8-sig", newline="" if exact else None) as f:
+                return f.read()
     return ""
+
+
+def _dropped_bytes_note(exact: str, label: str) -> str:
+    """The carriage returns and byte-order mark in *exact*, which the edit removes and a diff
+    against the normalized text cannot show (fork)."""
+    crs = exact.count("\r")
+    dropped = ([f"{crs} carriage return{'s' if crs > 1 else ''} (Windows line endings)"] if crs else []) + (
+        ["a byte-order mark (U+FEFF)"] if exact.startswith("\ufeff") else [])
+    return f"(This also removes {' and '.join(dropped)} from {label}, not shown below.)\n\n"
 
 
 def skill_pending_diff(
@@ -346,9 +358,14 @@ def skill_pending_diff(
             new = folded
     else:
         new = payload.get("content" if action == "edit" else "file_content") or ""
-    diff = difflib.unified_diff(current.splitlines(keepends=True), new.splitlines(keepends=True),
-                                fromfile=f"a/{target_label}", tofile=f"b/{target_label}")
-    return "".join(diff) or "(no textual change)"
+    note, exact = "", _staged_base(name, target_label, staged, exact=True)
+    if "\r" in new or new.startswith("\ufeff"):
+        current = exact  # line by line: the edit itself writes what normalizing would hide
+    elif exact != current:
+        note = _dropped_bytes_note(exact, target_label)
+    diff = "".join(difflib.unified_diff(current.splitlines(keepends=True), new.splitlines(keepends=True),
+                                        fromfile=f"a/{target_label}", tofile=f"b/{target_label}"))
+    return note + (diff or ("(no other change)" if note else "(no textual change)"))
 
 
 def _fold_patch(base: str, old_string: str, new_string: str, replace_all: Any = False

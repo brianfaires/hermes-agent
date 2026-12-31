@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from typing import List, Optional
 
+from agent.redact_approval_display import reveal_hidden
 from approval import skill_preview, write_approval as wa
 from hermes_cli.skill_write_review import diff_notice, hash_refusal, pending_tag, review_state, skill_failure
 
@@ -23,9 +24,10 @@ def _fmt_pending_list(subsystem: str) -> str:
     for r in records:
         origin = r.get("origin", "foreground")
         tag = " [auto]" if origin == "background_review" else ""
+        summary = r.get("summary", "")
         if subsystem == wa.SKILLS:
-            tag += pending_tag(r)
-        lines.append(f"  {r['id']}{tag}  {r.get('summary', '')}")
+            tag, summary = reveal_hidden(tag + pending_tag(r)), reveal_hidden(summary)
+        lines.append(f"  {r['id']}{tag}  {summary}")
         if subsystem == wa.MEMORY:
             lines.extend(f"      {line}" for line in _matched_entries(r["payload"]))
     lines.append("")
@@ -180,8 +182,8 @@ def _diff(rest: list[str]) -> str:
     if not rec:
         return f"No pending skill write with id '{rest[0]}'."
     notice, show_diff = diff_notice(rec)  # fork
-    return (f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + notice
-            + (wa.skill_pending_diff(rec) if show_diff else ""))
+    return reveal_hidden(f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n\n" + notice
+                         + (wa.skill_pending_diff(rec) if show_diff else ""))
 
 
 _APPROVAL_VALUES = {
