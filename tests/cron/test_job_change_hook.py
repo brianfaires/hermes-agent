@@ -2,6 +2,7 @@
 import pytest
 
 from cron import jobs
+from cron.plugin_api import ensure_named_job
 from hermes_cli.plugins import PluginManager
 
 
@@ -48,3 +49,32 @@ def test_a_raising_observer_does_not_undo_the_change(manager):
     manager._hooks["cron_job_changed"] = [boom]
     job_id = jobs.create_job("say hi", "0 9 * * *")["id"]
     assert jobs.get_job(job_id)["id"] == job_id
+
+
+RECORDER = """
+from hermes_constants import get_hermes_home
+
+
+def register(ctx):
+    def changed(job_id, action, **_kw):
+        (get_hermes_home() / "seen.txt").write_text(f"{action} {job_id}")
+    ctx.register_hook("cron_job_changed", changed)
+"""
+
+
+def test_a_job_made_for_another_home_is_told_to_that_homes_plugins_only(tmp_path, monkeypatch):
+    """Real discovery, in a home whose name holds a literal ``$NAME`` that expands to a second home."""
+    monkeypatch.setenv("HOOK_PROFILE", "other")
+    monkeypatch.setenv("HOOK_PROFILE_NAME", "$HOOK_PROFILE")
+    target, other = tmp_path / "$HOOK_PROFILE", tmp_path / "other"
+    for home in (target, other):
+        plugin = home / "plugins" / "recorder"
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.yaml").write_text("name: recorder\nversion: 1.0.0\ndescription: x\n", encoding="utf-8")
+        (plugin / "__init__.py").write_text(RECORDER, encoding="utf-8")
+        (home / "config.yaml").write_text("plugins:\n  enabled: [recorder]\n", encoding="utf-8")
+
+    job = ensure_named_job("follow-up", prompt="p", schedule="every 1h", home=tmp_path / "$HOOK_PROFILE_NAME")
+
+    assert (target / "seen.txt").read_text(encoding="utf-8") == f"create {job['id']}"
+    assert sorted(p.name for p in other.iterdir()) == ["config.yaml", "plugins"]
