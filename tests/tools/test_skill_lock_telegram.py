@@ -651,8 +651,8 @@ class _Screenshot:
 
 @pytest.mark.parametrize("emoji, shown", [
     ("\u23f3", ["\u23f3", "U+23F3"]),
-    ("\U0001f469\u200d\U0001f4bb", ["\U0001f469", "U+1F469", "U+200D", "\U0001f4bb", "U+1F4BB"]),
-    ("\U0001f3f4\U000e0067\U000e007f", ["\U0001f3f4", "U+1F3F4", "U+E0067", "U+E007F"]),
+    ("\U0001f469\u200d\U0001f4bb", ["\U0001f469", "U+1F469", "⟨U+200D⟩\U0001f4bb", "U+1F4BB"]),
+    ("\U0001f3f4\U000e0067\U000e007f", ["\U0001f3f4", "U+1F3F4", "⟨U+E0067⟩⟨U+E007F⟩"]),
 ], ids=["emoji", "joined", "flag"])
 def test_an_emoji_still_gets_the_picture_and_the_page_and_is_named_there(home, monkeypatch, emoji, shown):
     monkeypatch.setattr(diff_html, "render", _real_render)
@@ -665,15 +665,68 @@ def test_an_emoji_still_gets_the_picture_and_the_page_and_is_named_there(home, m
     assert re.sub(r"<[^>]+>", " ", line).split() == shown  # named, so an empty box or a joiner never hides it
 
 
-@pytest.mark.parametrize("hidden", ["\u202e", "\u2066", "\u200b", "\U00010877"],
-                         ids=["rlo", "lri", "zwsp", "rtl-symbol"])
-def test_a_direction_or_invisible_character_is_never_drawn_by_chromium(home, monkeypatch, hidden):
-    # Chromium reorders bidi text: the picture would not show the bytes the approval binds.
-    pages = _Pages()
-    monkeypatch.setattr(diff_html, "render", pages)
-    _res, (request,) = _requested(monkeypatch, action="patch", old_string="Do the thing",
-                                  new_string=f"Do {hidden}the thing")
-    assert pages.calls == [] and request["buttons"]
+# One of each way to go unseen: override, isolate, zero-width, variation selectors, a filler letter, a
+# no-break space, a control, a right-to-left letter.
+_HIDDEN = "\u202e\u2066\u200b\ufe0f\U000e0100\u3164\u00a0\x07\u05d0"
+_MARKS = [f"⟨U+{ord(ch):04X}⟩" for ch in _HIDDEN]
+_HIDING = dict(action="patch", old_string="Do the thing", new_string=f"Do {_HIDDEN}the thing")
+
+
+def test_hidden_characters_are_marked_on_the_page_chromium_pictures(home, monkeypatch):
+    monkeypatch.setattr(diff_html, "render", _real_render)
+    monkeypatch.setattr(diff_html, "_tools", lambda: ("chromium", ""))
+    pictured = []
+
+    class Screenshot(_Screenshot):
+        def screenshot(self, url):
+            pictured.append(Path(url.removeprefix("file://")).read_text(encoding="utf-8"))
+            return super().screenshot(url)
+
+    monkeypatch.setattr(diff_html, "_Chromium", Screenshot)
+    _res, (request,) = _requested(monkeypatch, **_HIDING)
+    assert request["media"] == _png(900) and request["buttons"]
+    (page,) = pictured
+    assert all(mark in page for mark in _MARKS) and not set(_HIDDEN) & set(page)
+
+
+def test_hidden_characters_are_marked_on_the_drawn_picture(home, monkeypatch):
+    from tools import skill_lock_telegram as slt
+    drawn = []
+    real = slt.render_png
+    monkeypatch.setattr(slt, "render_png", lambda changes, **kw: drawn.append(changes) or real(changes, **kw))
+    _res, (request,) = _requested(monkeypatch, **_HIDING)
+    assert request["media"].startswith(PNG_MAGIC)
+    ((_label, old, new),), = drawn
+    assert old == SKILL and new == SKILL.replace("Do the thing", f"Do {''.join(_MARKS)}the thing")
+
+
+def test_hidden_characters_are_marked_in_a_change_sent_as_text(home, monkeypatch):
+    body = "".join(f"line {i}\n" for i in range(400)) + f"end{_HIDDEN}\n"
+    _res, (sent,) = _requested(monkeypatch, action="write_file", file_path="references/big.md", file_content=body)
+    assert sent["path"].endswith(".diff.txt") and f"+end{''.join(_MARKS)}\n" in sent["media"].decode()
+
+
+def test_hidden_characters_are_marked_in_the_caption():
+    from tools import skill_lock_telegram as slt
+    caption = slt._caption("ang", ["x\u200b"], "rewrite 'x' — a\u202eb", "deadbeef", "0" * 12)
+    assert "x⟨U+200B⟩" in caption and "a⟨U+202E⟩b" in caption and not set(_HIDDEN) & set(caption)
+
+
+def test_hidden_characters_are_marked_in_the_inline_prompt_and_the_diff_command(home, monkeypatch):
+    prompt = _Prompt("timeout")
+    with _cli(monkeypatch, prompt), _telegram({"error": "Telegram send failed: Forbidden"}):
+        res = json.loads(skill_manage(name="locked-skill", **_HIDING))
+    shown = handle_pending_subcommand(wa.SKILLS, ["diff", res["pending_id"]])
+    for text in (*prompt.calls, shown):
+        assert f"+Step 1: Do {''.join(_MARKS)}the thing" in text and not set(_HIDDEN) & set(text)
+    assert len(prompt.calls) == 1
+
+
+def test_a_marked_edit_applies_its_original_characters(home, monkeypatch):
+    res, _sent = _requested(monkeypatch, **_HIDING)
+    rec = wa.get_pending(wa.SKILLS, res["pending_id"])
+    assert "Approved 1" in handle_pending_subcommand(wa.SKILLS, ["approve", rec["id"], record_hash(rec)])
+    assert f"Do {_HIDDEN}the thing" in _text(home)
 
 
 def test_the_footer_counts_the_rows_the_page_draws(home, monkeypatch):

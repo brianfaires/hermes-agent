@@ -1,6 +1,7 @@
-"""Approval-prompt display sanitizer: make hidden content in a command string visible.
+"""Approval-prompt display sanitizers: make hidden content in what a human approves visible.
 
-Re-exported by ``agent.redact``; moved out of it unchanged.
+``sanitize_command_for_display`` is for a command string (re-exported by ``agent.redact``),
+``reveal_hidden`` for the text of a skill edit.
 """
 
 from __future__ import annotations
@@ -57,3 +58,29 @@ def sanitize_command_for_display(text: str | None, *, prose: bool = False) -> st
     out = _APPROVAL_NON_ASCII_RE.sub(lambda m: _escape_approval_run(m.group(), prose), text)
     out = _APPROVAL_BLANK_RE.sub(lambda m: f"\n⟨+{m.group().count(chr(10)) - 1} blank lines⟩\n", out)
     return _APPROVAL_PAD_RE.sub(lambda m: f" ⟨+{len(m.group())} whitespace chars⟩ ", out)
+
+
+# Also drawn as empty space though their category says letter, mark or symbol: the object replacement
+# character, Egyptian blanks, the Khitan filler, the null notehead.
+_REVEAL_BLANK_GLYPHS = _APPROVAL_BLANK_GLYPHS | frozenset("\ufffc\U00013441\U00013442\U00016fe4\U0001d159")
+_REVEAL_CANDIDATE_RE = re.compile(r"[^\t\n\x20-\x7e]")
+
+
+def _hides_or_reorders(ch: str) -> bool:
+    """Draws nothing (or only a space), or changes the order the text around it is drawn in:
+    direction controls, and right-to-left letters and digits."""
+    category = unicodedata.category(ch)
+    return (category[0] in "CZ" or ch in _REVEAL_BLANK_GLYPHS
+            or unicodedata.bidirectional(ch) in ("R", "AL", "AN"))
+
+
+def reveal_hidden(text: str) -> str:
+    """*text* with every character that hides or reorders text replaced by its code point, as in
+    ``⟨U+202E⟩``; tab, newline and the plain space stay, and clean text comes back unchanged.
+    Two different texts never come out alike: a ``⟨U+`` that is already in *text* has its bracket
+    marked too. Display only: what is applied is the original."""
+    def mark(match: re.Match) -> str:
+        ch = match.group()
+        spells_a_mark = ch == "⟨" and text.startswith("U+", match.end())
+        return f"⟨U+{ord(ch):04X}⟩" if spells_a_mark or _hides_or_reorders(ch) else ch
+    return _REVEAL_CANDIDATE_RE.sub(mark, text)

@@ -29,6 +29,7 @@ from typing import Any, Callable, Optional
 
 from agent.delegation_context import is_delegated_child_process_context
 from agent.redact import redact_approval_display
+from agent.redact_approval_display import reveal_hidden
 from approval import context as ctx
 from approval import gate as ap
 from approval import write_approval as wa
@@ -86,7 +87,7 @@ def attended_surface() -> Optional[_Surface]:
 
 
 def _prompt_text(record: dict, name: str, gist: str) -> tuple[str, str]:
-    diff = wa.skill_pending_diff(record)
+    diff = reveal_hidden(wa.skill_pending_diff(record))
     if len(diff) > _EXCERPT_CHARS:
         diff = diff[:_EXCERPT_CHARS] + "\n… (truncated)"
     command = f"Edit locked skill '{name}' once: {gist}\n\n{diff}"

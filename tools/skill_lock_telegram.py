@@ -19,7 +19,9 @@ never through ``approve all``. The lock is never touched.
 The picture is what the user approves, so it shows the whole change or no request is sent: a
 write whose effect cannot be previewed exactly (a patch that would not apply, an op missing its
 arguments) gets none, and a change too big to draw goes as the full unified diff in a text file,
-never a cut-off picture.
+never a cut-off picture. A character that draws nothing or reorders the text around it is replaced
+by its code point (``agent.redact_approval_display.reveal_hidden``) in the picture, the page, the
+text file and the caption alike.
 
 Delivery is best effort: no private Telegram home channel, an unsaved or unpreviewable write, or a
 failed send returns None and the caller keeps its previous behaviour (an attended session's
@@ -39,6 +41,7 @@ from typing import Optional
 
 from agent import diff_html
 from agent.diff_image import missing_glyphs, render_png
+from agent.redact_approval_display import reveal_hidden
 from approval import skill_preview, write_approval as wa
 from approval.context import _get_session_platform, _session_env
 from gateway.config import Platform, load_gateway_config
@@ -67,8 +70,6 @@ _PICTURE_MAX_CHANGED_CHARS = 10_000  # ~170 wrapped lines on the picture: about 
 _PICTURE_MAX_TOKEN = 200           # one unbroken run of characters in a changed line
 _CAPTION_TEXT_MAX = 300            # gist / skill list, so the caption stays on the picture (1024)
 _PAGE_MIN_CHANGED_LINES = 11       # "over 10 lines" (added + removed) also sends the HTML page
-# Format characters inside emoji (the joiner in a family, the tags in a flag): the page shows each as its code point.
-_EMOJI_FORMAT_CHARS = frozenset(map(chr, (0x200D, *range(0xE0020, 0xE0080))))
 APPROVE_PREFIX = "sk:a:"
 REJECT_PREFIX = "sk:r:"
 
@@ -82,6 +83,7 @@ def _origin() -> str:
 
 
 def _clip(text: str) -> str:
+    text = reveal_hidden(text)
     return text if len(text) <= _CAPTION_TEXT_MAX else text[:_CAPTION_TEXT_MAX - 1] + "…"
 
 
@@ -126,26 +128,22 @@ def _text_diff(changes: list[tuple[str, str, str]]) -> str:
 
 
 def _symbol(ch: str) -> bool:
-    """An emoji or other symbol that never reorders the text around it."""
-    return unicodedata.category(ch) in ("So", "Sk") and unicodedata.bidirectional(ch) in ("ON", "L")
+    """An emoji or other symbol."""
+    return unicodedata.category(ch) in ("So", "Sk")
 
 
 def _write_page(record: dict, changes: list[tuple[str, str, str]], title: str,
                 folder: Path) -> tuple[Path | None, int, Path | None]:
-    """``(page picture, its height, the page)`` in *folder*, the paths None when not made: the
-    page only for a change of more than 10 lines, the picture only when it fits
-    (``diff_html.MAX_HEIGHT``). Chromium has no way to say it drew an empty box, and a box hides the
+    """``(page picture, its height, the page)`` of the revealed *changes* in *folder*, the
+    paths None when not made: the page only for a change of more than 10 lines, the picture only
+    when it fits (``diff_html.MAX_HEIGHT``). Chromium has no way to say it drew an empty box, and a box hides the
     change: an emoji the fallback font lacks gets its code point beside it, and a change with any
-    other such character gets neither. Nor does one with a format character (U+202E and kin) from
-    outside an emoji: Chromium would reorder or hide what the approval binds."""
+    other such character gets neither."""
     try:
         if sum(len(old) + len(new) for _label, old, new in changes) > diff_html.MAX_DIFF_CHARS:
             raise diff_html.Unavailable("the change is too big to compare cheaply")
         removed, added = diff_html.changed_lines(changes)
-        changed = "".join(removed + added)
-        if any(unicodedata.category(ch) == "Cf" and ch not in _EMOJI_FORMAT_CHARS for ch in changed):
-            raise diff_html.Unavailable("a changed line holds a direction or invisible format character")
-        undrawable = missing_glyphs(changed)
+        undrawable = missing_glyphs("".join(removed + added))
         if not all(map(_symbol, undrawable)):
             raise diff_html.Unavailable("a changed character may not be drawable")
         page = diff_html.render(changes, title=title, footer=f"{len(added)} added · {len(removed)} removed",
@@ -173,9 +171,12 @@ def _write_page(record: dict, changes: list[tuple[str, str, str]], title: str,
 def _write_media(record: dict, changes: list[tuple[str, str, str]], profile: str, locked: list[str],
                  folder: Path) -> tuple[Path, bool, Path | None]:
     """``(file, send it as a document, HTML page to send after it)``: the whole diff as a picture,
-    or as a unified diff text file when it is too big to draw or cannot be drawn."""
-    title = f"{profile} · {changes[0][0] if len(changes) == 1 else ', '.join(locked)}"
-    png_path, height, html_path = _write_page(record, changes, f"{profile} · {', '.join(locked)}", folder)
+    or as a unified diff text file when it is too big to draw or cannot be drawn. Hidden and
+    reordering characters are revealed here, before any of the three is made."""
+    changes = [(reveal_hidden(label), reveal_hidden(old), reveal_hidden(new)) for label, old, new in changes]
+    names = reveal_hidden(", ".join(locked))
+    title = f"{profile} · {changes[0][0] if len(changes) == 1 else names}"
+    png_path, height, html_path = _write_page(record, changes, f"{profile} · {names}", folder)
     if png_path is not None:
         return png_path, height > _PHOTO_MAX_HEIGHT, html_path
     rendered = None
