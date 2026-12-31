@@ -73,3 +73,28 @@ def test_raising_subscriber_does_not_break_the_auxiliary_call(manager, aux_clien
     response = call_llm(task="compression", messages=[{"role": "user", "content": "summarize"}])
 
     assert response is aux_client.chat.completions.create.return_value
+
+
+START, NOW = {"provider": "anthropic", "model": "turn-start"}, {"provider": "xai-oauth", "model": "grok-4.5"}
+
+
+@pytest.mark.parametrize("agent, bound, named, expected", [
+    (None, START, None, START),  # no turn running: the runtime its caller bound (gateway image analysis)
+    (NOW, START, None, NOW),  # the turn fell back since it started: what it runs on now
+    (START, START, NOW, NOW),  # the caller names the session's runtime (compression, titling)
+    (None, {}, None, {"provider": "", "model": ""}),  # no session: say so, never the config.yaml default
+])
+def test_the_event_names_the_main_model_the_session_runs_on(manager, aux_client, agent, bound, named, expected):
+    from contextlib import nullcontext
+
+    from agent.auxiliary_client import scoped_runtime_main
+    from agent.subagent_lifecycle import bind_subagent_parent
+
+    fired = []
+    for name in ("pre_auxiliary_call", "post_auxiliary_call"):
+        manager.register_hook(name, lambda **kw: fired.append(kw))
+    live = SimpleNamespace(**agent) if agent else None
+    with scoped_runtime_main(bound), bind_subagent_parent(live) if live else nullcontext():
+        call_llm(task="compression", messages=[{"role": "user", "content": "summarize"}], main_runtime=named)
+    assert [(kw["session_provider"], kw["session_model"]) for kw in fired] == [tuple(expected.values())] * 2
+    assert {(kw["provider"], kw["model"]) for kw in fired} == {("openrouter", "mock-model")}

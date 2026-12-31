@@ -850,6 +850,8 @@ class PromptCacheWarmer:
             call, aux_task="cache_warm", metadata={"api_request_id": f"cache-warm-{uuid.uuid4().hex}"},
             client=client, kwargs=kwargs, provider=str(run.billing["provider"] or ""), model=str(run.model or ""),
             api_mode=run.api_mode, normalized=lambda message: self._hook_view(run, message),
+            # This timer thread holds the agent; whatever turn context it copied may be gone or stale.
+            session_route=(getattr(self.agent, "provider", ""), getattr(self.agent, "model", "")),
         )
 
     @staticmethod

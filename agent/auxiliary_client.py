@@ -2471,7 +2471,7 @@ def _relay_aux_call_scope(args: tuple, kwargs: dict):
     token = _RELAY_AUX_CALL_CONTEXT.set({
         "task": str(task or "unknown"),
         "request_id": f"aux-{uuid.uuid4().hex}",
-        "attempt_count": 0,
+        "attempt_count": 0, "names_runtime": kwargs.get("main_runtime") is not None,
         "provider": "",
         "model": "",
         "response_model": None,
