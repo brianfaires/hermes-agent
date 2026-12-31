@@ -1195,7 +1195,7 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
 def _call_memory_wait(agent: Any) -> Optional[float]:
     """This turn's own limit on waiting for memory: set in a live Discord call, else None (the usual one)."""
     from agent.voice_turn_route import is_live_voice_turn
-    in_call = is_live_voice_turn(agent) and getattr(agent, "platform", None) == "discord"
+    in_call = is_live_voice_turn(agent) and agent.platform == "discord"
     return _CALL_MEMORY_WAIT_S if in_call else None
 
 

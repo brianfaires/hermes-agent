@@ -39,7 +39,7 @@ from array import array
 from contextlib import nullcontext
 from typing import Any, Optional
 
-from gateway.call_policy.endpointing import Utterance, holds_real_word, only_backchannel
+from gateway.call_policy.endpointing import holds_real_word, only_backchannel
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 from plugins.platforms.discord.voice_commands import normalize_phrase
 
@@ -53,8 +53,6 @@ _BYTES_PER_SECOND = _RATE * 2
 _OPEN_AFTER_BYTES = _BYTES_PER_SECOND // 4
 # Discord's silence is filled once it outlasts this, then on every poll.
 _SILENCE_FILL_AFTER = 0.1
-# Quiet this long is a pause: longer than the gap between words, well inside the shortest wait.
-_PAUSE_S = 0.3
 # A live session that has not settled by then is abandoned for the upload.
 _FINALIZE_TIMEOUT_S = 5.0
 # The start of an utterance is measured in two halves of this: live transcription can lose words said
@@ -151,8 +149,7 @@ class CallListening:
             self._drop_streams()
 
     def _note_pause(self, ssrc: int, stream: _Stream) -> None:
-        """Tell the gateway what an allowed speaker has said once they go quiet. Someone trailing off
-        ("and", "um") will probably go on, so they get half of their long wait first."""
+        """Tell the gateway what an allowed speaker has said once they pause."""
         said = (stream.transcript() or "").strip()
         paused = getattr(self._adapter, "_voice_speaker_paused", None)
         if said == stream.paused_on or not callable(paused) or not holds_real_word(said):
@@ -160,9 +157,7 @@ class CallListening:
         with self._receiver._lock:
             last = self._receiver._last_packet_time.get(ssrc)
             user_id = self._receiver._ssrc_to_user.get(ssrc) or self._receiver._capture_speaker.get(ssrc, 0)
-        kind, wait = self._policy.wait_for(said)
-        if last is None or not user_id \
-                or time.monotonic() - last < (wait / 2 if kind is Utterance.UNFINISHED else _PAUSE_S):
+        if last is None or not user_id or time.monotonic() - last < self._policy.pause_for(said):
             return
         stream.paused_on = said
         if normalize_phrase(said) in getattr(self._adapter, "_stt_aliases", {}):
