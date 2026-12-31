@@ -37,6 +37,7 @@ from typing import Any, AsyncIterator, Callable, Optional
 
 from gateway.call_policy.barge_in import BargeInAction, BargeInDetector, BargeInThresholds
 from gateway.call_policy.echo import SpokenEcho
+from plugins.platforms.discord.voice.gc_hold import full_collections_held
 from plugins.platforms.discord.voice.live_listen import heard_real_words, note_cut_in, note_over_bot
 
 logger = logging.getLogger(__name__)
@@ -175,7 +176,14 @@ class MicGuard:
 
     @contextlib.asynccontextmanager
     async def bot_speaking(self, guild_id: int, stop: Callable[[], Any]) -> AsyncIterator[SpeechHold]:
-        """Hold the mic while the bot's speech can play; ``stop`` ends that speech on a barge-in."""
+        """Hold the mic while the bot's speech can play; ``stop`` ends that speech on a barge-in. No
+        full garbage collection starts by itself meanwhile (``gc_hold.py``)."""
+        with full_collections_held():
+            async with self._mic_held(guild_id, stop) as hold:
+                yield hold
+
+    @contextlib.asynccontextmanager
+    async def _mic_held(self, guild_id: int, stop: Callable[[], Any]) -> AsyncIterator[SpeechHold]:
         hold = SpeechHold(stop)
         call = self._current(guild_id)
         listening = call is not None and call.barge_in and not call.speakers
