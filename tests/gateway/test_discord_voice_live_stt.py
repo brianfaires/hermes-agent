@@ -4,6 +4,8 @@ cannot open or fails is uploaded as before. The STT session is a fake: no networ
 
 from __future__ import annotations
 
+import logging
+import re
 import struct
 import sys
 import time
@@ -143,3 +145,34 @@ async def test_an_utterance_whose_live_session_fails_is_uploaded(session):
     uploaded.assert_called_once()
     adapter._voice_input_callback.assert_awaited_once_with(
         guild_id=_GUILD, user_id=_USER, transcript="uploaded words")
+
+
+def _level(seconds: float, amplitude: int) -> bytes:
+    """48 kHz stereo at a constant level: ``amplitude`` with alternating sign, both channels."""
+    return struct.pack("<4h", *[amplitude] * 2, *[-amplitude] * 2) * int(seconds * VoiceReceiver.SAMPLE_RATE / 2)
+
+
+async def _loudness_line(caplog, pcm: bytes) -> str:
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fake"))
+    adapter._voice_input_callback = AsyncMock()
+    adapter._voice_text_channels = {_GUILD: 700}
+    with caplog.at_level(logging.INFO, logger="plugins.platforms.discord.voice.live_listen"):
+        await _deliver(adapter, [(_USER, pcm)])
+    adapter._voice_input_callback.assert_awaited_once()  # measuring never costs the utterance
+    [line] = [r.getMessage() for r in caplog.records if "loudness" in r.getMessage()]
+    return line
+
+
+@pytest.mark.asyncio
+async def test_the_log_shows_how_loud_an_utterance_started_against_the_rest(caplog):
+    line = await _loudness_line(caplog, _level(0.4, 100) + _level(0.4, 1000) + _level(2.0, 10000))
+    first, second, rest = map(float, re.search(r"0\.4s (\S+), next 0\.4s (\S+), rest (\S+) dBFS", line).groups())
+    assert "audio 2.80s" in line and f"user={_USER}" in line
+    assert rest - first == pytest.approx(40, abs=0.2) and rest - second == pytest.approx(20, abs=0.2)
+    assert rest == pytest.approx(-10.3, abs=0.1)
+
+
+@pytest.mark.asyncio
+async def test_a_silent_or_very_short_utterance_is_measured_too(caplog):
+    line = await _loudness_line(caplog, bytes(_SECOND_48K_STEREO // 2))
+    assert "audio 0.50s; first 0.4s -90.3, next 0.4s -90.3, rest n/a dBFS" in line

@@ -27,6 +27,7 @@ class TurnContext:
     _thinking_enabled: bool = False
     progress_mode: str = "off"
     progress_grouping: str = "grouped"
+    tool_progress_hidden: frozenset[str] = frozenset()
     tool_progress_enabled: bool = False
     progress_queue: Any = None
     log_queue: Any = None

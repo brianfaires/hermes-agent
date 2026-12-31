@@ -924,6 +924,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # "separate" one message per tool (noisier). Needs tool_progress enabled. Per-platform:
         # display.platforms.<platform>.tool_progress_grouping.
         "tool_progress_grouping": "accumulate",
+        # Tools whose progress lines never reach the chat, e.g. ["terminal", "execute_code"].
+        # Per-platform: display.platforms.<platform>.tool_progress_hidden.
+        "tool_progress_hidden": [],
         # Custom long-running status phrases. Defaults: gateway/assets/status_phrases.yaml.
         # `path`/`paths` = HERMES_HOME-relative YAML files/dirs (or conventional status_phrases.yaml
         # / status_phrases/*.yaml). Keys: status, generic. mode: "append" (default) | "replace".

@@ -1003,10 +1003,11 @@ for at least three seconds of quiet, plays no chime, and is dropped if the work 
 joins a call.
 
 When a tool needs your approval during a call, the bot asks aloud ("I need your approval to write to
-AGENTS dot md in the folder notes. Say approve or deny.") as well as posting the card. Answer by speaking: "approve",
-"yes, go ahead", "I approve writing to agents.md", "deny", or "no, put it in notes.md" (the reason
-reaches the agent). Anything else you say leaves the request open: it waits its turn and the bot asks
-again, as it does every 30 seconds without an answer. A conditional or partial answer ("approve it if the tests pass", or one file of two) approves
+AGENTS dot md in the folder notes.") as well as posting the card. Answer by speaking: "approve", "yes",
+"agreed", "sure, go ahead", "I approve writing to agents.md", "deny", or "no, put it in notes.md" (the reason
+reaches the agent). A question ("what's in it?") is answered right away from the conversation, without
+running anything; the request stays open and is asked again after the answer. Anything else you say waits
+its turn and the bot asks again, as it does every 30 seconds without an answer. A conditional or partial answer ("approve it if the tests pass", or one file of two) approves
 nothing, and "approve" counts only once the request has been read out to its end. A long or hard to
 say command is left to the chat (you hear the reason), so it takes "approve", not just "yes".
 Spoken answers are understood in English. "Stop" still cancels the turn.
@@ -1052,7 +1053,7 @@ discord:
 
 With live transcription the bot transcribes each speaker while they talk and picks the wait from how the words so far end: `finished_ms` after a sentence, a question or a command ("check the logs"), `unfinished_ms` while you trail off or have only said a lead-in ("Oh, and one other thing.", "Actually, no.", "Hold on."), `unclear_ms` otherwise. A reply that is only a backchannel ("Mm-hmm.", "Yeah.", "Got it.") is finished, never trailing off. Words you say over the bot, ducking or stopping it, never get the `finished_ms` wait: they wait at least `unclear_ms`, since people who cut in pause to think. The transcript is ready when the wait ends, so a finished question is answered sooner and a pause mid-thought is not cut off. Live transcription follows `voice.streaming_stt`, the same switch as Desktop Voice Chat (default `auto`: on whenever the STT provider has a live wire and credentials, which `openai`, `xai` and `elevenlabs` do); `off` turns it off for both. Only allowed speakers are transcribed live. An utterance whose live session cannot open or fails, or hears nothing, is transcribed from its recording as before.
 
-Without live transcription every utterance waits `unclear_ms`, so raise it if the bot answers while you are still thinking. The settings are read when the bot joins a call; rejoin after changing them. The gateway log has one line per utterance with the class and wait it ended on (no transcript text).
+Without live transcription every utterance waits `unclear_ms`, so raise it if the bot answers while you are still thinking. The settings are read when the bot joins a call; rejoin after changing them. The gateway log has one line per utterance with the class and wait it ended on (no transcript text), and one with its audio length and how loud its first 0.4 s, next 0.4 s and the rest were, in dBFS (no audio is kept): a start about 25 dB below the rest is one live transcription may miss.
 
 If the bot ends your utterance at a pause and you go on before its reply starts playing, the two parts run as one request: the turn on the first part is interrupted and restarts on both, joined, and the interrupted turn neither says nor posts a "send it again" notice. A reply spoken while the model is still writing it counts as started once its first audio plays. The text channel still shows each part as it was heard. This follows `busy_input_mode: interrupt` (the default); under `queue` or `steer` each part is handled as that mode handles any message sent while the bot is busy.
 

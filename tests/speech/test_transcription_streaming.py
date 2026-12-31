@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
 
+import pytest
 from websockets.sync.server import serve
 
 from speech.transcription import streaming as ts
@@ -56,6 +58,23 @@ def test_live_session_streams_partials_before_end_and_keeps_early_audio():
     assert result == {"success": True, "transcript": "w0 w1", "provider": "xai"}
     assert len(received) == 2
     assert partials[-1] == "w0 w1"
+
+
+@pytest.mark.parametrize(("segments", "transcript"), [
+    ([("Make another edit", ""), ("What's next", "What's next?")], "Make another edit What's next?"),
+    ([("Make another edit", "Make another edit."), ("what's next", "")], "Make another edit. what's next"),
+    ([("Make another", "")], ""),  # nothing committed at all: callers fall back to the recording
+], ids=["first-segment", "last-segment", "whole-utterance"])
+def test_an_empty_elevenlabs_commit_keeps_the_words_its_partials_held(segments, transcript):
+    session = ts.ElevenLabsRealtimeSession("k", "http://127.0.0.1:1/v1", None)
+    result = None
+    for n, (partial, committed) in enumerate(segments, 1):
+        assert result is None, "only the segment committed at the end of the audio is final"
+        session._event({"message_type": "partial_transcript", "text": partial})
+        if n == len(segments):
+            session._end(SimpleNamespace(send=lambda _frame: None))
+        result = session._event({"message_type": "committed_transcript", "text": committed})
+    assert result == {"success": True, "transcript": transcript, "provider": "elevenlabs"}
 
 
 class _Session:

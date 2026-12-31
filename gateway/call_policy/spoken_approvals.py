@@ -1,10 +1,10 @@
 """What a tool approval sounds like in a call: the line that asks for it, and whether the next
-utterance answers it.
+utterance answers it or asks about it.
 
 Speech is a looser channel than a tapped button, so :func:`spoken_answer` only grants what was plainly
 granted: the word "approve" with nothing else in the sentence but filler or the request's own target
 ("I approve writing to agents.md"). A sentence that names another target, asks something, or hedges is
-no answer. A bare "yes" counts only for a request the call heard in full, a bare "approve" also for one
+no answer. A bare "yes" (or "agreed", "sure") counts only for a request the call heard in full, a bare "approve" also for one
 that could only be shown in the chat; before that, only an answer that names the request counts, since
 the rest may be meant for something else. Refusing is easier than granting, on purpose.
 """
@@ -25,10 +25,15 @@ _WRITE_TO = "<write to "  # how the file gates display their request
 
 _APPROVE = frozenset({"approve", "approved"})
 _YES = frozenset({"yes", "yeah", "yep", "yup"})
-_GO = (("go", "ahead"), ("do", "it"))
+# As good as a yes, but not filler: a command with one of these words is still named by it.
+_AGREE = frozenset({"agree", "agreed", "sure", "absolutely", "definitely", "course", "accept", "accepted", "allow",
+                    "confirm", "confirmed"})
+_GO = (("go", "ahead"), ("go", "for", "it"), ("do", "it"))
 # A grant without the word "approve": whole phrases only, so "yeah, it ..." is not one.
 _YES_PHRASE = re.compile(
-    r"(?:(?:yes|yeah|yep|yup|ok|okay|please|thanks|thank you|go ahead(?: and)?"
+    r"(?:(?:yes|yeah|yep|yup|ok|okay|please|thanks|thank you|go ahead(?: and)?|go for it"
+    r"|sure|absolutely|definitely|of course|agreed|accepted|confirmed"
+    r"|(?:i )?(?:agree|accept|allow|confirm)(?: to)?(?: (?:it|that|this))?"
     r"|(?:do|run|write) (?:it|that|this|the command|the files?)(?: now)?)(?: |$))+")
 # Speech drops paths and file names, so what is being approved is spelled out in words.
 _SPELLED = {
@@ -36,13 +41,29 @@ _SPELLED = {
     "|": "pipe", ">": "greater than", "<": "less than", "&": "ampersand", "*": "star", "@": "at",
     "+": "plus", ",": "comma", ";": "semicolon", '"': "quote", "'": "quote", "$": "dollar",
     "(": "open bracket", ")": "close bracket"}
-_NO = frozenset({"no", "nope"})
-_DENY = frozenset({"deny", "denied", "reject", "rejected"})
-_DENY_OPENINGS = (("do", "not"), ("dont",), ("i", "dont"), ("i", "do", "not"))
+_NO = frozenset({"no", "nope", "nah"})
+_DENY = frozenset({"deny", "denied", "reject", "rejected", "decline", "declined"})
+_DENY_OPENINGS = (("do", "not"), ("dont",), ("i", "dont"), ("i", "do", "not"), ("disagree",), ("i", "disagree"),
+                  ("refuse",), ("i", "refuse"), ("never", "mind"), ("nevermind",))
 _NOT_A_REFUSAL = (("no", "problem"), ("no", "worries"))
 # A sentence ending here was cut off by a pause ("Yeah, I ..."): the rest may take it back.
 _DANGLING = frozenset({"i", "and", "the", "a", "to", "of", "for", "my", "so", "do", "in", "um", "uh", "well"})
 _LEAD_IN = frozenset({"uh", "um", "so", "well", "ok", "okay", "alright", "sorry", "hey"})
+# What opens a question even when the transcript has no question mark, and what does only with one.
+_ASKS = frozenset({"what", "whats", "which", "who", "whos", "why", "how", "hows", "where", "wheres", "is", "are",
+                   "does", "did"})
+_ASKS_IF_MARKED = _ASKS | {"do", "should", "was", "were", "has", "have", "will", "would", "can", "could", "isnt", "doesnt"}
+_BEFORE_ASKING = _LEAD_IN | _YES | _NO | {"and", "but", "then", "please", "just", "wait", "hold", "on", "oh", "hmm", "actually"}
+_BEFORE_I_ANSWER = re.compile(r"before i \w+ (?:(?:it|that|this) )?")
+# A clause that asks for work ("can you put it in notes.md", "... and push it"), not for an answer:
+# whoever answers questions cannot do it.
+_CLAUSES = re.compile(r",|\b(?:and|then|but|so)\b")
+_ASKS_FOR_WORK = re.compile(
+    r"(?:can|could|will|would) (?:you|we) (?!(?:please |just )?(?:tell (?:me|us)|explain|describe|recommend|suggest"
+    r"|(?:say|read|repeat) (?:it|that|this))\b)|(?:how about|what about|what if|why not|why dont)\b|.*\binstead\b"
+    r"|tell (?!me|us)|do (?:it|that|this)\b|(?:add|append|call|change|check|commit|create|delete|drop|edit|email|find|fix"
+    r"|get|give|keep|leave|look|make|message|move|open|post|push|put|remind|remove|rename|replace|rerun|revert|run|save"
+    r"|schedule|search|send|set|show|start|switch|take|text|try|update|use|write)\b")
 # Words that hedge, limit or reverse a grant.
 _HEDGES = _NO | _DENY | frozenset({
     "cancel", "not", "dont", "never", "wait", "stop", "hold", "unless", "until", "if", "but", "except", "only",
@@ -71,7 +92,7 @@ def _drop_lead_in(words: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _refuses(words: tuple[str, ...], known: bool) -> bool:
-    if words[0] in _DENY or words[:2] in {("i", "deny"), ("i", "reject")}:
+    if words[0] in _DENY or words[:2] in {("i", "deny"), ("i", "reject"), ("i", "decline")}:
         return True
     if not known or _starts(words, _NOT_A_REFUSAL):
         return False
@@ -116,10 +137,33 @@ def spoken_answer(text: str, command: str, *, heard: bool, shown: bool = False) 
     if said & _APPROVE:
         named = said - _APPROVE - _FILLER
         return ("approve", "") if (_names_request(named, command) if named else heard or shown) else None
-    if heard and _spoken_target(command) and (said & _YES or _starts(words, _GO)) \
+    if heard and _spoken_target(command) and (said & (_YES | _AGREE) or _starts(words, _GO)) \
             and _YES_PHRASE.fullmatch(" ".join(words)):
         return "approve", ""
     return None
+
+
+def is_question(text: str) -> bool:
+    """True when *text* only asks for an answer, so it need not wait for the approval to be settled. Every
+    sentence must: one that may ask for work is no question, or that work would be lost."""
+    asked = False
+    for sentence in re.split(r"(?<=[.?!])\s+", text.strip()):
+        words = _question_words(_BEFORE_I_ANSWER.sub("", " ".join(_question_words(sentence)), count=1))
+        if not words:  # "Hold on."
+            continue
+        asked = words[0] in _ASKS_IF_MARKED if sentence.endswith("?") else \
+            words[0] in _ASKS and words[1:2] not in (["i"], ["you"], ["we"])  # "what I want is ..."
+        if not asked or any(_ASKS_FOR_WORK.match(" ".join(_question_words(clause)))
+                            for clause in _CLAUSES.split(sentence.casefold())):
+            return False
+    return asked
+
+
+def _question_words(text: str) -> list[str]:
+    words = list(_words(text))
+    while words and words[0] in _BEFORE_ASKING:
+        words.pop(0)
+    return words
 
 
 def _spelled(text: str) -> Optional[str]:
@@ -162,7 +206,7 @@ def approval_line(command: str, reason: str) -> str:
     if target is None:
         target = f"{'write to files' if writes else 'run a command'} I can't read out in full; see the chat"
     wants = f"{target}." if writes else f"{target}. Reason: {reason.rstrip('.')}."
-    return f"I need your approval to {wants} Say approve or deny."
+    return f"I need your approval to {wants}"
 
 
 def question_line(question: str, choices: Optional[list[str]]) -> str:

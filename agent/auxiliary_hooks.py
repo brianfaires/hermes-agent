@@ -44,6 +44,20 @@ def _parent_turn_identity() -> dict[str, str]:
     return ident
 
 
+def _session_main_route() -> tuple[Any, Any]:
+    """``(provider, model)`` the session runs on now: the runtime the caller named, else the turn's
+    live agent (the runtime bound to the context is the turn's starting one, stale after a fallback),
+    else that bound runtime. Empty strings when no session is bound."""
+    from agent.auxiliary_client import _RELAY_AUX_CALL_CONTEXT, _runtime_main_value
+    from agent.subagent_lifecycle import get_active_subagent_parent
+
+    named = (_RELAY_AUX_CALL_CONTEXT.get() or {}).get("names_runtime")
+    agent = None if named else get_active_subagent_parent()
+    if agent is not None:
+        return getattr(agent, "provider", ""), getattr(agent, "model", "")
+    return _runtime_main_value("provider"), _runtime_main_value("model")
+
+
 def _system_prompt(messages: Any, kwargs: dict[str, Any]) -> str:
     if isinstance(kwargs.get("system"), str):  # Anthropic
         return kwargs["system"]
@@ -100,11 +114,15 @@ class _AuxCallHooks:
     def __init__(
         self, *, aux_task: str, metadata: dict[str, Any], base_url: str, kwargs: dict[str, Any],
         provider: str, model: str, api_mode: str, streaming: bool,
+        session_route: Optional[tuple[Any, Any]] = None,
     ) -> None:
+        """``session_route`` = ``(provider, model)`` the session runs on now, for a caller that holds
+        the agent itself; by default :func:`_session_main_route`."""
         self.streaming = streaming
         self.kwargs = kwargs
         self.started_at = time.time()
         self.base: dict[str, Any] = dict(_parent_turn_identity())
+        session_provider, session_model = session_route or _session_main_route()
         self.base.update(
             aux_task=aux_task,
             api_request_id=str(metadata.get("api_request_id") or ""),
@@ -112,6 +130,8 @@ class _AuxCallHooks:
             api_call_count=int(metadata.get("retry_count") or 0) + 1,
             model=model,
             provider=provider,
+            session_provider=str(session_provider or ""),
+            session_model=str(session_model or ""),
             base_url=base_url,
             api_mode=api_mode,
             streaming=streaming,
@@ -274,13 +294,14 @@ def finish_aux_call_hooks(
 def run_with_aux_hooks(
     call: Callable[[], Any], *, aux_task: str, metadata: dict[str, Any], client: Any,
     kwargs: dict[str, Any], provider: str, model: str, api_mode: str, streaming: bool = False,
-    normalized: Optional[Callable[[Any], Any]] = None,
+    normalized: Optional[Callable[[Any], Any]] = None, session_route: Optional[tuple[Any, Any]] = None,
 ) -> Any:
     """Run one synchronous provider attempt between ``pre_auxiliary_call`` and
     ``post_auxiliary_call``; the exception (if any) is reported in ``post`` and re-raised.
     ``normalized(response)``, when given, builds the hooks' normalized view only when a hook listens."""
     hooks = start_aux_call_hooks(aux_task=aux_task, metadata=metadata, client=client, kwargs=kwargs,
-                           provider=provider, model=model, api_mode=api_mode, streaming=streaming)
+                           provider=provider, model=model, api_mode=api_mode, streaming=streaming,
+                           session_route=session_route)
     try:
         response = call()
     except BaseException as exc:

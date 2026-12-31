@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 _GLOBAL_DEFAULTS: dict[str, Any] = {
     "tool_progress": "all",
     "tool_progress_grouping": "accumulate",  # "accumulate" = edit one bubble; "separate" = one msg per tool
+    "tool_progress_hidden": frozenset(),  # tools whose progress lines stay out of the chat
     "show_reasoning": False,
     "reasoning_style": "code",  # "code" (💭 **Reasoning:** + fence), "blockquote" ("> "), "subtext" ("-# " Discord)
     "tool_preview_length": 0,
@@ -190,6 +191,15 @@ def _norm_choice(choices: tuple[str, ...]) -> Any:
     return norm
 
 
+def _norm_tool_names(value: Any) -> frozenset[str] | None:
+    """A YAML list (or comma-separated string) of tool names; anything else is unsupported."""
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, (list, tuple)):
+        return None
+    return frozenset(name for item in value if (name := str(item).strip()))
+
+
 def _norm_int(value: Any) -> int:
     try:
         return int(value)
@@ -210,6 +220,7 @@ _NORMALISERS: dict[str, Any] = {
     "cleanup_progress": _norm_cleanup_progress,
     "live_status": _norm_tristate("full", "off", {"full", "verb", "off"}, extra_truthy={"all"}),
     "tool_progress_grouping": _norm_choice(("accumulate", "separate")),
+    "tool_progress_hidden": _norm_tool_names,
     "reasoning_style": _norm_choice(("code", "blockquote", "subtext")),
     "tool_preview_length": _norm_int,
 }

@@ -12,7 +12,7 @@ Built-in wires (live-verified against each vendor except where noted):
   ``gpt-live-transcribe``, the one model that emits deltas before the turn is committed). The
   endpoint requires >= 24 kHz input, so PCM is resampled 16 k -> 24 k here.
 - ``xai``: ``wss://api.x.ai/v1/stt`` with ``interim_results=true``.
-- ``elevenlabs``: ``wss://api.elevenlabs.io/v1/speech-to-text/realtime`` (``scribe_v2_realtime``),
+- ``elevenlabs``: ``wss://api.elevenlabs.io/v1/speech-to-text/realtime`` (``scribe_v3_live``),
   built from the vendor AsyncAPI schema.
 
 Plugin providers opt in through ``TranscriptionProvider.streaming_capable`` /
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 INPUT_RATE = 16000  # the contract every caller feeds
 DEFAULT_OPENAI_STREAMING_MODEL = "gpt-live-transcribe"
-ELEVENLABS_REALTIME_MODEL = "scribe_v2_realtime"
+ELEVENLABS_REALTIME_MODEL = "scribe_v3_live"
 STREAMING_PROVIDERS = ("openai", "xai", "elevenlabs")
 _FINALIZE_TIMEOUT_S = 20.0
 _CONNECT_TIMEOUT_S = 10.0
@@ -416,6 +416,10 @@ class ElevenLabsRealtimeSession(_WebSocketSession):
             self._set_partial(self._text())
         elif kind == "committed_transcript":
             text = str(event.get("text") or "").strip()
+            # scribe_v3_live can commit "" right after partials that held the segment's words: keep
+            # those. An utterance left wholly empty stays so, and every caller then uses its recording.
+            if not text and (self._committed or not self._ending):
+                text = self._interim
             if text:
                 self._committed.append(text)
             self._interim = ""
