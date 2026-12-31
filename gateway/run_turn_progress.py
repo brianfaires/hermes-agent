@@ -262,10 +262,12 @@ class GatewayTurnProgressMixin:
             or self._agent_interrupted()
         ):
             return
-        # "new" mode: only report when tool changes
-        if ctx.progress_mode == "new" and tool_name == ctx.last_tool[0]:
-            return
+        # "new" mode: only report when tool changes. A hidden tool still counts as a change, so the
+        # visible call after it is reported even when it repeats the last line shown.
+        repeated = ctx.progress_mode == "new" and tool_name == ctx.last_tool[0]
         ctx.last_tool[0] = tool_name
+        if repeated or tool_name in ctx.tool_progress_hidden:
+            return
         msg = self._progress_build_message(tool_name, preview, args)
         if msg is not None:
             self._progress_emit(msg)

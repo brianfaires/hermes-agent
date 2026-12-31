@@ -630,6 +630,24 @@ An unrecognised `tool_progress` value — a typo, or a mode copied from another 
 request for more output: the gateway logs it once and keeps the platform's own default, so a Telegram
 chat whose tier is `off` stays quiet.
 
+### Hiding chosen tools
+
+`display.tool_progress_hidden` lists tools whose progress lines never reach the chat; every other tool
+keeps following `tool_progress`. Set it under `display.platforms.<platform>` for one platform, or under
+`display` for all of them (a platform's own list replaces the global one):
+
+```yaml
+display:
+  platforms:
+    telegram:
+      tool_progress: new
+      tool_progress_hidden: [terminal, execute_code]
+```
+
+Use the tool's own name (`terminal`, `skill_view`, `web_search`). An edit applies from the next message,
+without a gateway restart. The `log` audit file, failed-subagent notices and Slack's native task cards
+still include hidden tools.
+
 ### `log` mode — audit file instead of chat messages
 
 Setting `display.tool_progress: log` sends **no** progress bubbles to chat. Instead, each tool call is appended as a line to `~/.hermes/logs/tool_calls.log` — a rotating audit file (5 MB × 3 backups) run through the same secret-redacting formatter as regular logs, so credentials never land on disk. Use it when you want a full tool-call trail without any chat noise.
