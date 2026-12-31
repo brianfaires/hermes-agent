@@ -17,6 +17,9 @@ utterance that talked over the bot, :func:`note_cut_in`, never gets the finished
 the utterance ends its session is finalized and the transcript takes the usual path. An utterance
 whose session never opened, failed, or heard nothing has its retained clip uploaded instead.
 
+While that wait runs, the gateway hears what was said so far (``_voice_speaker_paused``) so the memory
+lookup for the turn can start: once per pause, again only if the live transcript changes.
+
 Barge-in (``mic_guard``) asks :func:`heard_real_words` whether the speech over the bot has said a
 real word yet, and marks speech that ducked the bot (:func:`note_over_bot`): such an utterance
 waits at least the unclear wait, and if it ends having said nothing or only a backchannel
@@ -38,6 +41,7 @@ from typing import Any, Optional
 
 from gateway.call_policy.endpointing import holds_real_word, only_backchannel
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
+from plugins.platforms.discord.voice_commands import normalize_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +76,7 @@ class _Stream:
         self.wait = 0.0
         self.cut_in = False  # this utterance talked over the bot and stopped it
         self.over_bot = False  # this utterance talked over the bot and ducked it
+        self.paused_on = ""  # the transcript the gateway was last told of at a pause
 
     def transcript(self) -> Optional[str]:
         """The live transcript so far; None while this utterance has no live session."""
@@ -111,6 +116,7 @@ class CallListening:
         self._lock = threading.Lock()
         self._streams: dict[int, _Stream] = {}  # ssrc -> the utterance in progress
         self._ended: dict[int, list[_Stream]] = {}  # user -> ended utterances awaiting transcribe()
+        self._pause_tasks: set[asyncio.Task] = set()
         adapter.__dict__.setdefault("_voice_listening", {})[guild_id] = self
 
     async def tick(self, *, classic: bool = True) -> None:
@@ -135,11 +141,30 @@ class CallListening:
                     stream.feed(pcm, now)
                     if stream.session is None and len(stream.backlog) >= _OPEN_AFTER_BYTES:
                         await self._open(ssrc, stream)
+                    self._note_pause(ssrc, stream)
         except Exception:  # health: allow BLE001 -- live transcription must never stop the call listening
             logger.warning("Live transcription failed (guild=%d); uploading utterances for the rest of the call",
                            self._guild_id, exc_info=True)
             self._detach()
             self._drop_streams()
+
+    def _note_pause(self, ssrc: int, stream: _Stream) -> None:
+        """Tell the gateway what an allowed speaker has said once they pause."""
+        said = (stream.transcript() or "").strip()
+        paused = getattr(self._adapter, "_voice_speaker_paused", None)
+        if said == stream.paused_on or not callable(paused) or not holds_real_word(said):
+            return
+        with self._receiver._lock:
+            last = self._receiver._last_packet_time.get(ssrc)
+            user_id = self._receiver._ssrc_to_user.get(ssrc) or self._receiver._capture_speaker.get(ssrc, 0)
+        if last is None or not user_id or time.monotonic() - last < self._policy.pause_for(said):
+            return
+        stream.paused_on = said
+        if normalize_phrase(said) in getattr(self._adapter, "_stt_aliases", {}):
+            return  # a spoken command
+        task = asyncio.get_running_loop().create_task(paused(self._guild_id, user_id, said))
+        self._pause_tasks.add(task)
+        task.add_done_callback(self._pause_tasks.discard)
 
     async def _load(self, load) -> Any:
         try:

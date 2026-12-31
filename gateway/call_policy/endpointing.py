@@ -29,6 +29,9 @@ class Utterance(Enum):
     UNFINISHED = "unfinished"
 
 
+# Quiet this long is a pause: longer than the gap between words, well inside the shortest wait.
+_PAUSE_S = 0.3
+
 # A last word that promises more: conjunctions, fillers, articles, prepositions and possessives
 # never end a thought.
 TRAILING_WORDS = frozenset({
@@ -175,3 +178,10 @@ class ListenPolicy:
         if cut_in and kind is Utterance.FINISHED:
             wait_ms = max(wait_ms, self.waits.unclear_ms)
         return kind, wait_ms / 1000
+
+    def pause_for(self, transcript: str) -> float:
+        """The silence in seconds after which the speaker has probably finished, before the wait that
+        ends the utterance is over. Someone trailing off ("and", "um") will probably go on, so they
+        get half of their long wait."""
+        kind, wait = self.wait_for(transcript)
+        return wait / 2 if kind is Utterance.UNFINISHED else _PAUSE_S

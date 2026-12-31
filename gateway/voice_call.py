@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from typing import Callable
 
 from agent.i18n import t
+from agent.memory_provider import is_trivial_prompt
 from agent.turn_failure_copy import FAILED_TURN_NOTICE
 from gateway.call_policy import SpokenReply, TaskCheckIns, check_in_line, start_call_trace
 from gateway.call_policy.endpointing import EndpointWaits, ListenPolicy
@@ -40,6 +41,7 @@ _OFFER_NOTE = (
 _JOIN_ACK_PUBLISH_WAIT_SECONDS = 180.0
 
 _event_ack_tasks: set[asyncio.Task] = set()
+_recall_ahead_tasks: set[asyncio.Task] = set()
 _CHECK_IN_POLL_SECONDS = 5.0
 _captured_event_acks: ContextVar[list | None] = ContextVar("captured_voice_event_acks", default=None)
 _transcript_echo_tasks: set[asyncio.Task] = set()
@@ -292,6 +294,41 @@ class GatewayVoiceCallMixin:
         async with self._voice_capture_scope(adapter):
             return await asyncio.to_thread(
                 functools.partial(open_streaming_session, purpose="conversation", caller_endpointed=True))
+
+    async def _voice_speaker_paused(self, guild_id: int, user_id: int, transcript: str, *, adapter) -> None:
+        """A speaker stopped talking and the call is still waiting to see whether they go on: start the
+        memory lookup on their words so far."""
+        try:
+            source = self._voice_channel_source(adapter, guild_id, user_id)  # ty: ignore[missing-attribute]
+            if source is not None and not source.profile_route_rejected:
+                await self._recall_ahead(source, transcript)
+        except Exception:  # health: allow BLE001 -- the turn does its own lookup; a head start never costs the call
+            logger.debug("Voice call memory head start failed (guild=%s)", guild_id, exc_info=True)
+
+    def _recall_ahead_soon(self, source: SessionSource, text: str) -> None:
+        """:meth:`_recall_ahead` in the background: the turn being admitted never waits on it."""
+        async def start() -> None:
+            try:
+                await self._recall_ahead(source, text)
+            except Exception:  # health: allow BLE001 -- as above
+                logger.debug("Voice call memory head start failed", exc_info=True)
+        task = asyncio.get_running_loop().create_task(start())
+        _recall_ahead_tasks.add(task)
+        task.add_done_callback(_recall_ahead_tasks.discard)
+
+    async def _recall_ahead(self, source: SessionSource, text: str) -> None:
+        """Hand *text* to the memory of the session's agent, in its profile's scope, so the turn finds
+        the lookup under way. A session with no agent yet (its first question) has no head start, and
+        words that answer a waiting approval or question need none."""
+        session_key = self._session_key_for_source(source)  # ty: ignore[missing-attribute]
+        if is_trivial_prompt(text) or prompt_waits_for_speech(session_key):
+            return
+        agent = self._resident_agent_for(session_key)  # ty: ignore[missing-attribute]
+        memory = getattr(agent, "_memory_manager", None)
+        if memory is None:
+            return
+        async with self._async_profile_scope_for_source(source):  # ty: ignore[missing-attribute]
+            await asyncio.to_thread(memory.recall_ahead, text, session_id=agent.session_id)
 
     def _split_voice_requests(self) -> SplitRequests:
         """The runner's open spoken requests, created on first use (every hop is on the gateway loop)."""
