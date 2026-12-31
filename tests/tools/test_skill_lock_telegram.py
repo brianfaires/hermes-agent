@@ -13,6 +13,7 @@ under test). ``tests/agent/test_diff_html.py`` covers the renderer itself.
 
 import hashlib
 import json
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -38,6 +39,7 @@ Step 1: Do the thing quickly and carefully.
 """
 PATCH = dict(action="patch", old_string="Do the thing", new_string="Do the new thing")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_real_render = diff_html.render
 
 
 def _no_chromium(*_args, **_kwargs):
@@ -548,7 +550,7 @@ class _Pages:
     def __init__(self, png_height=900, html="<!doctype html><html>the page</html>"):
         self.calls, self.png_height, self.html = [], png_height, html
 
-    def __call__(self, changes, *, title="", footer=""):
+    def __call__(self, changes, *, title="", footer="", name_symbols=""):
         self.calls.append({"changes": changes, "title": title, "footer": footer})
         png = _png(self.png_height) if self.png_height else None
         return diff_html.DiffPage(self.html, png, self.png_height)
@@ -631,7 +633,40 @@ def test_a_character_the_font_lacks_is_never_drawn_by_chromium(home, monkeypatch
     assert pages.calls == [] and request["path"].endswith(".diff.txt")
 
 
-@pytest.mark.parametrize("hidden", ["\u202e", "\u2066", "\u200b"], ids=["rlo", "lri", "zwsp"])
+class _Screenshot:
+    """Stands in for Chromium only: the page itself is the real one."""
+
+    def __init__(self, *_args):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        pass
+
+    def screenshot(self, _url):
+        return _png(900), 900
+
+
+@pytest.mark.parametrize("emoji, shown", [
+    ("\u23f3", ["\u23f3", "U+23F3"]),
+    ("\U0001f469\u200d\U0001f4bb", ["\U0001f469", "U+1F469", "U+200D", "\U0001f4bb", "U+1F4BB"]),
+    ("\U0001f3f4\U000e0067\U000e007f", ["\U0001f3f4", "U+1F3F4", "U+E0067", "U+E007F"]),
+], ids=["emoji", "joined", "flag"])
+def test_an_emoji_still_gets_the_picture_and_the_page_and_is_named_there(home, monkeypatch, emoji, shown):
+    monkeypatch.setattr(diff_html, "render", _real_render)
+    monkeypatch.setattr(diff_html, "_tools", lambda: ("chromium", ""))
+    monkeypatch.setattr(diff_html, "_Chromium", _Screenshot)
+    _res, (request, page) = _requested(monkeypatch, action="write_file", file_path="references/new.md",
+                                       file_content=f"{_lines(11)}Wait {emoji} here\n")
+    assert request["media"] == _png(900) and page["path"].endswith(".html")
+    line = page["media"].decode().split("Wait ")[1].split(" here")[0]
+    assert re.sub(r"<[^>]+>", " ", line).split() == shown  # named, so an empty box or a joiner never hides it
+
+
+@pytest.mark.parametrize("hidden", ["\u202e", "\u2066", "\u200b", "\U00010877"],
+                         ids=["rlo", "lri", "zwsp", "rtl-symbol"])
 def test_a_direction_or_invisible_character_is_never_drawn_by_chromium(home, monkeypatch, hidden):
     # Chromium reorders bidi text: the picture would not show the bytes the approval binds.
     pages = _Pages()
