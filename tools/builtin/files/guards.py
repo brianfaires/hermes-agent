@@ -17,6 +17,7 @@ from pathlib import Path
 
 from agent.file_safety import deny_key, get_nt_namespace_error, get_write_denied_error, is_pseudo_filesystem_write_path, \
     write_approval_key
+from agent.redact import redact_approval_display
 from hermes_constants import get_hermes_home, named_profile_home
 from tools.builtin.files import state as file_state
 from tools.builtin.files.binary import (
@@ -25,6 +26,7 @@ from tools.builtin.files.binary import (
     is_pdf_path,
     is_sqlite_sidecar,
 )
+from terminal_backends.hosted_scope import hosted_scope
 from terminal_backends.workspace_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.builtin.files.tracking import _file_version
@@ -172,9 +174,10 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
 # vector (AGENTS.md / CLAUDE.md / SOUL.md / .cursorrules / project .hermes tree).
 # Writes ALWAYS require human approval — even under --yolo — and fail closed
 # without a human channel. Basenames match in ANY directory, case-insensitively.
-# Ported from: RooCodeInc/Roo-Code RooProtectedController (Apache-2.0). Companion: the terminal-tool vector
-# is covered separately (#58631); this gate covers the write_file/patch vector. Symlink lesson from #41351:
-# always realpath before matching. Scope decision (documented): basenames match in ANY directory, because
+# Ported from: RooCodeInc/Roo-Code RooProtectedController (Apache-2.0). Symlink lesson from #41351:
+# always realpath before matching. The terminal tool asks through this same gate for the files a command visibly
+# writes (``check_protected_instruction_command``; what it cannot see: approval/shell_writes.py).
+# Scope decision (documented): basenames match in ANY directory, because
 # project-context instruction files are loaded from cwd trees — an AGENTS.md anywhere the agent might later
 # run from is a live target. Basenames match case-insensitively so case-variant spellings on
 # case-insensitive filesystems (macOS/Windows) cannot slip past; on case-sensitive filesystems most loaders
@@ -273,9 +276,11 @@ _NO_HUMAN = "requires approval but no interactive user or gateway is present to 
 
 
 def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default",
-                                            paths: list[str] | None = None) -> str | None:
+                                            paths: list[str] | None = None, *,
+                                            command: str | None = None) -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
     ``paths``: the files themselves, so the request says WHICH AGENTS.md (and shows both of two).
+    ``command``: the shell command that writes them. The request shows it whole, since approving runs all of it.
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
     allowlists): this gate is one-operation approval EVERY time, no persisted
@@ -286,7 +291,11 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         f"Write to protected agent-instruction file(s): {targets}. "
         "These files steer future agent behavior; approval is always "
         "required (not bypassed by auto-approve).")
-    display = f"<write to {', '.join(dict.fromkeys(paths or reasons))}>"
+    located = ", ".join(dict.fromkeys(paths or reasons))
+    display = f"<write to {located}>"
+    if command is not None:
+        display = redact_approval_display(command)
+        description = f"Shell command: {description} Path: {located}"
     blocked = (
         f"BLOCKED: write to protected agent-instruction file(s) ({targets}) "
         "{why} The user has NOT consented to this write. Do NOT retry it or "
@@ -317,7 +326,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             "description": description,
             "allow_permanent": False,
             "allow_session": False}
-        decision = _await_gateway_decision(session_key, notify_cb, approval_data, surface="gateway")
+        decision = _await_gateway_decision(session_key, notify_cb, approval_data, surface="gateway",
+                                           identity=command and f"{command}\0{located}")
         if decision.get("notify_failed"):
             return blocked.format(why="requires approval but the approval request could not be delivered.")
         if decision.get("cancelled"):
@@ -362,14 +372,35 @@ def _write_denied(paths: list[str], task_id: str) -> str | None:
     return next(filter(None, (get_write_denied_error(_resolved_or_raw(p, task_id)) for p in paths)), None)
 
 
+def _protected_reasons(paths: list[str], task_id: str) -> dict[str, str]:
+    """The protected instruction files among *paths*, each with its label."""
+    enabled, extra = _protected_instruction_config()
+    return {p: r for p in paths
+            if (r := _protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra))}
+
+
+def protected_command_writes(command: str, cwd: str, task_id: str = "default") -> dict[str, str]:
+    """The protected instruction files a shell *command* visibly writes, each with its label."""
+    if hosted_scope() is not None or not _protected_instruction_config()[0]:
+        return {}  # a hosted command's paths name the tenant's sandbox: never looked up on this host
+    # health: allow PLC0415 -- cron, whose shell parsing this reuses, imports the tools package
+    from approval.shell_writes import written_files
+    return _protected_reasons(written_files(command, cwd), task_id)
+
+
+def check_protected_instruction_command(command: str, reasons: dict[str, str], task_id: str = "default") -> str | None:
+    """Gate a shell command on the files :func:`protected_command_writes` found, exactly as a write_file
+    to them: one approval for this one command, refused where nobody can answer."""
+    if denied := _write_denied(list(reasons), task_id):
+        return denied
+    return _request_protected_instruction_approval(
+        list(reasons.values()), task_id, [_resolved_or_raw(p, task_id) for p in reasons], command=command)
+
+
 def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
     the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
-    enabled, extra = _protected_instruction_config()
-    if not enabled:
-        return None
-    reasons = {p: r for p in paths
-               if (r := _protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra))}
+    reasons = _protected_reasons(paths, task_id)
     if not reasons:
         return None
     # A path the writer refuses whatever the answer (~/.codex/AGENTS.md) is refused here: asking first

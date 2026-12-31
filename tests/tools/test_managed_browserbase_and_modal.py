@@ -107,11 +107,12 @@ def _install_fake_tools_package():
         call_llm=lambda *args, **kwargs: "",
     )
     # Keep unrelated imports real; only replace the collaborators this fixture
-    # isolates. tools.browser_tool imports redact_cdp_url;
+    # isolates. tools.browser_tool imports redact_cdp_url; the file guards import redact_approval_display;
     # hermes_cli.auth (imported transitively by nous_account /
     # tool_backend_helpers) imports sanitize_borrowed_credential_payload.
     sys.modules["agent.redact"] = types.SimpleNamespace(
         redact_cdp_url=lambda value: str(value),
+        redact_approval_display=lambda text, **kwargs: str(text),
     )
     sys.modules["agent.credential_persistence"] = types.SimpleNamespace(
         sanitize_borrowed_credential_payload=lambda entry, provider_id=None: entry,

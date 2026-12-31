@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+from tools.builtin.files.guards import protected_command_writes
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -685,6 +686,25 @@ def script_delete_block(
     message = command_block(command, env_type, _resolve_command_cwd(
         workdir=workdir, default_cwd=getattr(env, "cwd", None) or cwd, session_key=session_key, env_type=env_type))
     return _blocked_json(message, "blocked") if message else None
+
+
+def protected_instruction_writes(
+    *,
+    command: str,
+    env: Any,
+    env_type: str,
+    cwd: str,
+    workdir: Optional[str],
+    session_key: str,
+    task_id: str,
+) -> dict[str, str]:
+    """Protected agent-instruction files *command* visibly writes (the set write_file and patch ask about)."""
+    # health: allow PLC0415 -- tools.terminal_tool imports this module at its top, as in self_repo_block
+    from tools.terminal_tool import _resolve_command_cwd
+
+    return protected_command_writes(command, _resolve_command_cwd(  # where the command will run
+        workdir=workdir, default_cwd=cwd, session_key=session_key, env_type=env_type,
+        mounted_host=getattr(env, "host_cwd", None), env=env), task_id)
 
 
 def self_repo_block(

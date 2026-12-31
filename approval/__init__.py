@@ -4,6 +4,7 @@
 - ``context``: who is asking, from where, under which ``approvals.*`` policy.
 - ``floors``: pre-gate floors, decisions that never reach a prompt.
 - ``script_scan``: recursive deletes inside the scripts an unattended command runs.
+- ``shell_writes``: the files a shell command visibly writes.
 - ``smart``: the auxiliary-LLM risk verdict.
 - ``prompt``: the CLI prompt and the plugin approval transport.
 - ``gateway_wait``: the blocking gateway approval wait.
