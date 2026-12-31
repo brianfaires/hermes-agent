@@ -43,6 +43,7 @@ from cron.jobs_normalize import (
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
 from cron import extra_fire, jobs_error_text, store_health
+from cron.job_change_hook import notify_job_changed
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -1923,6 +1924,7 @@ def create_job(
 
     with _jobs_lock():
         save_jobs(load_jobs() + [job])
+    notify_job_changed(job["id"], "create")
     return job
 
 
@@ -2149,7 +2151,10 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         save_jobs(jobs)
         return _normalize_job_record(updated)
 
-    return _with_job(job_id, apply)
+    result = _with_job(job_id, apply)
+    if result is not None:
+        notify_job_changed(job_id, "update", updates)
+    return result
 
 
 def pause_job(job_id: str, reason: Optional[str] = None, *,
@@ -2303,7 +2308,10 @@ def rearm_oneshot(job_id: str, run_at: Any) -> Optional[dict[str, Any]]:
         save_jobs(jobs)
         return _normalize_job_record(job)
 
-    return _with_job(job_ref["id"], apply)
+    result = _with_job(job_ref["id"], apply)
+    if result is not None:
+        notify_job_changed(job_ref["id"], "update")
+    return result
 
 
 def remove_job(job_id: str) -> bool:
@@ -2337,7 +2345,8 @@ def remove_job(job_id: str) -> bool:
         _fence_key = f"{_current_cron_store().cron_dir.resolve()}::{canonical_id}"
         with _fire_fence_locks_guard:
             _fire_fence_locks.pop(_fence_key, None)
-        return True
+    notify_job_changed(canonical_id, "remove")
+    return True
 
 
 def cancel_job_run(job_id: str, reason: Optional[str] = None) -> dict[str, Any]:

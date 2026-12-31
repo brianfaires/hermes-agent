@@ -190,7 +190,8 @@ class PluginHomeMoved(RuntimeError):
 @contextmanager
 def _plugin_home_scope(home: Path):
     """Bind discovery and loading to the manager's immutable Hermes home."""
-    token = set_hermes_home_override(home)
+    # health: allow HX016 -- binds only the home, as before: secrets come after plugins register their sources
+    token = set_hermes_home_override(home, literal=True)
     try:
         yield
     finally:

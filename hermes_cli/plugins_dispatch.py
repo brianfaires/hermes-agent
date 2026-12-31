@@ -53,6 +53,8 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
     "post_compaction",
     # Fires on the cron run's own thread after delivery: a hung plugin must not stall the ticker.
     "post_cron_run",
+    # Observer inside every cron create/edit/remove call: a hung plugin must not stall it.
+    "cron_job_changed",
     # Fail-open observer on the turn path and gateway runtime resolution: a hung plugin must not stall a turn.
     "fallback_activated",
 }

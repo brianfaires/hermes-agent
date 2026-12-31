@@ -30,7 +30,7 @@ DEFAULT_INDICATOR_STYLE: str = "kaomoji"
 WEBAPP_ATTACHMENT_MAX_BYTES: int = 16 * 1024 * 1024
 
 
-def set_hermes_home_override(path: str | Path | None):
+def set_hermes_home_override(path: str | Path | None, *, literal: bool = False):
     """Set a context-local Hermes home override (``None``: the process home); returns a token for
     :func:`reset_hermes_home_override`.
 
@@ -39,9 +39,12 @@ def set_hermes_home_override(path: str | Path | None):
     call naming another profile moves the whole scope (local) or raises ``ScopeSwitchRefused``
     (hosted); see ``agent.runtime_scope.legacy_switch``. New code binds a scope instead
     (``agent.runtime_scope.bind_profile_scope``).
+
+    *literal*: *path* is a home already in use, not user input, so a ``$NAME`` in it is part of the
+    directory's name; expanding it again would name another home.
     """
     from hermes_scope import current_scope, push_state
-    path = _expand_hermes_home(str(path)) if path else path
+    path = _expand_hermes_home(str(path)) if path and not literal else path
     if current_scope() is not None:
         from agent.runtime_scope import legacy_switch
         switched = legacy_switch(path)
