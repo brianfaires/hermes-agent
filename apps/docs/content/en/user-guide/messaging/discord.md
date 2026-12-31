@@ -1053,7 +1053,7 @@ Voice playback: guild=... kind=streamed-speech played_s=9.2 gaps=1 gap_ms=260 lo
 
 `gaps` are silences where the audio ran out mid-speech (the voice provider or the model was slower than
 playback). `late_frames` are 20 ms frames this machine sent more than 40 ms after the one before (it was
-too busy). With both at 0, the audio left the machine whole and was broken up on the way to you.
+too busy); Python's full garbage collections, a common cause, wait until the speech ends. With both at 0, the audio left the machine whole and was broken up on the way to you.
 
 
 ### Voice Channel Listening
