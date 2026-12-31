@@ -67,7 +67,7 @@ class SpokenApprovals:
         ask = self._asks.get(str(request_id))
         return ask is not None and ask.begun
 
-    def cut_off(self, request_id: str) -> None:
+    def talked_over(self, request_id: str) -> None:
         """The call heard the request begin, then someone talked over it: enough to refuse it, not to grant it."""
         if (ask := self._asks.get(request_id)) is not None:
             ask.begun = True
@@ -151,12 +151,13 @@ def oldest_approval_id(session_key: str) -> Optional[str]:
 
 def approval_for_command(runner: Any, session_key: str, command: str) -> Optional[str]:
     """The approval a spoken ``/approve`` or ``/deny`` (the call's phrase aliases) may resolve: the oldest,
-    if the call was asked it or can only be shown it. Denying the only one is always allowed."""
+    if the call was asked it or can only be shown it. Denying the only one, or one the call heard begin, is
+    always allowed."""
     asks, request_id = spoken_approvals(runner), oldest_approval_id(session_key)
     if asks.heard(request_id) or asks.shown_only(request_id):
         return request_id
     only_one = len(list_gateway_approval_authority(session_key)) == 1
-    return request_id if command.startswith("/deny") and only_one else None
+    return request_id if command.startswith("/deny") and (only_one or asks.begun(request_id)) else None
 
 
 def spoken_approvals(runner: Any) -> SpokenApprovals:
@@ -165,10 +166,11 @@ def spoken_approvals(runner: Any) -> SpokenApprovals:
 
 
 async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[], bool], *,
-                 whole: bool = True, on_cut: Optional[Callable[[], None]] = None) -> Optional[bool]:
+                 whole: bool = True,
+                 on_talked_over: Optional[Callable[[], None]] = None) -> Optional[bool]:
     """Say *line* in *source*'s call. None when nothing can say it there (no call, spoken lines off, or
     Grok Voice, which speaks its own notice); False when it was no longer wanted or never played (``whole``:
-    to its end; a line cut off is said again, after ``on_cut``)."""
+    to its end; a line cut off is said again)."""
     for _attempt in range(_MAX_ATTEMPTS):
         guild_id, adapter = runner._voice_ack_guild_for(source), runner._delivery_adapter_for(source)
         if not still_wanted():
@@ -179,7 +181,7 @@ async def _speak(runner: Any, source: Any, line: str, still_wanted: Callable[[],
         if session_for is not None and session_for(guild_id) is not None:
             return None
         if await speak_progress_line(adapter, source, guild_id, line, still_wanted, whole=whole,
-                                     on_cut=on_cut):
+                                     on_talked_over=on_talked_over):
             return True
         await asyncio.sleep(_RETRY_SECONDS)
     logger.warning("A prompt could not be spoken in the call yet; it is in the chat (chat=%s)", source.chat_id)
@@ -202,7 +204,7 @@ def ask_approval_aloud(turn: Any, request_id: Optional[str], command: str, reaso
     asks.expect(request_id, command)
     if turn._schedule(asks.ask(ctx.session_key or "", request_id,
                                lambda wanted: _speak(runner, ctx.source, line, wanted,
-                                                     on_cut=lambda: asks.cut_off(request_id))),
+                                                     on_talked_over=lambda: asks.talked_over(request_id))),
                       "Spoken approval failed to schedule") is None:
         asks.forget(request_id)
 

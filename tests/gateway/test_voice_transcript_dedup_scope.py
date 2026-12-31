@@ -14,6 +14,7 @@ import pytest
 import gateway.run as gateway_run
 from gateway.config import Platform
 from gateway.session import SessionSource
+from gateway.voice_approval import spoken_approvals
 
 _GUILD, _USER = 1, 42
 
@@ -31,14 +32,19 @@ class _Bot:
         return SessionSource(platform=Platform.DISCORD, profile=self._owner_profile, **fields)
 
 
-@pytest.mark.asyncio
-async def test_dedup_is_scoped_to_the_receiving_bot_and_its_binding() -> None:
-    bot_a, bot_b = _Bot(None), _Bot("bot-b")
+def _runner(bot: _Bot) -> gateway_run.GatewayRunner:
     runner = object.__new__(gateway_run.GatewayRunner)
-    runner.adapters = {Platform.DISCORD: bot_a}
+    runner.adapters = {Platform.DISCORD: bot}
     runner._voice_mode, runner._session_db, runner.session_store = {}, None, MagicMock()
     runner._canonicalize = lambda source, **_kw: object()
     runner._is_user_authorized = lambda source: True
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_dedup_is_scoped_to_the_receiving_bot_and_its_binding() -> None:
+    bot_a, bot_b = _Bot(None), _Bot("bot-b")
+    runner = _runner(bot_a)
 
     async def say(bot: _Bot, text: str = "what broke on the ingest box") -> None:
         await runner._handle_voice_channel_input(_GUILD, _USER, text, adapter=bot)
@@ -50,3 +56,17 @@ async def test_dedup_is_scoped_to_the_receiving_bot_and_its_binding() -> None:
     bot_a._voice_text_channels[_GUILD] = 800  # /voice join from another text channel
     await say(bot_a)
     assert bot_a.handle_message.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_second_no_said_over_the_next_approval_is_not_a_repeat(monkeypatch) -> None:
+    bot = _Bot(None)
+    runner = _runner(bot)
+    monkeypatch.setattr("gateway.run_voice.oldest_approval_id", lambda _key: "second")
+    asks = spoken_approvals(runner)
+    asks.expect("second", "make deploy")
+    for talked_over, handled in ((False, 1), (False, 1), (True, 2)):
+        if talked_over:
+            asks.talked_over("second")
+        await runner._handle_voice_channel_input(_GUILD, _USER, "No.", adapter=bot)
+        assert bot.handle_message.await_count == handled

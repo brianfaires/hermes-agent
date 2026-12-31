@@ -11,6 +11,7 @@ does not install); ``TestRealMixerMeasures`` checks the real mixer's measurement
 """
 
 import asyncio
+import contextlib
 import json
 import time
 from types import SimpleNamespace
@@ -341,19 +342,30 @@ class TestAdapterRecordsOutcomes:
         assert '"Reading the config now."' in body and "HEARD in full" not in body
 
     @pytest.mark.asyncio
-    async def test_only_a_line_heard_in_part_is_reported_as_cut_to_its_caller(self, decode, tts):
-        adapter, cuts = _adapter(), []
-        decode.pcm = _AnyPcm(0.2)
-        await asyncio.wait_for(_speak(adapter, "Heard.", on_cut=lambda: cuts.append("heard")), 5)
-        await _speak(adapter, "Dropped.", still_current=lambda: False, on_cut=lambda: cuts.append("dropped"))
+    @pytest.mark.parametrize("by_a_person", [True, False])
+    async def test_only_a_person_talking_over_a_line_is_reported_to_its_caller(self, decode, tts, by_a_person):
+        """A line the gateway stopped itself was not answered by anyone."""
+        adapter, told, holds, current = _adapter(), [], [], [True]
+        speaking = adapter.voice_mic_guard.bot_speaking
+
+        @contextlib.asynccontextmanager
+        async def bot_speaking(*args):
+            async with speaking(*args) as hold:
+                holds.append(hold)
+                yield hold
+
+        adapter.voice_mic_guard.bot_speaking = bot_speaking
         decode.pcm = _AnyPcm(2.0)
-        current = [True]
-        task = asyncio.ensure_future(_speak(adapter, "Cut.", still_current=lambda: current[0],
-                                            on_cut=lambda: cuts.append("cut")))
+        task = asyncio.ensure_future(_speak(adapter, "May I?", still_current=lambda: current[0], whole=True,
+                                            on_talked_over=lambda: told.append(1)))
         await _played_for(adapter._voice_mixers[111], 0.3)
-        current[0] = False
-        await asyncio.wait_for(task, 5)
-        assert cuts == ["cut"]
+        if by_a_person:
+            holds[0].stopped = True
+            holds[0].stop()
+        else:
+            current[0] = False
+        assert not await asyncio.wait_for(task, 5)
+        assert told == [1] * by_a_person
 
     @pytest.mark.asyncio
     async def test_line_cut_when_the_reply_takes_over(self, decode, tts):

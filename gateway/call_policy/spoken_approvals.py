@@ -24,7 +24,7 @@ _MAX_SPOKEN_FILES = 4
 _MAX_REASON = 70
 _WRITE_TO = "<write to "  # how the file gates display their request
 # Why a request was stopped, for the gates whose text is made for the chat; the others say it in a few words.
-_INSTRUCTION_FILES = re.compile(r"Write to protected agent-instruction file\(s\): (.+?)\. These files ")
+_INSTRUCTION_FILES = re.compile(r"(?:Shell command: )?Write to protected agent-instruction file\(s\): (.+?)\. These files ")
 _SHORT_REASONS = {
     "execute_code script execution": "running a Python script",
     "browser_exec script execution": "running a browser script",
@@ -204,20 +204,18 @@ def _spoken_target(command: str) -> Optional[str]:
 
 def _short_reason(reason: str) -> Optional[str]:
     """*reason* in a few words ("writing to an agents dot md file"), or None when only the chat can give it."""
-    if match := _INSTRUCTION_FILES.search(reason):
+    if match := _INSTRUCTION_FILES.match(reason):
         names = list(dict.fromkeys(_spelled(path.rsplit("/", 1)[-1]) for path in match[1].split(", ")))
         if len(names) > 1 or names[0] is None:
             return "writing to agent instruction files"
         return f"writing to {'an' if names[0][0].lower() in 'aeiou' else 'a'} {names[0]} file"
-    # "[machine: x] recursive delete (long flag); SQL DROP": the first finding, without its asides.
+    # "[machine: x] recursive delete (long flag); SQL DROP": one of the findings, whole, without its asides.
     text = re.sub(r"\s*(?:\([^()]*\)|\[[^\[\]]*\])", "", " ".join(reason.split())).strip()
     if short := next((short for known, short in _SHORT_REASONS.items() if text.startswith(known)), None):
         return short
-    first, *others = text.split("; ")
-    first = re.split(r"(?<=[.!?]) ", first, maxsplit=1)[0].rstrip(".")
-    if not first or len(first) > _MAX_REASON or prepare_spoken_text(first, max_chars=None) != first:
-        return None
-    return f"{first}, and more in the chat" if others else first
+    findings = [finding.rstrip(".") for finding in text.split("; ")]
+    said = next((f for f in findings if 0 < len(f) <= _MAX_REASON and prepare_spoken_text(f, max_chars=None) == f), None)
+    return f"{said}, and more in the chat" if said and len(findings) > 1 else said
 
 
 def approval_line(command: str, reason: str) -> str:

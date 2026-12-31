@@ -202,7 +202,10 @@ def test_the_line_names_files_with_their_folder_and_keeps_long_commands_out():
     (gate._CODE_GATES["execute_code"][1], "Reason: running a Python script."),
     (gate._CODE_GATES["browser_exec"][1], "Reason: running a browser script."),
     ("locked skill edit, approve once or deny. Full diff: /skills diff 12", "Reason: editing a locked skill."),
-    ("Deletes the event. It cannot be undone.", "Reason: Deletes the event."),
+    ("Deletes the event. It cannot be undone.", "Reason: Deletes the event. It cannot be undone."),
+    ("Sends mail e.g. to the whole team", "Reason: Sends mail e.g. to the whole team."),
+    ("a scanner's long explanation " * 9 + "; SQL DROP", "Reason: SQL DROP, and more in the chat."),
+    ("Reads a file. Write to protected agent-instruction file(s): a.md. These files " + "x" * 70, "The reason is in the chat."),
     ("a plugin's own explanation " * 9, "The reason is in the chat."),
     ("moves /home/u/a.txt away", "The reason is in the chat."),  # the call would not hear the path
     ("", "The reason is in the chat."),
@@ -500,8 +503,8 @@ async def test_a_request_talked_over_can_be_refused_but_not_granted(call, monkey
     """Brian's "No." 5 s into a 16 s request: it was not heard to its end, but he was answering it."""
     monkeypatch.setattr(voice_approval, "_RETRY_SECONDS", 0.0)
 
-    async def talked_over(*_args, on_cut=None, **_kw):
-        on_cut()
+    async def talked_over(*_args, on_talked_over=None, **_kw):
+        on_talked_over()
         return False
 
     monkeypatch.setattr(voice_approval, "speak_progress_line", talked_over)
@@ -521,6 +524,17 @@ async def test_a_second_approve_does_not_grant_a_request_not_read_out_yet(call):
     voice_approval.spoken_approvals(call.runner).expect(entry.data["request_id"])
     assert not await call.runner._route_plaintext_approval_while_busy(call.say("Approve"), call.key)
     assert not entry.event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_deny_command_may_refuse_the_request_it_was_said_over(call):
+    first, _second = _wait_for(call), _wait_for(call, SHELL)
+    asks, request_id = voice_approval.spoken_approvals(call.runner), first.data["request_id"]
+    asks.expect(request_id, ONE)
+    assert voice_approval.approval_for_command(call.runner, call.key, "/deny") is None
+    asks.talked_over(request_id)
+    assert voice_approval.approval_for_command(call.runner, call.key, "/deny") == request_id
+    assert voice_approval.approval_for_command(call.runner, call.key, "/approve") is None
 
 
 @pytest.mark.asyncio

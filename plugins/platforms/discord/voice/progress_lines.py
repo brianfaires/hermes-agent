@@ -48,6 +48,7 @@ class ProgressTicket:
     drop_reason: Optional[str] = None  # why the line was not played
     delivery: Optional[tuple] = None  # ``MixerSpeech.delivery()`` once a started line ended
     cut_reason: Optional[str] = None  # why a started line stopped early
+    talked_over: bool = False  # it stopped early because a person spoke
 
 
 class VoiceProgressLines:
@@ -194,7 +195,7 @@ class VoiceProgressLines:
                 await asyncio.sleep(0.05)
             if hold.stopped:
                 logger.info("[%s] Voice progress line cut: someone started talking (guild=%d)", adapter.name, gid)
-                ticket.cut_reason = TALKED_OVER
+                ticket.cut_reason, ticket.talked_over = TALKED_OVER, True
             speech.abort()  # a no-op once it played out
             ticket.delivery = speech.delivery()
             if ticket.cut_reason is None and ticket.delivery[0]:
