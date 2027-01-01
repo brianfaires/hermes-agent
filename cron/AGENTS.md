@@ -118,7 +118,8 @@ Hardening invariants — each guards a real failure; don't weaken without answer
 - Cron execution has its own session. Eligible continuable deliveries may mirror or seed the
   reply-facing conversation: origin, origin-less home fallback, user-written bare-platform home,
   or opted-in explicit targets. `all` expansions do not gain home mirror eligibility. Mirrored
-  briefs are labelled user turns appended at a turn boundary, preserving role alternation.
+  briefs are labelled user turns appended at a turn boundary, preserving role alternation, and typed
+  `internal_notification` so nothing reads a delivery as the user being active.
 - The cron ticker runs in the desktop-spawned backend when `HERMES_DESKTOP=1` — that env var means
   "spawned by the app", not "a GUI is watching" (root: capability is a property of the session).
 - Background `delegate_task` is process-local; work that must survive restarts is a cron job or a

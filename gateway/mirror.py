@@ -36,6 +36,7 @@ def _origin_user_id(entry: dict) -> str:
 def mirror_to_session(
     platform: str, chat_id: str, message_text: str, source_label: str = "cli", thread_id: Optional[str] = None,
     user_id: Optional[str] = None, role: str = "assistant", session_id: Optional[str] = None,
+    display_kind: Optional[str] = None,
 ) -> bool:
     """Append a delivery-mirror message to the target session's SQLite transcript.
 
@@ -47,6 +48,8 @@ def mirror_to_session(
     assistant-role mirror replays as a real turn and yields assistant→assistant
     pairs that break strict-alternation providers, while a user-role mirror
     collapses safely via the consecutive-user merge.
+    ``display_kind`` is stored on the row; a user-role mirror nobody typed passes
+    ``internal_notification`` so readers of the transcript don't take it for the user.
     Returns True if mirrored, False if no matching session or error. Never raises.
 
     ``role`` defaults to ``"assistant"`` — correct for the interactive ``send_message`` mirror, where the
@@ -63,7 +66,7 @@ def mirror_to_session(
             return False
         _append_to_sqlite(session_id, {
             "role": role, "content": message_text, "timestamp": datetime.now().isoformat(),
-            "mirror": True, "mirror_source": source_label,
+            "mirror": True, "mirror_source": source_label, "display_kind": display_kind,
         })
         logger.debug("Mirror: wrote to session %s (from %s)", session_id, source_label)
         return True
@@ -146,4 +149,6 @@ def _append_to_sqlite(session_id: str, message: dict) -> None:
     from persistence_assembly import open_persistence, profile_scope
 
     with open_persistence(profile_scope()) as store:
-        store.messages.append(session_id, NewMessage(role=message.get("role", "assistant"), content=message.get("content")))
+        store.messages.append(session_id, NewMessage(
+            role=message.get("role", "assistant"), content=message.get("content"),
+            display_kind=message.get("display_kind")))
