@@ -328,25 +328,25 @@ async def test_shutdown_notice_to_an_active_topic_keeps_its_thread():
 
 
 @pytest.mark.asyncio
-async def test_shutdown_home_channel_broadcast_carries_interim_marker():
+@pytest.mark.parametrize("active", [True, False])  # the home hears only when no active chat was told
+async def test_shutdown_notices_carry_the_interim_marker(active):
     """Active-chat and home-channel shutdown sends are interim sends (#98432): a
     stream-is-the-message adapter must not seal an in-flight answer with the advisory,
     including when the home channel has no thread routing metadata."""
     runner, adapter = make_restart_runner()
-    runner._note_human_turn(make_restart_source(chat_id="active-42", chat_type="dm"))
+    if active:
+        runner._note_human_turn(make_restart_source(chat_id="active-42", chat_type="dm"))
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM,
         chat_id="home-42",
         name="Ops Home",
     )
     adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="m"))
-    # A known initiator: an unknown one leaves its home quiet while an active chat was told.
-    runner._resolve_restart_initiator = lambda restart_source: "default"
 
     await runner._notify_active_sessions_of_shutdown()
 
     targets = [c.args[0] for c in adapter.send.await_args_list]
-    assert targets == ["active-42", "home-42"]
+    assert targets == (["active-42"] if active else ["home-42"])
     for call in adapter.send.await_args_list:
         assert call.kwargs["metadata"]["_interim_send"] is True
 

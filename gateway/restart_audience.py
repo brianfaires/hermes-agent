@@ -1,15 +1,16 @@
-"""Who hears about a gateway restart: the initiator's Telegram home plus the chats a person is in.
+"""Who hears about a gateway restart: the chats a person is in.
 
 Restart, shutdown and back-online notices used to reach every served profile's home channel on every
 platform, so one host restart posted a pair of notices per profile and platform. They now reach only:
 
-- the Telegram home channel of the profile that initiated the stop: the profile that sent ``/restart``,
-  or the one ``hermes gateway restart`` recorded (``--initiator``, else the invoking profile). An
-  unknown initiator (crash, supervisor, host) falls back to the launch profile's Telegram home, and
-  only when no active chat below was told;
 - every chat, on any served profile and platform, where a person took a turn in the last
   ``HUMAN_TURN_WINDOW_SECONDS``. Bot authors, internal events (kanban pings, wakes, background-process
-  notices) and machine ingress (webhooks, API server) are not human turns.
+  notices) and machine ingress (webhooks, API server) are not human turns;
+- the launch profile's Telegram home, only when nobody initiated the stop (crash, supervisor, host) and
+  no active chat was told.
+
+A stop somebody asked for is routine: the profile that sent ``/restart`` or ran ``hermes gateway restart``
+(``--initiator``, else the invoking profile) is recorded, and its Telegram home gets nothing.
 
 The shutdown pass picks the audience once; it is persisted in the planned-restart marker
 (``gateway.restart_notice``) so the next boot says "back online" to exactly the chats that were told
@@ -182,16 +183,13 @@ class GatewayRestartAudienceMixin:
                 for at, payload, source in (self._human_turns or {}).values()
                 if now - at <= HUMAN_TURN_WINDOW_SECONDS and self._is_served_profile(payload.get("profile"))]
 
-    def _initiator_home_payload(self) -> Optional[dict]:
-        """The initiating profile's Telegram home (launch profile when unknown), if it has one and allows it."""
-        profile = self._notice_profile(self._restart_initiator)
+    def _launch_home_payload(self) -> Optional[dict]:
+        """The launch profile's Telegram home, if it has one and allows notices."""
         for served, platform, cfg in self._served_home_channel_configs():
             home = cfg.home_channel
-            if served == profile and platform is Platform.TELEGRAM and home and home.chat_id:
-                if self._notice_allowed(platform, "initiator home channel", cfg):
-                    return _home_payload(profile, platform, home)
-                return None
-        logger.info("Restart notice: initiating profile %s has no Telegram home channel", profile or "(launch)")
+            if served is None and platform is Platform.TELEGRAM and home and home.chat_id:
+                return _home_payload(None, platform, home) if self._notice_allowed(platform, "home channel", cfg) else None
+        logger.info("Restart notice: the launch profile has no Telegram home channel")
         return None
 
     def _resolve_restart_initiator(self, restart_source: Any) -> Optional[str]:
@@ -202,7 +200,7 @@ class GatewayRestartAudienceMixin:
 
     def _restart_marker_fields(self) -> dict:
         """What the planned-restart marker carries for the next boot (``write_planned_restart_marker``).
-        No ``targets`` when the shutdown pass never ran: the boot then falls back to the initiator's home.
+        No ``targets`` when the shutdown pass never ran: the boot then tells the launch home, or nobody if the stop had an initiator.
         A chat ``/restart`` writes the marker too: its requester is answered by ``.restart_notify.json``,
         the rest of the audience from here."""
         fields = {"initiator": self._restart_initiator}
@@ -258,11 +256,10 @@ class GatewayRestartAudienceMixin:
         for payload, source in active:
             await _tell(payload, source)
         if skip_reason is not None:
-            logger.info("Initiator home-channel shutdown notice suppressed: %s", skip_reason)
-        elif self._restart_initiator is not None or not told:
-            # An unknown initiator (supervisor, host stop) has no Telegram of its own: the launch
-            # profile's home hears only when no active chat was told, so nobody is pinged twice.
-            home = self._initiator_home_payload()
+            logger.info("Home-channel shutdown notice suppressed: %s", skip_reason)
+        elif self._restart_initiator is None and not told:
+            # Nobody asked for this stop (supervisor, host) and nobody heard of it.
+            home = self._launch_home_payload()
             if home is not None:
                 await _tell(home, None)
         if told:
@@ -308,7 +305,7 @@ class GatewayRestartAudienceMixin:
     # ---- next boot -----------------------------------------------------------------------------
     def _boot_restart_targets(self, data: dict) -> list:
         """The audience the stopping process recorded, else (it predates this, crashed, or never ran the
-        shutdown pass) the recorded initiator's Telegram home. Re-seeds the human-turn memory either way;
+        shutdown pass) the launch home, or nobody when the stop had an initiator. Re-seeds the human-turn memory either way;
         a target whose profile this process no longer serves has no bot to reach it and is not owed."""
         for payload in data.get("human_turns") or []:
             if isinstance(payload, dict) and isinstance(payload.get("human_turn_at"), (int, float)):
@@ -319,7 +316,7 @@ class GatewayRestartAudienceMixin:
             return [p for p in targets if isinstance(p, dict) and p.get("platform") and p.get("chat_id")
                     and self._is_served_profile(p.get("profile"))]
         self._restart_initiator = data.get("initiator") or self._boot_recorded_initiator
-        home = self._initiator_home_payload()
+        home = self._launch_home_payload() if self._restart_initiator is None else None
         return [home] if home is not None else []
 
     async def _replay_pending_planned_restart_notification(self) -> None:

@@ -1,10 +1,9 @@
-"""Restart notices reach the initiator's Telegram home and the chats a person is in, nobody else.
+"""Restart notices reach the chats a person is in, nobody else.
 
-A host restart used to post "restarting"/"online" into every served profile's home channel on every
-platform. The audience is now (``gateway/restart_audience.py``): the initiating profile's Telegram
-home plus every chat with a human turn in the last 20 minutes. An unknown initiator (supervisor, host
-stop) has no home of its own: the launch profile's Telegram home is told only when no active chat was. Bot authors, internal events and stale chats get nothing; the next boot says "back online"
-to exactly the chats the stop told.
+The audience (``gateway/restart_audience.py``) is every chat with a human turn in the last 20 minutes.
+The launch profile's Telegram home is told only when nobody asked for the stop (supervisor, host, crash)
+and no active chat was told. Bot authors, internal events and stale chats get nothing; the next boot says
+"back online" to exactly the chats the stop told.
 """
 
 from __future__ import annotations
@@ -76,7 +75,7 @@ def _person(chat_id: str, *, platform=Platform.DISCORD, profile="coder", **kw) -
 
 
 @pytest.mark.asyncio
-async def test_restart_notifies_initiator_telegram_and_active_chats_only(host, tmp_path):
+async def test_an_initiated_restart_notifies_active_chats_only(host, tmp_path):
     runner, bots = host
     runner._note_human_turn(_person("coder-thread"))  # Brian, 1 min ago, in a coder Discord chat
     runner._note_human_turn(_person("bot-chat", is_bot=True))  # another org bot: not a human turn
@@ -86,11 +85,11 @@ async def test_restart_notifies_initiator_telegram_and_active_chats_only(host, t
 
     await runner._notify_active_sessions_of_shutdown()
 
-    assert _sends(bots) == [("coder", "discord", "coder-thread"), ("coder", "telegram", "coder-tg")]
+    assert _sends(bots) == [("coder", "discord", "coder-thread")]
     # The next boot owes "online" to exactly that audience.
     fields = runner._restart_marker_fields()
     assert fields["initiator"] == "coder"
-    assert sorted(t["chat_id"] for t in fields["targets"]) == ["coder-tg", "coder-thread"]
+    assert [t["chat_id"] for t in fields["targets"]] == ["coder-thread"]
 
 
 @pytest.mark.asyncio
@@ -120,14 +119,19 @@ async def test_unknown_initiator_tells_active_chats_and_skips_the_launch_telegra
 
 
 @pytest.mark.asyncio
-async def test_known_launch_initiator_still_tells_its_telegram_beside_active_chats(host, tmp_path):
+@pytest.mark.parametrize("initiator", ["default", "coder"])
+async def test_an_initiated_restart_with_nobody_around_is_silent(host, tmp_path, initiator):
+    """A release restarts the gateway while no person is in a chat: nobody is told, now or at boot."""
     runner, bots = host
-    runner._note_human_turn(_person("coder-thread"))
-    restart_audience.record_restart_initiator("default", tmp_path)
+    restart_audience.record_restart_initiator(initiator, tmp_path)
+    runner._restart_requested = True
 
     await runner._notify_active_sessions_of_shutdown()
+    write_planned_restart_marker(recipients=runner._restart_marker_fields())
+    await runner._replay_pending_planned_restart_notification()
 
-    assert _sends(bots) == [("coder", "discord", "coder-thread"), ("default", "telegram", "launch-tg")]
+    assert _sends(bots) == []
+    assert not planned_restart_marker_path().exists()
 
 
 @pytest.mark.asyncio
@@ -154,8 +158,8 @@ async def test_chat_restart_leaves_the_requesting_chat_to_its_ack(host):
 
     await runner._notify_active_sessions_of_shutdown()
 
-    assert _sends(bots) == [("coder", "telegram", "coder-tg")]
-    assert [t["chat_id"] for t in runner._restart_marker_fields()["targets"]] == ["coder-tg"]
+    assert _sends(bots) == []
+    assert runner._restart_marker_fields()["targets"] == []
 
 
 @pytest.mark.asyncio
@@ -174,7 +178,7 @@ async def test_next_boot_says_online_to_the_recorded_audience_and_remembers_it(h
 
     await runner._replay_pending_planned_restart_notification()
 
-    assert _sends(bots) == [("coder", "discord", "coder-thread"), ("coder", "telegram", "coder-tg")]
+    assert _sends(bots) == [("coder", "discord", "coder-thread")]
     assert all(call.args[1] == ONLINE for b in bots["coder"].values() for call in b.send.await_args_list)
     assert not planned_restart_marker_path().exists()
     # Human turns survive the restart, the /restart chat's too: a second restart within the window
@@ -183,16 +187,19 @@ async def test_next_boot_says_online_to_the_recorded_audience_and_remembers_it(h
 
 
 @pytest.mark.asyncio
-async def test_legacy_marker_boot_reads_the_cli_initiator_record(host, tmp_path):
-    """The stopping gateway predates the audience (or crashed): the CLI's record still picks the home."""
+@pytest.mark.parametrize("initiator, told", [("coder", []), (None, [("default", "telegram", "launch-tg")])])
+async def test_marker_without_an_audience_tells_the_launch_home_unless_the_stop_was_asked_for(
+        host, tmp_path, initiator, told):
+    """The stopping gateway predates the audience (or crashed): the CLI's record says whether someone asked."""
     runner, bots = host
     planned_restart_marker_path().write_text("{}", encoding="utf-8")
-    restart_audience.record_restart_initiator("coder", tmp_path)
+    if initiator:
+        restart_audience.record_restart_initiator(initiator, tmp_path)
 
     runner._take_boot_restart_initiator()
     await runner._replay_pending_planned_restart_notification()
 
-    assert _sends(bots) == [("coder", "telegram", "coder-tg")]
+    assert _sends(bots) == told
     assert not restart_audience.initiator_path(tmp_path).exists(), "the record is consumed by the boot"
 
 

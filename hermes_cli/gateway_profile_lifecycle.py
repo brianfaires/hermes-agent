@@ -158,8 +158,8 @@ def host_scope_for_all_verb(owner):
 
 
 def record_restart_initiator_here(initiator: str) -> None:
-    """Name *initiator* to the gateway of the process home, whose restart notices go to its Telegram home
-    (``gateway/restart_audience.py``). Never in another account's service home."""
+    """Name *initiator* to the gateway of the process home: a stop somebody asked for is announced only in
+    active chats (``gateway/restart_audience.py``). Never in another account's service home."""
     from gateway.restart_audience import record_restart_initiator
     if not gateway_service_writes.skips_write(
             "the restart initiator record", "{account}'s gateway attributes this restart to no profile."):

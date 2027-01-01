@@ -236,8 +236,8 @@ def build_gateway_parser(
         "Without an installed service, start the replacement in the background (as `gateway ensure` "
         "does) instead of in this terminal; used by apps that run the restart as a short-lived client"))
     gateway_restart.add_argument("--initiator", type=_profile_name_arg, metavar="PROFILE", help=(
-        "Profile the restart is attributed to: its Telegram home gets the restart notices "
-        "(default: the invoking profile)"))
+        "Profile the restart is attributed to (default: the invoking profile). A restart somebody asked for "
+        "is announced only in chats a person used recently"))
     _add_compat_platform_flag(gateway_restart)
 
     gateway_status = gateway_subparsers.add_parser("status", help="Show gateway status")
