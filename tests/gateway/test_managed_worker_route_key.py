@@ -5,6 +5,7 @@ the worker's own profile home, never the default one, and a bound launch key sti
 import json
 import secrets
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -175,6 +176,82 @@ def test_worker_without_a_configured_mode_keeps_the_agents_gpt5_responses_upgrad
     monkeypatch.setenv('OPENROUTER_API_KEY', 'fake-or-' + secrets.token_hex(8))
     frame = _routed_frame(tmp_path, monkeypatch, 'openai/gpt-5.5', {'provider': 'openrouter'})
     assert _constructed_agent(frame, monkeypatch).api_mode == 'codex_responses'
+
+
+CLAUDE_MODEL = 'claude-haiku-4-5'
+
+
+def _claude_login(home, token, expires_in):
+    """Claude Code's own login file, as another process (or its renewal) writes it."""
+    path = home / '.claude' / '.credentials.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({'claudeAiOauth': {
+        'accessToken': token, 'refreshToken': 'fake-refresh-' + secrets.token_hex(8),
+        'expiresAt': int((time.time() + expires_in) * 1000), 'scopes': ['user:inference']}}))
+
+
+def _subscription_and_credits(tmp_path, monkeypatch, api_key=None):
+    """``(frame, subscription token, credits key)``: native Anthropic on a borrowed Claude Code login
+    first and an API-credits key behind it."""
+    from hermes_constants import get_hermes_home
+    monkeypatch.setenv('HOME', str(tmp_path))
+    for name in ('ANTHROPIC_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'):
+        monkeypatch.delenv(name, raising=False)
+    subscription, credits = ('sk-ant-' + kind + '-fake-' + secrets.token_hex(16) for kind in ('oat01', 'api03'))
+    monkeypatch.setenv('ANTHROPIC_API_KEY_2', credits)
+    (get_hermes_home() / 'config.yaml').write_text(
+        f'model:\n  default: {CLAUDE_MODEL}\n  provider: anthropic\n')  # the login is borrowed only if chosen
+    _claude_login(tmp_path, subscription, 3600)
+    frame = _routed_frame(tmp_path, monkeypatch, CLAUDE_MODEL, {'provider': 'anthropic'}, api_key=api_key)
+    return frame, subscription, credits
+
+
+def _hit_limit(agent):
+    """The first 429 of a spent subscription window, hours from its reset."""
+    from agent.error_classifier import FailoverReason
+    return agent._recover_with_credential_pool(
+        status_code=429, has_retried_429=False, classified_reason=FailoverReason.rate_limit,
+        error_context={'reason': 'rate_limit_error', 'reset_at': time.time() + 35_000,
+                       'message': "This request would exceed your account's rate limit."})
+
+
+def test_keyless_worker_moves_to_credits_on_the_first_429(tmp_path, monkeypatch):
+    frame, subscription, credits = _subscription_and_credits(tmp_path, monkeypatch)
+    agent = _constructed_agent(frame, monkeypatch)
+    assert agent._anthropic_api_key == subscription
+    assert _hit_limit(agent) == (True, False)
+    assert agent._anthropic_api_key == agent.api_key == credits
+
+
+@pytest.mark.parametrize('renewed_by', ['this worker', 'another process'])
+def test_keyless_worker_stays_on_credits_when_the_login_renews_while_limited(tmp_path, monkeypatch, renewed_by):
+    """A renewed login has a new token, which clears its stored limit mark. A worker already on credits
+    must not follow it back to the subscription, which is still limited."""
+    from agent.credential_pool import load_pool
+    frame, subscription, credits = _subscription_and_credits(tmp_path, monkeypatch)
+    assert _hit_limit(_constructed_agent(frame, monkeypatch)) == (True, False)
+    agent = _constructed_agent(frame, monkeypatch)
+    assert agent._anthropic_api_key == credits
+
+    renewed = 'sk-ant-oat01-fake-' + secrets.token_hex(16)
+    monkeypatch.setattr('agent.anthropic_credentials.refresh_anthropic_oauth_pure', lambda *a, **kw: {
+        'access_token': renewed, 'refresh_token': 'fake-refresh-' + secrets.token_hex(8),
+        'expires_at_ms': int((time.time() + 28_800) * 1000)})
+    if renewed_by == 'another process':
+        _claude_login(tmp_path, renewed, 28_800)
+        assert load_pool('anthropic').select().runtime_api_key == renewed  # the mark is gone
+    else:
+        _claude_login(tmp_path, subscription, -5)
+    agent._try_refresh_anthropic_client_credentials()  # runs before every request
+    assert agent._anthropic_api_key == agent.api_key == credits
+
+
+def test_bound_launch_key_never_rotates_to_the_routes_pool(tmp_path, monkeypatch):
+    launch = 'sk-ant-api03-fake-' + secrets.token_hex(16)
+    frame, *_ = _subscription_and_credits(tmp_path, monkeypatch, api_key=launch)
+    agent = _constructed_agent(frame, monkeypatch)
+    assert _hit_limit(agent) == (False, False)
+    assert agent._credential_pool is None and agent._anthropic_api_key == launch
 
 
 RELAY_URL = 'https://relay.example.test/v1'
