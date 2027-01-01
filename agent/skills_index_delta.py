@@ -19,6 +19,7 @@ import logging
 import re
 from typing import Any
 
+from agent.skill_utils import get_cron_only_skill_names
 from session_rules.turns import flatten_message_text
 
 logger = logging.getLogger("run_agent")
@@ -117,6 +118,8 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
     try:
         from agent.system_prompt import _skills_prompt
         current = index_entries(_skills_prompt(agent))
+        # Hidden as cron-only since the prompt was built: still loadable, so never "No longer available".
+        unlisted = get_cron_only_skill_names()
     except Exception:
         logger.debug("skills index delta: current index unavailable", exc_info=True)
         return False
@@ -125,11 +128,11 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
     told_added, told_removed = told[1] if isinstance(told, tuple) and told[0] == key else _announced(conversation_history)
     # What the model believes it can load: the prompt's index as amended by the newest note. A rebuilt
     # prompt (compaction) that now lists what an earlier note announced needs no further note.
-    if (set(stored) | told_added) - told_removed == set(current):
+    if (set(stored) | told_added) - told_removed - unlisted == set(current):
         agent._skills_index_told = (key, (told_added, told_removed))
         return False
     added = {name: row for name, row in current.items() if name not in stored}
-    removed = set(stored) - set(current)
+    removed = set(stored) - set(current) - unlisted
     agent._skills_index_told = (key, (frozenset(added), frozenset(removed)))
     agent._skills_index_note = _render(added, removed)
     logger.info(
