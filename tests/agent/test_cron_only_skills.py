@@ -38,15 +38,21 @@ def test_cron_only_skill_leaves_the_index_and_still_loads(tmp_path, monkeypatch)
 
 
 def test_hiding_a_skill_is_not_announced_as_its_removal(tmp_path, monkeypatch):
-    """A running conversation whose prompt still lists the skill must not hear "No longer available"."""
+    """A running conversation whose prompt still lists the skill hears "No longer available" when the
+    skill is gone, not when it is hidden, whichever of its names the config uses."""
     _home(tmp_path, monkeypatch)
+    skill = tmp_path / "skills" / "devops" / "nightly-audit" / "SKILL.md"
+    skill.write_text("---\nname: audit\ndescription: About the audit.\n---\nBody.\n", encoding="utf-8")
     agent = SimpleNamespace(valid_tool_names={"skills_list", "skill_view"}, platform="cli", provider="openrouter",
                             api_mode="chat_completions", session_id="s1",
                             _session_db=SimpleNamespace(db_path=str(tmp_path / "state.db")))
     prompt = "Identity.\n\n" + pb.build_skills_system_prompt()
-    _hide(tmp_path)
-    assert not stage_skills_index_note(agent, prompt, [])
+    for name in ("audit", "nightly-audit"):  # declared name, directory name
+        _hide(tmp_path, f"[{name}]")
+        assert "- audit:" not in pb.build_skills_system_prompt()
+        assert not stage_skills_index_note(agent, prompt, [])
 
-    (tmp_path / "skills" / "devops" / "docker-ops" / "SKILL.md").unlink()
+    skill.unlink()
     assert stage_skills_index_note(agent, prompt, [])
-    assert consume_skills_index_note(agent).endswith("No longer available: docker-ops]")
+    assert consume_skills_index_note(agent).endswith("No longer available: audit]")
+    assert not stage_skills_index_note(agent, prompt, [])

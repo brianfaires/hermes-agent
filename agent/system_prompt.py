@@ -335,7 +335,7 @@ def gateway_guides_in_reach(agent: Any) -> bool:
         getattr(agent, "enabled_toolsets", None), getattr(agent, "disabled_toolsets", None), quiet_mode=True))
 
 
-def _skills_prompt(agent: Any) -> str:
+def _skills_prompt(agent: Any, *, include_cron_only: bool = False) -> str:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
     categories to names-only — never hidden, every name stays visible."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
@@ -349,7 +349,8 @@ def _skills_prompt(agent: Any) -> str:
         _compact_cats = frozenset()
     return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent),
-                                         include_gateway_guides=gateway_guides_in_reach(agent))
+                                         include_gateway_guides=gateway_guides_in_reach(agent),
+                                         include_cron_only=include_cron_only)
 
 
 def _auto_load_parts(agent: Any) -> list[str]:
