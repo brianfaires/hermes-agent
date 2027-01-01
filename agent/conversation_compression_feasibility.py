@@ -70,6 +70,17 @@ def _drop_stale_ceiling(agent: Any) -> None:
                                 api_mode=compressor.api_mode)
 
 
+def _already_probed(agent: Any, route: Any) -> bool:
+    """Whether the last probe still stands for *route*; one that met another route is dropped first."""
+    if not getattr(agent, "_compression_feasibility_checked", False):
+        return False
+    probed = getattr(agent, "_compression_feasibility_route", None)
+    if probed is None or route == probed:
+        return True
+    _drop_stale_ceiling(agent)
+    return False
+
+
 def revalidate_compression_feasibility(agent: Any) -> None:
     """Re-run the aux feasibility probe after the main runtime changed (model switch, fallback activation,
     primary restore). ``update_model()`` already voided the previous ceiling; probing now clamps the trigger
@@ -97,11 +108,8 @@ def ensure_compression_feasibility_checked(agent: Any, estimated_tokens: int) ->
     if not getattr(agent, "context_compressor", None):
         return
     route = compression_route_identity()
-    if getattr(agent, "_compression_feasibility_checked", False):
-        probed = getattr(agent, "_compression_feasibility_route", None)
-        if probed is None or route == probed:
-            return
-        _drop_stale_ceiling(agent)
+    if _already_probed(agent, route):
+        return
     from agent.model_metadata import MINIMUM_CONTEXT_LENGTH
     if int(estimated_tokens or 0) < MINIMUM_CONTEXT_LENGTH:
         return
@@ -127,10 +135,7 @@ def lazy_compression_feasibility_check(agent: Any) -> None:
     that recorded one; a hard rejection propagates to the caller. A latch with no recorded route (set
     before route tracking, or by a caller marking the agent checked) is trusted as it always was."""
     route = compression_route_identity()
-    if getattr(agent, "_compression_feasibility_checked", False):
-        probed = getattr(agent, "_compression_feasibility_route", None)
-        if probed is None or route == probed:
-            return
-        _drop_stale_ceiling(agent)
+    if _already_probed(agent, route):
+        return
     _probe(agent)
     _mark_checked(agent, route)
