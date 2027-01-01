@@ -19,9 +19,11 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from agent.think_scrubber import THINK_TAG_NAMES
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from speech.elevenlabs_error import elevenlabs_api_failure
 from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, resolve_openai_audio_api_key
 from tools.tts_tool import _get_provider, _load_tts_config
+from speech.synthesis.delivery import _origin
 from speech.synthesis.openai_compatible import (
     DEFAULT_OPENAI_MODEL, MANAGED_OPENAI_TTS_MODELS, _has_openai_audio_backend, _openai_extra_body,
     _resolve_openai_audio_client_config, default_openai_voice, openai_tts_instructions)
@@ -144,6 +146,9 @@ class StreamingTTSProvider(ABC):
     def available() -> bool:
         """True when this provider's credentials/SDK are usable right now."""
 
+    def preload(self) -> None:
+        """Import the SDK ``stream`` will use, when that is slow (blocking; may raise)."""
+
     @abstractmethod
     def stream(self, text: str) -> Iterator[bytes]:
         """Yield PCM chunks for ``text``. Raise on failure (caller logs)."""
@@ -220,6 +225,21 @@ def resolve_streaming_provider(
     return _try_instantiate(name, tts_config) or _plugin_streamer(name, tts_config)
 
 
+def preload_streaming_provider() -> None:
+    """Load the configured streamer's SDK, so the first sentence does not wait for it. Blocking: run it
+    in a thread. Never raises: the first synthesis tries the import again and reports a failure."""
+    started = time.monotonic()
+    try:
+        streamer = resolve_streaming_provider(_load_tts_config())
+        if streamer is None:
+            return
+        streamer.preload()
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a head start, never a requirement
+        logger.warning("Voice software could not be loaded ahead of the first reply: %s", exc)
+        return
+    logger.info("Voice software ready for the first reply (%.2fs)", time.monotonic() - started)
+
+
 def _capped(chunks: Iterator[bytes], label: str) -> Iterator[bytes]:
     """Pass chunks through, aborting past the per-sentence byte cap (runaway/hostile upstream)."""
     total = 0
@@ -241,6 +261,9 @@ class ElevenLabsStreamer(StreamingTTSProvider):
     @staticmethod
     def available() -> bool:
         return bool(_resolve_key("ELEVENLABS_API_KEY", "elevenlabs"))
+
+    def preload(self) -> None:
+        _origin()._import_elevenlabs()  # about 1.5 s the first time in a process
 
     def stream(self, text: str) -> Iterator[bytes]:
         from tools.tts_tool import _import_elevenlabs

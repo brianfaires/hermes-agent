@@ -190,8 +190,8 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
 
     async def _voice_call_joined(self, guild_id: int) -> None:
         """The bot just joined a call (receiver and mixer installed): read the call's switches from
-        the owner profile's config, so an edit takes effect at the next join, and start
-        synthesizing the call's acknowledgements."""
+        the owner profile's config, so an edit takes effect at the next join, and start loading the
+        voice software and synthesizing the call's acknowledgements."""
         async with self._owner_scope():
             discord_cfg = await asyncio.to_thread(_config_section, "discord")
         if self.voice_mixer_active(guild_id):
@@ -205,6 +205,15 @@ class DiscordCallSpeechMixin(DiscordCallTraceMixin, DiscordHeardCueMixin):
         if discord_cfg.get("voice_ack_cache", True) is not False and self.voice_mixer_active(guild_id):
             fx = getattr(self, "_voice_fx_cfg", None) or {}
             self.voice_ack_audio.join(guild_id, call_phrases(fx, _default_ack_phrases()), self._owner_scope)
+        self._voice_sdk_load = asyncio.ensure_future(self._load_voice_sdk())  # kept: a bare task can be collected
+
+    async def _load_voice_sdk(self) -> None:
+        """Import the voice provider's SDK in a thread; only the first call after a start has to."""
+        def load() -> None:
+            from speech.synthesis.streaming import preload_streaming_provider  # may be the first import of it too
+            preload_streaming_provider()
+        async with self._owner_scope():
+            await asyncio.to_thread(load)
 
     def _forget_voice_call(self, guild_id: int) -> None:
         """The call ended: drop its per-call state."""

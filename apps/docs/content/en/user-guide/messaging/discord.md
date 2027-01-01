@@ -1040,6 +1040,9 @@ Memo mode (`/voice memo`), calls without the mixer and calls with Grok Voice kee
 whole-reply path. Set `voice_streamed_speech: false` to synthesize each reply once the model
 finishes, as before. Read when the bot joins a call.
 
+The voice provider's software (the ElevenLabs SDK) loads in the background when the bot joins, so the
+first reply after a restart does not wait for it.
+
 Approval requests, progress lines and the answers to spoken commands play the same way: as the provider
 makes them, not once their audio is complete.
 
