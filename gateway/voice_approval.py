@@ -19,7 +19,8 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 from agent.redact import redact_approval_display
 from agent.side_question import answer_side_question, render_history_for_side_question, trim_snapshot_for_fork
-from approval.gate import get_pending_gateway_approval, has_blocking_approval, list_gateway_approval_authority
+from approval.gate import (
+    gateway_approval_changes, get_pending_gateway_approval, has_blocking_approval, list_gateway_approval_authority)
 from gateway.call_policy.spoken_approvals import approval_line, is_question, question_line, spoken_answer
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.voice_progress import progress_lines_for, speak_progress_line
@@ -200,6 +201,8 @@ def ask_approval_aloud(turn: Any, request_id: Optional[str], command: str, reaso
     runner, ctx = _in_call(turn), turn._ctx
     if runner is None or not request_id:
         return
+    if gateway_approval_changes(ctx.session_key or "", request_id):
+        command = command.partition("\n\n")[0]  # which file; the diff that follows it is for the chat
     line, asks = approval_line(command, reason), spoken_approvals(runner)
     asks.expect(request_id, command)
     if turn._schedule(asks.ask(ctx.session_key or "", request_id,

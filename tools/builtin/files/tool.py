@@ -9,6 +9,7 @@ staleness state).
 import base64
 import binascii
 import errno
+import functools
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.skill_provenance import is_background_review
 from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.rehearsal import ProtectedEdit
 from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
@@ -847,7 +849,7 @@ def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str
 
 
 def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: str,
-                          cross_profile: bool) -> str | None:
+                          cross_profile: bool, edit: ProtectedEdit) -> str | None:
     """Run the shared write/patch guards in order; return the first error string.
 
     Order matters: hard denies (sensitive path, mirror) and the corruption
@@ -863,7 +865,7 @@ def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: s
         err = _check_binary_document_write(p, task_id)
         if err:
             return err
-    return (_check_protected_instruction_write(paths, task_id)
+    return (_check_protected_instruction_write(paths, task_id, edit)
             or _check_approval_required_write(paths, task_id))
 
 
@@ -1012,10 +1014,12 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     (unadvertised in the schema; the mirror rejection error teaches it — the
     cross-PROFILE guard it was named for no longer exists).
     """
+    target = functools.cache(lambda: _resolve_or_none(path, task_id))  # once: the file shown is the file written
+    edit = ProtectedEdit(lambda ops: ops.write_file(target() or path, content), lambda: _get_file_ops(task_id))
     # write_file checks the binary-document guard before the mirror guard.
     err = (_check_sensitive_path(path, task_id)
            or _check_binary_document_write(path, task_id)
-           or _check_protected_instruction_write([path], task_id)
+           or _check_protected_instruction_write([path], task_id, edit)
            or _check_approval_required_write([path], task_id)
            or (None if cross_profile else _check_cross_profile_path(path, task_id)))
     if not err and _is_internal_file_tool_content(content):
@@ -1027,7 +1031,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     try:
         # Resolution failure falls back to the legacy unlocked path (the write
         # still proceeds; the per-task staleness check still runs).
-        _resolved = _resolve_or_none(path, task_id)
+        _resolved = target()
         path_to_resolved = {path: _resolved}
         with ExitStack() as _lock:
             if _resolved:
@@ -1044,6 +1048,9 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 current_versions={_resolved: current_ver} if _resolved else None,
             )
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
+            file_ops = edit.landing_ops(file_ops)
+            if isinstance(file_ops, str):
+                return tool_error(file_ops)
             result = file_ops.write_file(_resolved or path, content)
             result_dict = result.to_dict()
             if warnings:
@@ -1133,15 +1140,30 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         _paths_to_check += collected[0]
         _content_write_paths += collected[1]
         _entry_paths = collected[2]
-    precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile)
+
+    @functools.cache  # once: the files shown, locked and patched are the same ones
+    def _targets() -> tuple[dict[str, Optional[str]], dict[str, Optional[str]]]:
+        return ({p: _resolve_or_none(p, task_id) for p in _paths_to_check},
+                {p: _resolve_or_none(p, task_id, entry=True) for p in _entry_paths})
+
+    def _apply(ops):
+        """This call on *ops*: the real files, or the rehearsal an approval request shows."""
+        resolved, entries = _targets()
+        if shape is PatchShape.REPLACE:
+            return ops.patch_replace(resolved.get(path) or path, old_string, new_string, replace_all)
+        return ops.patch_v4a(_rewrite_v4a_patch_paths_for_host(patch or "", resolved, entries, ops, task_id))
+
+    if shape is PatchShape.REPLACE and (not path or old_string is None or new_string is None):
+        return tool_error("old_string and new_string required" if path else "path required")
+    edit = ProtectedEdit(_apply, lambda: _get_file_ops(task_id))
+    precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile, edit)
     if precheck_err:
         return tool_error(precheck_err)
     try:
         # Lock paths in sorted, deduplicated order so concurrent callers with
         # overlapping multi-file patches can't deadlock (every caller locks in
         # the same order). An unresolvable path is simply not locked.
-        _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
-        _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
+        _path_to_resolved, _path_to_entry = _targets()
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
                 _locks.enter_context(file_state.lock_path(_r))
@@ -1155,19 +1177,10 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
             )
             _known = file_state.get_ledger().known_sha256(task_id, _current_versions)
 
-            if shape is PatchShape.REPLACE:
-                if not path:
-                    return tool_error("path required")
-                if old_string is None or new_string is None:
-                    return tool_error("old_string and new_string required")
-                _replace_target = _path_to_resolved.get(path) or path
-                result = file_ops.patch_replace(_replace_target, old_string, new_string, replace_all)
-            else:
-                if patch is None:
-                    return tool_error(PATCH_SHAPE_ERROR)
-                result = file_ops.patch_v4a(
-                    _rewrite_v4a_patch_paths_for_host(patch, _path_to_resolved, _path_to_entry, file_ops, task_id))
-
+            file_ops = edit.landing_ops(file_ops)
+            if isinstance(file_ops, str):
+                return tool_error(file_ops)
+            result = _apply(file_ops)
             result_dict = result.to_dict()
             if stale_warnings:
                 result_dict["_warning"] = " | ".join(stale_warnings)

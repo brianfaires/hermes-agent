@@ -214,6 +214,13 @@ def restrict_gateway_approval_card_to_deny(session_key: str, request_id: Optiona
             entry.card_deny_only = restricted
 
 
+def gateway_approval_changes(session_key: str, request_id: Optional[str]) -> tuple:
+    """The file changes a pending request asks about (``approval.file_changes``); empty for any other."""
+    with _lock:
+        entry = _entry_for_request(session_key, request_id)
+        return entry.changes if entry is not None else ()
+
+
 def restrict_gateway_approval_text_to_deny(session_key: str, request_id: Optional[str]) -> None:
     with _lock:
         entry = _entry_for_request(session_key, request_id)

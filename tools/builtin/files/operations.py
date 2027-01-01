@@ -1716,6 +1716,42 @@ class ShellFileOperations(FileOperations):
         """
         started = time.monotonic()
         path = self._expand_path(path)
+        landing = self._landing_content(path, content, pre_content)
+        if isinstance(landing, WriteResult):
+            return landing
+        content, pre_content = landing
+        # ``dirs_created`` means "parent dirs ensured" (mkdir -p is folded into
+        # _atomic_write; its failure surfaces as the atomic-write error below).
+        dirs_created = bool(os.path.dirname(path))
+        # surrogateescape is the exact inverse of the decode that may have produced
+        # this content, so these are the bytes on disk; the early rejection in
+        # ``_landing_content`` guarantees this cannot raise.
+        content_bytes = content.encode("utf-8", "surrogateescape")
+        write_result = self._atomic_write(path, content)
+        if write_result.exit_code != 0:
+            return WriteResult(error=f"Failed to write file: {write_result.stdout}")
+        content_verified, verify_error = self._verify_written_hash(path, content_bytes)
+        if verify_error is not None:
+            return verify_error
+        self.linter.record_write(path, content)
+
+        lsp_route = self.linter.lsp_route(path)
+        lint_result = self.linter.delta(path, pre_content=pre_content, post_content=content, lsp=lsp_route)
+        # LSP diagnostics are a separate channel, fired only when the syntax tier is
+        # clean (no point asking an LSP about a file that won't parse).
+        lsp_diagnostics: Optional[str] = None
+        if lint_result.success or lint_result.skipped:
+            lsp_diagnostics = self.linter.lsp_diagnostics(
+                path, pre_content=pre_content, post_content=content, started=started, resolved=lsp_route) or None
+        return WriteResult(
+            bytes_written=len(content_bytes), dirs_created=dirs_created, verified=content_verified,
+            _content_sha256=hashlib.sha256(content_bytes).hexdigest(),
+            lint=lint_result.to_dict() if lint_result else None, lsp_diagnostics=lsp_diagnostics)
+
+    def _landing_content(self, path: str, content: str,
+                         pre_content: Optional[str]) -> WriteResult | tuple[str, Optional[str]]:
+        """``write_file``'s checks and line-ending/BOM preservation for the expanded *path*: the exact
+        text that lands and the pre-edit content it read, or the refusal. Writes nothing."""
         denied = get_write_denied_error(path)
         if denied:
             return WriteResult(error=denied)
@@ -1744,33 +1780,7 @@ class ShellFileOperations(FileOperations):
             content = _normalize_line_endings(content, "\r\n")
         if has_bom and not _has_bom(content):
             content = _UTF8_BOM + content
-        # ``dirs_created`` means "parent dirs ensured" (mkdir -p is folded into
-        # _atomic_write; its failure surfaces as the atomic-write error below).
-        dirs_created = bool(os.path.dirname(path))
-        # surrogateescape is the exact inverse of the decode that may have produced
-        # this content, so these are the bytes on disk; the early rejection above
-        # guarantees this cannot raise.
-        content_bytes = content.encode("utf-8", "surrogateescape")
-        write_result = self._atomic_write(path, content)
-        if write_result.exit_code != 0:
-            return WriteResult(error=f"Failed to write file: {write_result.stdout}")
-        content_verified, verify_error = self._verify_written_hash(path, content_bytes)
-        if verify_error is not None:
-            return verify_error
-        self.linter.record_write(path, content)
-
-        lsp_route = self.linter.lsp_route(path)
-        lint_result = self.linter.delta(path, pre_content=pre_content, post_content=content, lsp=lsp_route)
-        # LSP diagnostics are a separate channel, fired only when the syntax tier is
-        # clean (no point asking an LSP about a file that won't parse).
-        lsp_diagnostics: Optional[str] = None
-        if lint_result.success or lint_result.skipped:
-            lsp_diagnostics = self.linter.lsp_diagnostics(
-                path, pre_content=pre_content, post_content=content, started=started, resolved=lsp_route) or None
-        return WriteResult(
-            bytes_written=len(content_bytes), dirs_created=dirs_created, verified=content_verified,
-            _content_sha256=hashlib.sha256(content_bytes).hexdigest(),
-            lint=lint_result.to_dict() if lint_result else None, lsp_diagnostics=lsp_diagnostics)
+        return content, pre_content
 
     # --- PATCH (replace mode) -----------------------------------------------
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from agent.i18n import t
 from gateway.platforms.base import fit_prefix
@@ -24,14 +24,16 @@ logger = logging.getLogger(__name__)
 
 
 def register_timeout_notice(
-    runner, approval_data: dict, *, command: str, card_message_id: Optional[str]) -> None:
+    runner, approval_data: dict, *, command: str, card_message_id: Optional[str],
+    close_card: Optional[Callable[[str], Awaitable[bool]]] = None) -> None:
     """Arm a settle hook that posts the timed-out notice for ``approval_data['request_id']``.
 
     ``runner`` is the ``TurnRunner`` (for ``_ctx`` and ``_schedule``); ``card_message_id`` is the
     delivered BUTTON card's id when the adapter returned one, so the card itself is edited in place
     (which also drops its buttons). The plain-text prompt passes ``None``: it has no buttons to
     drop and rewriting it would erase the record of what was asked. ``command`` is the
-    already-redacted command shown to the user. The notice is skipped when the run is no longer
+    already-redacted command shown to the user. ``close_card(notice)`` closes a card that is not a text
+    message (False sends the notice as a new message). The notice is skipped when the run is no longer
     current (``ctx._run_still_current``).
     """
     from approval.gate import register_gateway_settle
@@ -54,14 +56,15 @@ def register_timeout_notice(
         if callable(still_current) and not still_current():
             return
         runner._schedule(
-            _post_timeout_notice(runner._ctx, command, card_message_id, timeout_s, flagged),
+            _post_timeout_notice(runner._ctx, command, card_message_id, timeout_s, flagged, close_card),
             "Approval timeout notice scheduling error")
 
     register_gateway_settle(session_key, request_id, settle)
 
 
 async def _post_timeout_notice(
-        ctx, command: str, card_message_id: Optional[str], timeout_s: int, reason: str = "") -> None:
+        ctx, command: str, card_message_id: Optional[str], timeout_s: int, reason: str = "",
+        close_card: Optional[Callable[[str], Awaitable[bool]]] = None) -> None:
     from gateway.run import _interim_metadata
 
     from gateway.bot_peer_notices import automatic_notices_allowed
@@ -72,6 +75,8 @@ async def _post_timeout_notice(
     notice = format_approval_timed_out_notice(timeout_s)
     metadata = _interim_metadata(ctx._status_thread_metadata)
     try:
+        if close_card is not None and await close_card(notice):
+            return
         # Plain markdown, not the card's platform markup: ``edit_message`` re-formats it itself.
         if card_message_id and await _edit_card(adapter, ctx._status_chat_id, card_message_id, notice, command, reason):
             return
