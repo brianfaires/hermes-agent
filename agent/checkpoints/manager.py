@@ -273,12 +273,10 @@ def _stage_all_args(base: Path, working_dir) -> list[str]:
     With HERMES_HOME (or a profile home) as the working directory the store sits inside
     the snapshotted tree: every snapshot then staged the previous one's packfiles and
     index, the store grew by about its own size per checkpoint, and the eventual
-    ``add -A`` timeout killed git with ``indexes/<hash>.lock`` still in place. Exclude the
-    base and its ``store_lock`` file by pathspec, which works at any nesting depth without
+    ``add -A`` timeout killed git with ``indexes/<hash>.lock`` still in place
+    (``_clear_stale_index_lock`` removes that leftover on the next run). Exclude the base
+    and its ``store_lock`` file by pathspec, which works at any nesting depth without
     rewriting the store's ``info/exclude``.
-
-    Callers run it with ``kill_process_group=True``: a timeout then ends git with SIGTERM
-    first, so git removes its own index lock (``_clear_stale_index_lock`` covers the rest).
     """
     return ["add", "-A", *_exclude_store_args(base, working_dir)]
 
@@ -541,14 +539,14 @@ def _run_git(
 
 
 def _run_owned(cmd: list[str], *, timeout: Optional[float], **kwargs: Any) -> subprocess.CompletedProcess:
-    """``subprocess.run`` for a long git (``gc``, ``add -A``) whose whole process tree dies with its
-    timeout, an interrupt, or this process.
+    """``subprocess.run`` for a long git (``gc``) whose whole process tree dies with its timeout,
+    an interrupt, or this process.
 
     ``subprocess.run`` kills only the direct child: a timed-out ``git gc`` left ``git repack`` /
     ``pack-objects`` writing a new pack after the prune had given up and released the store lock,
     so a prune that "timed out" grew the store. Same pattern as
     ``hermes_cli.git_commit_graph.run_bounded_git``: an owned process group, SIGTERM first so git
-    deletes its own tmp packs and index lock, then SIGKILL.
+    deletes its own tmp packs, then SIGKILL.
     """
     check = kwargs.pop("check", False)
     if kwargs.pop("capture_output", False):
@@ -1061,7 +1059,7 @@ class CheckpointManager:
         # Stage the current tree so the name-only diff sees new files too.
         _clear_stale_index_lock(index_file)
         _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
-                 timeout=_GIT_TIMEOUT * 2, index_file=index_file, kill_process_group=True)
+                 timeout=_GIT_TIMEOUT * 2, index_file=index_file)
         ok, names_out, err = _run_git(
             ["diff", "--name-only", "-z", commit_hash, "--cached",
              *_exclude_store_args(store.parent, abs_dir)],
@@ -1246,7 +1244,7 @@ class CheckpointManager:
         # Stage current state into the per-project index to compare.
         _clear_stale_index_lock(index_file)
         _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
-                 timeout=_GIT_TIMEOUT * 2, index_file=index_file, kill_process_group=True)
+                 timeout=_GIT_TIMEOUT * 2, index_file=index_file)
 
         # A checkpoint taken before the store was excluded may still contain it; never
         # report the store as a change against such a checkpoint.
@@ -1807,7 +1805,7 @@ class CheckpointManager:
         try:
             ok, _, err = _run_git(
                 add_args, store, working_dir,
-                timeout=_GIT_TIMEOUT * 2, index_file=index_file, kill_process_group=True,
+                timeout=_GIT_TIMEOUT * 2, index_file=index_file,
             )
             return ok, err
         finally:
