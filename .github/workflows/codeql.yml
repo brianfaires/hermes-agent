@@ -200,10 +200,11 @@ jobs:
   # A scheduled run has no pull request to turn red, so a failure opens an issue (or adds to
   # one opened in the last day).
   # A manual run does the same when dispatched with `notify`, which is how to test this job.
+  # Upstream only: a fork tracks its work elsewhere, and its failed run still shows red.
   notify:
     name: Report a failed run
     needs: [analyze, drift]
-    if: ${{ failure() && (github.event_name == 'schedule' || inputs.notify) }}
+    if: ${{ failure() && github.repository == 'NousResearch/hermes-agent' && (github.event_name == 'schedule' || inputs.notify) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
