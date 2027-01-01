@@ -702,7 +702,7 @@ def approval_place(
         workdir=workdir, default_cwd=getattr(env, "cwd", None) or cwd, session_key=session_key, env_type=env_type,
         mounted_host=getattr(env, "host_cwd", None), env=env), env_type,
         # A background process starts without the variables earlier commands exported.
-        exports=env._shell_state_paths() if env_type == "local" and not background else ())
+        exports=getattr(env, "_shell_state_paths", tuple)() if env_type == "local" and not background else ())
 
 
 def protected_instruction_writes(
