@@ -352,6 +352,16 @@ On messaging platforms, the agent sends the dangerous command details to the cha
 - Reply **yes**, **y**, **approve**, **ok**, or **go** to approve
 - Reply **no**, **n**, **deny**, or **cancel** to deny
 
+When a command is flagged as a file delete, the request names what it deletes above the command, so you can judge it without reading the code:
+
+- A path is given in full when the command's text settles it.
+- A variable, a pattern or anything else known only when the command runs is shown as written and marked `unresolved`.
+- `find` and `git clean` show the folder and what they match in it.
+- A delete handed to another program (`ssh`, `xargs`, inline Python) is shown as that whole command, `unresolved`.
+- If the flagged text is only searched for or printed, the request says that no delete was found.
+
+This changes only what you see, not what is flagged. It does not open script files the command runs, so a delete inside an existing script is not named.
+
 A messaging approval never asks you to approve a command you cannot read in full. When the command is too long for the approval card, Hermes first sends the whole command as its own message (split across several messages if needed), and the card says the preview was shortened. If the full command cannot be shown (the send fails, or the command itself contains a triple-backtick fence), the card offers **Deny** only. Review such a command in the CLI or the desktop app. On platforms that cut long messages instead of splitting them (ntfy, DingTalk, Photon, LINE), the plain-text prompt puts the answer instructions before the command. When the command would still be cut, the prompt offers only `/deny` and shows the same "preview shortened" notice.
 
 The `HERMES_EXEC_ASK=1` environment variable is automatically set when running the gateway.

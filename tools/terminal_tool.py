@@ -1114,7 +1114,7 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 
 from tools.builtin.files.guards import check_protected_instruction_command
 from tools.terminal_tool_guards import (
-    _ApprovalVerdict, _foreground_background_guidance, _safe_command_preview, _validate_workdir,
+    _ApprovalVerdict, _foreground_background_guidance, _safe_command_preview, _validate_workdir, approval_place,
     gateway_lifecycle_block, locked_skill_block, protected_instruction_writes, script_delete_block, self_repo_block,
     trailing_amp_background_command,
 )
@@ -1767,7 +1767,9 @@ def terminal_tool(
                 ))
             # Pre-exec security checks (floors + dangerous command detection);
             # force: the caller already vetted the command; the floor still runs.
-            verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+            with approval_place(command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir,
+                                session_key=cwd_key, background=background):
+                verdict = _run_approval_guards(command, env_type, plan.config, force=force)
             if not force and (blocked := script_delete_block(
                     command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=cwd_key)):
                 raise _Rejected(blocked)

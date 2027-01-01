@@ -436,6 +436,7 @@ from gateway.platforms.helpers import (
 from gateway.platforms.base_post_delivery import run_post_delivery_callback
 from gateway.platforms.base_delivery_ledger import (
     finalize_final_obligation, ledger_attempted, record_final_obligation, send_ledgered_final)
+from gateway.delete_callout import adapter_callout
 from gateway.platforms.base_exec_approval import (
     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
     ea_reason_label_text, ea_smart_deny_line_text, exec_approval_cmd_budget, format_approval_deadline_line,
@@ -1540,6 +1541,7 @@ class ExecApprovalPrompt:
     smart_denied: bool
     metadata: Optional[dict[str, Any]] = None
     request_id: Optional[str] = None  # the ``approval.gate`` request this card answers (and only that one)
+    callout: str = ""  # what the command deletes; already in ``text``
 
     @property
     def choices(self) -> list[str]:
@@ -2575,12 +2577,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             # No running loop (unit tests): close the coroutine to avoid a never-awaited warning.
             coro.close()
 
-    # ── ``_format_exec_approval`` templates; adapters override only the MARKUP (bold, HTML,
-    # fences) — the words come from ``gateway.platforms.base_exec_approval`` so every surface
-    # says the same thing.
-    # ``_EA_HEADER`` / ``_EA_REASON_LABEL`` / ``_EA_SMART_DENY_LINE`` / ``_EA_ACTION_LABELS`` are
-    # properties (not class attrs) so the active ``display.language`` is read per render;
-    # subclasses may still shadow them with plain class attributes carrying their own markup.
+    # ── ``_format_exec_approval`` templates; adapters override only the MARKUP: the words come from
+    # ``gateway.platforms.base_exec_approval``, as properties so ``display.language`` is read per render.
     _EA_CODE_OPEN: str = "```\n"
     _EA_CODE_CLOSE: str = "\n```\n"
     _EA_DEADLINE_PREFIX: str = "\n\n"  # separates the deadline line from the reason line
@@ -2610,6 +2608,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Escape hook for command preview/reason; HTML-mode platforms (Telegram) override."""
         return text
 
+    _EA_CALLOUT_MARKUP: str = "plain"  # a key of ``gateway.delete_callout.MARKUP``
+
     def _ea_fit(self, text: str, budget: int, suffix: str = "...", escape: Optional[Callable[[str], str]] = None) -> str:
         """``_truncate_preview`` measured after ``escape`` (default ``_ea_escape``) in
         ``message_len_fn`` units: the platform cap applies to the wire payload, and escaping
@@ -2629,8 +2629,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def _format_exec_approval(
         self, command: str, description: Optional[str] = None, smart_denied: bool = False,
         full_command_shown: bool = False) -> str:
-        """Shared exec-approval prompt text: header + fenced (truncated) command + why it was flagged +
-        the deadline line, plus the smart-deny line (``base_exec_approval.render_exec_approval``)."""
+        """Shared exec-approval prompt text (``base_exec_approval.render_exec_approval``)."""
         return render_exec_approval(self, str(command or ""), ea_default_reason_text() if description is None
                                     else description, smart_denied, full_command_shown)[0]
 
@@ -2664,7 +2663,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, allow_permanent: bool = True, allow_session: bool = True,
-        smart_denied: bool = False, request_id: Optional[str] = None,
+        smart_denied: bool = False, request_id: Optional[str] = None, deletes: Any = None,
     ) -> SendResult:
         """Interactive exec-approval prompt; a press resolves via ``approval.gate.resolve_gateway_approval``.
         Text and choice set are shared; adapters render them natively in ``_send_exec_approval_prompt``.
@@ -2674,14 +2673,15 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         command = str(command or "")
         actions = self._exec_approval_actions(
             allow_permanent=allow_permanent, allow_session=allow_session, smart_denied=smart_denied)
-        text, truncated = render_exec_approval(self, command, description, smart_denied, True)
+        text, truncated = render_exec_approval(self, command, description, smart_denied, True, deletes)
         # The request was created Deny-only; Approve goes live once the card or the full command shows it whole.
         if not await card_shows_whole_command(self, chat_id, session_key, request_id, command, metadata, truncated):
-            text = render_exec_approval(self, command, description, smart_denied, False)[0]
+            text = render_exec_approval(self, command, description, smart_denied, False, deletes)[0]
             actions = [row for row in actions if row[1] == "deny"]
         return await self._send_exec_approval_prompt(ExecApprovalPrompt(
             chat_id=chat_id, session_key=session_key, metadata=metadata, command=command, description=description,
-            smart_denied=smart_denied, request_id=request_id, text=text, actions=actions))
+            smart_denied=smart_denied, request_id=request_id, text=text, actions=actions,
+            callout=adapter_callout(self, deletes)))
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Render ``prompt`` with the platform's native buttons; the default has none."""

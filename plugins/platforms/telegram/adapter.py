@@ -3860,6 +3860,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     # Telegram rejects the whole card ("Message is too long") and the gateway then falls back to the text
     # /approve prompt, so the preview is budgeted in UTF-16 units against what the framing leaves of the cap.
     _EA_CARD_CAP = MAX_MESSAGE_LENGTH
+    _EA_CALLOUT_MARKUP = "html"
 
     def _ea_escape(self, text: str) -> str:
         return _html.escape(text)
