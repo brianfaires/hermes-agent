@@ -840,9 +840,6 @@ async def test_slash_confirm_forum_callback_followup_keeps_existing_thread_behav
 
     await adapter._handle_callback_query(SimpleNamespace(callback_query=Query()), SimpleNamespace())
 
-    from gateway import rich_sent_store
-    assert rich_sent_store.lookup_marker("-100123", "462", "tapped")  # the tap itself posts no message
-
     assert call_log
     assert call_log[0]["message_thread_id"] == 20197
     assert "reply_to_message_id" not in call_log[0]

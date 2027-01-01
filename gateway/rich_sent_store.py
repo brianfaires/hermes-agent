@@ -68,6 +68,12 @@ def record(chat_id, message_id, text: Optional[str]) -> bool:
     return _update(chat_id, message_id, {"t": text[:_MAX_TEXT_CHARS]})
 
 
+def record_inbound(chat_id) -> None:
+    """Stamp when a person last did anything in *chat_id*. A slash command or a button tap leaves no
+    row in the session, so this is the only record of it. Read it as the ``last_inbound`` entry's ``ts``."""
+    _update(chat_id, "last_inbound", {})
+
+
 def record_media(chat_id, message_id, media: list[tuple[str, str]]) -> None:
     """Persist local attachment ``(path, mime)`` pairs for ``(chat_id, message_id)``."""
     if not media or message_id is None or chat_id is None:

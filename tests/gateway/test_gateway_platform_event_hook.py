@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -418,6 +419,18 @@ class TestOnPlatformUpdate:
         asyncio.run(a._on_platform_update(update, context=MagicMock()))
 
         assert seen == []
+
+    def test_any_update_stamps_when_the_person_last_acted(self, tmp_path, monkeypatch):
+        """Commands and button taps leave no session row, so this stamp is their only trace. It must
+        land with no observer installed."""
+        from gateway import rich_sent_store
+        monkeypatch.setattr(rich_sent_store, "_store_path", lambda: str(tmp_path / "index.json"))
+        update = MagicMock()
+        update.effective_chat.id = 123
+        before = int(time.time())
+        asyncio.run(_adapter()._on_platform_update(update, context=MagicMock()))
+
+        assert json.loads((tmp_path / "index.json").read_text())["123:last_inbound"]["ts"] >= before
 
     def test_normalize_error_does_not_propagate(self):
         """A malformed update that makes normalize raise must be swallowed — the
