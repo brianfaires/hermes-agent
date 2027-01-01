@@ -113,6 +113,15 @@ def ensure_compression_feasibility_checked(agent: Any, estimated_tokens: int) ->
     _mark_checked(agent, route)
 
 
+def pin_compaction_point(agent: Any, tokens: int | None) -> None:
+    """Give this agent's chat its own compaction point (None = the configured one). A moved trigger is probed
+    again: a summariser that fitted the old one may be too small for a higher one."""
+    from agent.context_compressor import ContextCompressor
+    compressor = getattr(agent, "context_compressor", None)
+    if isinstance(compressor, ContextCompressor) and compressor.pin_trigger_tokens(tokens):
+        agent._compression_feasibility_checked = False
+
+
 def lazy_compression_feasibility_check(agent: Any) -> None:
     """The probe ``compress_context`` runs when nothing probed yet, or the route moved since the probe
     that recorded one; a hard rejection propagates to the caller. A latch with no recorded route (set

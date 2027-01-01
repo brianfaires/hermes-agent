@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ruamel.yaml.error import YAMLError
 
+from agent.conversation_compression_feasibility import pin_compaction_point
 from agent.interrupt_compat import _accepts_keyword
 from agent.native_compaction import apply_live_compaction_settings
 from agent.replay_cleanup import strip_stale_dangerous_confirmations
@@ -288,6 +289,8 @@ class GatewaySessionAgentMixin:
         # The chat's idle policy (a channel override, else the global key), read every turn: a cached
         # agent keeps whatever its build saw, and the background idle run reads this value.
         agent.compression_idle_compact_after_seconds = runner._idle_compact_after_for_source(ctx.source, ctx.user_config)
+        # The channel's compaction point, also every turn, so a cached agent follows an edit (or its removal).
+        pin_compaction_point(agent, runner._compaction_point_for_source(ctx.source))
         # The channel's worker model, read by delegate_task at spawn; the agent's own prompt and tools are untouched.
         agent.delegation_model_override = runner._delegation_model_for_source(ctx.source)
         return agent, found.reused

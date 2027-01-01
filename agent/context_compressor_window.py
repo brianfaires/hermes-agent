@@ -67,12 +67,39 @@ def summary_tail_offset(
 
 
 class CompactionWindowMixin:
-    """Window planning shared by compress() and the background pass."""
+    """Window planning shared by compress() and the background pass, and the trigger one chat can pin."""
 
     # Set by agent_init when compression.prepare_ahead is on; None leaves compress() inline as before.
     prepared_compaction: Optional[PreparedCompaction] = None
     # Set on delegated children (agent/subagents/spawn.py): their first user turn is the whole brief.
     pin_task_turn: bool = False
+    # One chat's own compaction point (``pin_trigger_tokens``); replaces the configured ratio and cap.
+    pinned_trigger_tokens: int | None = None
+
+    def _uncapped_trigger(self, context_length: int, threshold_percent: float) -> int:
+        """The ratio trigger, before any cap. A pinned compaction point may sit above the ratio, up to 85% of
+        the input budget, so a chat can also compact later than its profile does."""
+        compressor = cast("ContextCompressor", self)
+        ratio = compressor._compute_threshold_tokens(context_length, threshold_percent, compressor.max_tokens)
+        if self.pinned_trigger_tokens is None:
+            return ratio
+        window = compressor._effective_input_window(context_length, compressor.max_tokens)
+        return max(ratio, int(window * compressor._MIN_CTX_TRIGGER_RATIO))
+
+    def pin_trigger_tokens(self, tokens: int | None) -> bool:
+        """Compact at *tokens* instead of the configured ratio and cap (None restores them). True when that
+        changed the setting; the trigger is then re-derived on its next read."""
+        if tokens == self.pinned_trigger_tokens:
+            return False
+        self.pinned_trigger_tokens = tokens
+        self._threshold_tokens = self._tail_token_budget = None
+        return True
+
+    def _effective_threshold_cap(self, context_length: int) -> int | None:
+        """The pinned compaction point, else the configured ``threshold_tokens`` cap, clamped to the window;
+        None when neither is set."""
+        cap = self.pinned_trigger_tokens or cast("ContextCompressor", self).threshold_tokens_cap
+        return min(cap, context_length) if cap is not None and cap > 0 else None
 
     def _restart_handoff_probe_bounds(self, messages: list[dict[str, Any]]) -> tuple[int, int]:
         """Return the bounded transcript region that can indicate restart decay."""

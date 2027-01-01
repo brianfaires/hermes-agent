@@ -68,6 +68,21 @@ def test_override_applies_only_in_the_profile_that_declares_it(homes):
     assert _turn(runner, "default", launch, "888")[0] == "launch/default"
 
 
+def test_a_routed_profiles_compaction_point_follows_its_config_without_a_restart(homes):
+    _launch, b2 = homes
+    config = load_gateway_config()
+    config.multiplex_profiles = True
+    set_multiplex_active(True)
+    runner = GatewayRunner(config)
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="888", chat_type="dm", user_id="888")
+    source._identity = RoutingIdentity("b2", "b2", b2, b2)
+    assert runner._compaction_point_for_source(source) is None
+    edited = json.loads((b2 / "config.yaml").read_text(encoding="utf-8"))
+    edited["platforms"]["telegram"]["channel_overrides"]["888"]["compression_threshold_tokens"] = 200_000
+    (b2 / "config.yaml").write_text(json.dumps(edited), encoding="utf-8")
+    assert runner._compaction_point_for_source(source) == 200_000
+
+
 def test_managed_worker_prompt_reads_the_serving_profiles_override(homes):
     """A managed worker's prompt is resolved owner-side; it must match the in-process turn's."""
     from contextlib import nullcontext
