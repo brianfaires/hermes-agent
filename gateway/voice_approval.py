@@ -19,7 +19,8 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 from agent.redact import redact_approval_display
 from agent.side_question import answer_side_question, render_history_for_side_question, trim_snapshot_for_fork
-from approval.gate import get_pending_gateway_approval, has_blocking_approval, list_gateway_approval_authority
+from approval.gate import (
+    gateway_approval_changes, get_pending_gateway_approval, has_blocking_approval, list_gateway_approval_authority)
 from gateway.call_policy.spoken_approvals import approval_line, is_question, question_line, spoken_answer
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.voice_progress import progress_lines_for, speak_progress_line
@@ -195,11 +196,17 @@ def _in_call(turn: Any) -> Any:
     return runner if voice_guild_for is not None and voice_guild_for(source) is not None else None
 
 
+def _said(session_key: str, request_id: Optional[str], command: str) -> str:
+    """*command* as a call hears it: of a file edit, which file; the diff that follows is for the chat."""
+    return command.partition("\n\n")[0] if gateway_approval_changes(session_key, request_id) else command
+
+
 def ask_approval_aloud(turn: Any, request_id: Optional[str], command: str, reason: str) -> None:
     """Agent thread: the turn's chat is being asked to approve *command* (already redacted)."""
     runner, ctx = _in_call(turn), turn._ctx
     if runner is None or not request_id:
         return
+    command = _said(ctx.session_key or "", request_id, command)
     line, asks = approval_line(command, reason), spoken_approvals(runner)
     asks.expect(request_id, command)
     if turn._schedule(asks.ask(ctx.session_key or "", request_id,
@@ -239,7 +246,8 @@ def spoken_approval_answer(runner: Any, event: MessageEvent, session_key: str) -
         return None
     asks, request_id = spoken_approvals(runner), pending.get("request_id")
     heard = asks.heard(request_id)
-    answer = spoken_answer(event.text or "", asks.command(request_id) or str(pending.get("command") or ""),
+    answer = spoken_answer(event.text or "",
+                           asks.command(request_id) or _said(session_key, request_id, str(pending.get("command") or "")),
                            heard=heard and not asks.interrupted(request_id),
                            shown=heard or asks.shown_only(request_id), begun=asks.begun(request_id))
     event.spoken_approval_id = request_id if answer else None

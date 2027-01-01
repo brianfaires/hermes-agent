@@ -24,7 +24,9 @@ from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
 from agent.stream_diag import turn_trace_begin, turn_trace_mark, turn_trace_span
+from approval.gate import gateway_approval_changes
 from gateway.config import Platform
+from gateway.edit_approval_card import send_edit_card
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
@@ -946,7 +948,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # The user may be away from the screen while a realtime supervisor consult runs.
         if getattr(getattr(self, "_runner", None), "_voice_realtime_controllers", None):
             self._runner._notify_voice_realtime_blocked(ctx, "Hermes needs your approval in Discord.")
+        changes = gateway_approval_changes(ctx.session_key or "", approval_data.get("request_id"))
         ask_approval_aloud(self, approval_data.get("request_id"), cmd, desc)
+        if changes and send_edit_card(self, adapter, approval_data, changes, cmd):
+            return
         flags = {k: approval_data.get(k, d) for k, d in (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):

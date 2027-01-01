@@ -158,7 +158,7 @@ The second command changes the number of saved output files per job. Use `hermes
 | Setting | Default | When to use it |
 |---|---|---|
 | `security.acked_advisories` | `[]` | IDs of notices already acknowledged. This records acknowledgment, not remediation. |
-| `security.protected_instruction_files` | `true` | Request approval for edits to protected instruction files through the file tools or an ordinary shell write (redirection, `tee`, `cp`, `sed -i`). Code run by an interpreter or `execute_code` is not checked. |
+| `security.protected_instruction_files` | `true` | Request approval for edits to protected instruction files through the file tools or an ordinary shell write (redirection, `tee`, `cp`, `sed -i`). Code run by an interpreter or `execute_code` is not checked. A file-tool edit's request shows the exact change as a diff (on Telegram a picture, with an HTML page for more than 10 changed lines), and only that change is written. |
 | `security.protected_instruction_extra_patterns` | `[]` | Additional basename globs for protected instruction files, for example `*.mdc`. |
 | `vault.bitwarden.binary_path` | `""` | Absolute path to `bw`. Empty searches `PATH`. |
 | `vault.onepassword.binary_path` | `""` | Absolute path to `op`. Empty searches `PATH`. |

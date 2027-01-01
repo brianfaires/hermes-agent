@@ -13,11 +13,14 @@ whole-file overwrite of content this task never saw or that changed since.
 import fnmatch
 import os
 import unicodedata
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from agent.file_safety import deny_key, get_nt_namespace_error, get_write_denied_error, is_pseudo_filesystem_write_path, \
     write_approval_key
 from agent.redact import redact_approval_display
+from approval.file_changes import FileChange, NotShowable, not_fully_shown, text_diff
 from hermes_constants import get_hermes_home, named_profile_home
 from tools.builtin.files import state as file_state
 from tools.builtin.files.binary import (
@@ -31,6 +34,9 @@ from terminal_backends.workspace_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.builtin.files.tracking import _file_version
 import itertools
+
+if TYPE_CHECKING:
+    from tools.builtin.files.rehearsal import ProtectedEdit
 
 # Prefixes matched after realpath. macOS: /private/var mirrors /var — block the
 # sensitive subtrees only; a blanket "/private/var/" refuses every temp-file
@@ -277,10 +283,13 @@ _NO_HUMAN = "requires approval but no interactive user or gateway is present to 
 
 def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default",
                                             paths: list[str] | None = None, *,
-                                            command: str | None = None) -> str | None:
+                                            command: str | None = None,
+                                            changes: Sequence[FileChange] | None = None,
+                                            not_shown: str = "") -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
     ``paths``: the files themselves, so the request says WHICH AGENTS.md (and shows both of two).
     ``command``: the shell command that writes them. The request shows it whole, since approving runs all of it.
+    ``changes``: what a file-tool write changes; the request shows it as a diff. ``not_shown``: why it cannot.
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
     allowlists): this gate is one-operation approval EVERY time, no persisted
@@ -291,8 +300,14 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         f"Write to protected agent-instruction file(s): {targets}. "
         "These files steer future agent behavior; approval is always "
         "required (not bypassed by auto-approve).")
-    located = ", ".join(dict.fromkeys(paths or reasons))
+    located = ", ".join(dict.fromkeys(paths or reasons)).replace("\n", "\\n")  # the diff starts on the next line
     display = f"<write to {located}>"
+    if changes:
+        display += f"\n\n{text_diff(changes, located)}"
+        if masked := not_fully_shown(changes):
+            description += f" The change is not fully shown: {masked}."
+    elif not_shown:
+        description += f" The change itself is not shown: {not_shown}."
     if command is not None:
         display = redact_approval_display(command)
         description = f"Shell command: {description} Path: {located}"
@@ -327,7 +342,9 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             "allow_permanent": False,
             "allow_session": False}
         decision = _await_gateway_decision(session_key, notify_cb, approval_data, surface="gateway",
-                                           identity=command and f"{command}\0{located}")
+                                           # the whole change: the text diff may be cut, and a deny answers only its own request
+                                           identity=f"{command}\0{located}" if command else repr(changes) if changes else None,
+                                           changes=tuple(changes or ()))
         if decision.get("notify_failed"):
             return blocked.format(why="requires approval but the approval request could not be delivered.")
         if decision.get("cancelled"):
@@ -397,9 +414,12 @@ def check_protected_instruction_command(command: str, reasons: dict[str, str], t
         list(reasons.values()), task_id, [_resolved_or_raw(p, task_id) for p in reasons], command=command)
 
 
-def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
+def _check_protected_instruction_write(paths: list[str], task_id: str = "default",
+                                       edit: "ProtectedEdit | None" = None) -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
-    the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
+    the ENTIRE multi-file patch (one prompt, all-or-nothing). ``edit`` is the call itself: the request
+    shows every change it makes, and a call that changes nothing is let through without asking (it then
+    runs on an in-memory copy, ``ProtectedEdit.landing_ops``)."""
     reasons = _protected_reasons(paths, task_id)
     if not reasons:
         return None
@@ -407,8 +427,15 @@ def _check_protected_instruction_write(paths: list[str], task_id: str = "default
     # would have the user approve a write that then fails.
     if denied := _write_denied(paths, task_id):
         return denied
-    return _request_protected_instruction_approval(
-        list(reasons.values()), task_id, [_resolved_or_raw(p, task_id) for p in reasons])
+    located = [_resolved_or_raw(p, task_id) for p in reasons]
+    if edit is None:
+        return _request_protected_instruction_approval(list(reasons.values()), task_id, located)
+    try:
+        if not (changes := edit.plan()):
+            return None
+    except NotShowable as why:
+        return _request_protected_instruction_approval(list(reasons.values()), task_id, located, not_shown=str(why))
+    return _request_protected_instruction_approval(list(reasons.values()), task_id, located, changes=changes)
 
 
 # Approval key -> (prompt noun, why it is gated). One key per class so an approve-always for one

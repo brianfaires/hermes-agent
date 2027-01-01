@@ -101,6 +101,14 @@ class TrackedCallbackQuery:
                 chat_id=self.message.chat_id, message_id=self.message.message_id, text=text, **kwargs)
         return self._reindex(edited, kwargs.get("reply_markup"))
 
+    async def edit_message_caption(self, caption: str, **kwargs: Any) -> Any:
+        if self._bot is None:
+            edited = await self._query.edit_message_caption(caption=caption, **kwargs)
+        else:
+            edited = await self._bot.edit_message_caption(
+                chat_id=self.message.chat_id, message_id=self.message.message_id, caption=caption, **kwargs)
+        return self._reindex(edited, kwargs.get("reply_markup"))
+
     async def edit_message_reply_markup(self, reply_markup: Any = None, **kwargs: Any) -> Any:
         if self._bot is None:
             edited = await self._query.edit_message_reply_markup(reply_markup=reply_markup, **kwargs)

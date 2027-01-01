@@ -221,7 +221,7 @@ from plugins.platforms.telegram.telegram_clarify_multi import handle_multi_token
 from plugins.platforms.telegram.telegram_topic_transfer import TopicTransferFn, apply_root_dm_topic_transfer
 from gateway.approval_actor import picker_refusal, update_prompt_refusal
 from plugins.platforms.telegram.callback_answer import TOAST_LIMIT as _TOAST_LIMIT, answer_callback, answer_or_note, refuse_tap
-from plugins.platforms.telegram import skill_approval_callback
+from plugins.platforms.telegram import edit_approval, skill_approval_callback
 from plugins.platforms.telegram.telegram_network import (
     SEED_FALLBACK_IPS, TelegramFallbackTransport, bot_api_urls, build_ptb_requests, discover_fallback_ips,
     parse_fallback_ip_env, proxy_target_hosts, telegram_verify)
@@ -3869,23 +3869,24 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # Shorter than the base wording on purpose: two buttons share a row on mobile.
         return {choice: t(f"platform.telegram.approval.action_{choice}") for choice in ("once", "session", "always", "deny")}
 
+    def _approval_keyboard(self, actions: list[tuple[str, str, str]]) -> tuple[int, Any]:
+        # Short ids in callback_data map back to session_key; restart-unique (prompt_id_counter).
+        approval_id = next(self.__dict__.setdefault("_approval_counter", prompt_id_counter()))
+        buttons = [InlineKeyboardButton(label, callback_data=f"ea:{choice}:{approval_id}") for label, choice, _ in actions]
+        return approval_id, InlineKeyboardMarkup(self._rows_of_two(buttons))
+
+    send_edit_approval, close_edit_approval = edit_approval.send_edit_approval, edit_approval.close_edit_approval
+
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Inline-keyboard approval prompt; buttons call ``resolve_gateway_approval()`` like the
         text ``/approve`` flow."""
         def build():
-            # Short ids in callback_data map back to session_key; restart-unique (prompt_id_counter).
-            counter = getattr(self, "_approval_counter", None)
-            if counter is None:
-                counter = prompt_id_counter()
-                self.__dict__["_approval_counter"] = counter
-            approval_id = next(counter)
-            buttons = [InlineKeyboardButton(label, callback_data=f"ea:{choice}:{approval_id}")
-                       for label, choice, _ in prompt.actions]
+            approval_id, keyboard = self._approval_keyboard(prompt.actions)
             def on_sent(_msg):
                 self._approval_state[approval_id] = prompt.session_key
                 if prompt.request_id:
                     self._approval_request_ids[approval_id] = prompt.request_id
-            return prompt.text, InlineKeyboardMarkup(self._rows_of_two(buttons)), on_sent
+            return prompt.text, keyboard, on_sent
         return await self._send_prompt(
             "send_exec_approval", prompt.chat_id, prompt.metadata, build, parse_mode=ParseMode.HTML,
             thread_id=self._metadata_thread_id(prompt.metadata), reply_to_mode=self._reply_to_mode)

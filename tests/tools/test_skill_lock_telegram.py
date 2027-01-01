@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent import diff_html
+from agent import diff_html, diff_media
 from approval import skill_preview, write_approval as wa
 from hermes_cli.skill_write_review import record_hash
 from hermes_cli.write_approval_commands import handle_pending_subcommand
@@ -441,7 +441,7 @@ def test_a_change_the_font_cannot_draw_or_that_draws_too_tall_goes_as_text(tmp_p
     path, as_document, page = slt._write_media(rec, cjk, "ang", ["x"], tmp_path)
     assert path.suffix == ".txt" and as_document and page is None and "+Step 中文 one." in path.read_text()
     tall = [("x/SKILL.md", "", "".join(f"line {i}\n" for i in range(100)))]
-    with patch.object(slt, "_PICTURE_MAX_HEIGHT", 1000):
+    with patch.object(diff_media, "_PICTURE_MAX_HEIGHT", 1000):
         path, as_document, page = slt._write_media(rec, tall, "ang", ["x"], tmp_path)
     assert path.suffix == ".txt" and as_document and "+line 99\n" in path.read_text()
 
@@ -690,10 +690,9 @@ def test_hidden_characters_are_marked_on_the_page_chromium_pictures(home, monkey
 
 
 def test_hidden_characters_are_marked_on_the_drawn_picture(home, monkeypatch):
-    from tools import skill_lock_telegram as slt
     drawn = []
-    real = slt.render_png
-    monkeypatch.setattr(slt, "render_png", lambda changes, **kw: drawn.append(changes) or real(changes, **kw))
+    real = diff_media.render_png
+    monkeypatch.setattr(diff_media, "render_png", lambda changes, **kw: drawn.append(changes) or real(changes, **kw))
     _res, (request,) = _requested(monkeypatch, **_HIDING)
     assert request["media"].startswith(PNG_MAGIC)
     ((_label, old, new),), = drawn
