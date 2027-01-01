@@ -1358,7 +1358,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         and the legacy finalize edit — anything the user can see and quote.
 
         Awaited so the store's read-modify-write + ``os.replace`` runs off the loop."""
-        from gateway import rich_sent_store
         # The store never raises (a failed index write must not fail a send that landed), so its
         # result is the only signal: a broken index silently degrades every later quote-reply.
         if not await rich_sent_store.record_async(str(chat_id), str(message_id), content):
@@ -6421,7 +6420,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             reply_to_text = rich_message_text(message.reply_to_message) or None
         if not reply_to_text:
             try:
-                from gateway import rich_sent_store
                 reply_to_text = rich_sent_store.lookup(str(message.chat.id), reply_to_id)
             except Exception:
                 # Extract reply context if this message is a reply. Prefer Telegram's native partial quote
