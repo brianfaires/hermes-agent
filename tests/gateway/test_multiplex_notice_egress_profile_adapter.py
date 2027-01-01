@@ -179,28 +179,26 @@ def _home_config(platform: Platform, chat_id: str, *, notify: bool = True) -> Ga
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("notify", [True, False])
-async def test_shutdown_notice_reaches_only_the_initiators_telegram_home(monkeypatch, tmp_path, notify):
-    """The home-channel shutdown notice goes to the initiating profile's Telegram home, through its own
-    bot, and to no other served profile's home. Two bots with the same positive Telegram id are two
-    private conversations, so the launch bot stays silent. The initiator's own
-    ``gateway_restart_notification=false`` opt-out is honoured from ITS config.
+async def test_an_unattributed_stop_reaches_only_the_launch_telegram_home(monkeypatch, tmp_path, notify):
+    """With nobody in a chat and no initiator, the notice goes to the launch profile's Telegram home,
+    through its own bot, and to no other served profile's home. Two bots with the same positive Telegram
+    id are two private conversations, so the secondary bot stays silent. The launch profile's
+    ``gateway_restart_notification=false`` opt-out is honoured.
     """
     import gateway.run as gateway_run
-    from gateway.restart_audience import record_restart_initiator
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr("gateway.drain_control.drain_notification_suppressed", lambda: False)
     r = _runner()
-    r.config = _home_config(Platform.TELEGRAM, "8776018003")
+    r.config = _home_config(Platform.TELEGRAM, "8776018003", notify=notify)
     r._profile_configs = {
-        "sec": _home_config(Platform.TELEGRAM, "8776018003", notify=notify),
+        "sec": _home_config(Platform.TELEGRAM, "8776018003"),
         "other": _home_config(Platform.DISCORD, "-other"),
     }
     r._profile_adapters = {"sec": {Platform.TELEGRAM: _Adapter()}, "other": {Platform.DISCORD: _Adapter()}}
     r._served_profile_homes = {}
-    record_restart_initiator("sec", tmp_path)
 
     await r._notify_active_sessions_of_shutdown()
 
-    assert r._profile_adapters["sec"][Platform.TELEGRAM].sent == (["8776018003"] if notify else [])
-    assert r.adapters[Platform.TELEGRAM].sent == [], "the launch profile did not initiate this stop"
+    assert r.adapters[Platform.TELEGRAM].sent == (["8776018003"] if notify else [])
+    assert r._profile_adapters["sec"][Platform.TELEGRAM].sent == []
     assert r._profile_adapters["other"][Platform.DISCORD].sent == []

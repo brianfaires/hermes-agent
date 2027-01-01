@@ -1273,31 +1273,6 @@ async def test_restart_notifies_home_channel_even_without_active_sessions():
     assert "restarting" in adapter.sent[0] and "Send any message" in adapter.sent[0]
 
 
-@pytest.mark.asyncio
-async def test_restart_home_channel_notification_not_deduped_across_threads():
-    runner, adapter = make_restart_runner()
-    runner._restart_requested = True
-    runner._note_human_turn(SessionSource(  # a person is in a topic of the home group
-        platform=Platform.TELEGRAM,
-        chat_id="999",
-        chat_type="group",
-        user_id="u1",
-        thread_id="topic-7",
-    ))
-    runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
-        platform=Platform.TELEGRAM,
-        chat_id="999",
-        name="Ops Home",
-    )
-    runner._resolve_restart_initiator = lambda restart_source: "default"  # known: its home is told too
-
-    await runner._notify_active_sessions_of_shutdown()
-
-    assert len(adapter.sent) == 2
-    assert adapter.sent_calls[0][2] == {"thread_id": "topic-7", "_interim_send": True}
-    assert adapter.sent_calls[1][2] == {"_interim_send": True}
-
-
 # ---------------------------------------------------------------------------
 # Stuck-loop escalation integration
 # ---------------------------------------------------------------------------

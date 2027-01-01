@@ -28,15 +28,16 @@ MODES = (None, False, True)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("active", [True, False])  # the home hears only when no active chat was told
 @pytest.mark.parametrize("setting", MODES)
-async def test_shutdown_notice_to_active_chats_and_home_channel_honors_policy(tmp_path, monkeypatch, setting):
+async def test_shutdown_notice_to_active_chats_and_home_channel_honors_policy(tmp_path, monkeypatch, setting, active):
     _configure(tmp_path, monkeypatch, setting)
     runner, adapter = make_restart_runner()
     source = make_restart_source(thread_id="42")
-    runner._note_human_turn(source)  # a person is in this chat
+    if active:
+        runner._note_human_turn(source)  # a person is in this chat
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM, chat_id="home-chat", name="Telegram Home")
-    runner._resolve_restart_initiator = lambda restart_source: "default"  # known: its home is told too
 
     await runner._notify_active_sessions_of_shutdown()
 
@@ -44,15 +45,15 @@ async def test_shutdown_notice_to_active_chats_and_home_channel_honors_policy(tm
     if setting is True:
         assert chats == [], adapter.sent_calls
     else:
-        assert sorted(chats) == sorted([source.chat_id, "home-chat"])
+        assert chats == [source.chat_id if active else "home-chat"]
         assert all("Hermes is shutting down" in m for _c, m, _meta in adapter.sent_calls)
 
 
 @pytest.mark.asyncio
 async def test_in_chat_restart_leaves_the_requester_to_its_ack(tmp_path, monkeypatch):
     """The requesting chat is answered by the /restart ack and the "restarted" reply, never by the
-    suppressible shutdown advisory; the initiator's home advisory honours the policy."""
-    _configure(tmp_path, monkeypatch, True)
+    suppressible shutdown advisory, and a restart it asked for is not announced in a home channel."""
+    _configure(tmp_path, monkeypatch, None)
     runner, adapter = make_restart_runner()
     source = make_restart_source(thread_id="42")
     runner._note_human_turn(source)
@@ -66,7 +67,6 @@ async def test_in_chat_restart_leaves_the_requester_to_its_ack(tmp_path, monkeyp
     await runner._notify_active_sessions_of_shutdown()
 
     assert adapter.sent_calls == []
-    # A home chat the policy kept quiet was never told "going down", so it is not owed "back online".
     assert runner._restart_marker_fields()["targets"] == []
 
 
