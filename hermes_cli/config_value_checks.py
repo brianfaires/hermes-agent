@@ -64,7 +64,8 @@ def _validate_platform_agent_overrides(config: dict[str, Any], issues: list[Conf
     for problem in override_problems(config):
         _issue(issues, "warning", problem,
                "Rows are cron and kanban; each may set only service_tier and reasoning_effort, with the "
-               "values agent.service_tier and agent.reasoning_effort accept")
+               "values agent.service_tier and agent.reasoning_effort accept, and compression_threshold_tokens, "
+               "a token count of at least 16000")
 
 
 def _container_slots() -> dict[str, str]:

@@ -1433,6 +1433,20 @@ def export_scratch_tmp_env() -> bool:
     return changed
 
 
+# Below this an agent compacts on every call, so the value is a mistake, such as ``300`` meant as 300K.
+MIN_COMPACTION_POINT = 16_000
+
+
+def parse_compaction_point(raw) -> int | None:
+    """A ``compression_threshold_tokens`` value (a channel's, subagents', cron's, Kanban workers') as a token
+    count, or None when it is unset or not a whole count of at least ``MIN_COMPACTION_POINT``."""
+    try:
+        tokens = None if raw is None or isinstance(raw, bool) else int(raw)
+    except (TypeError, ValueError, OverflowError):  # OverflowError: YAML ``.inf``
+        return None
+    return tokens if tokens is not None and tokens >= MIN_COMPACTION_POINT else None
+
+
 VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 

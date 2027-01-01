@@ -223,6 +223,22 @@ class TestCronSessionTypeOverrides:
                                       workdir=None, session_id="s", session_db=None)
         return built, agent
 
+    @pytest.mark.parametrize("row, point", [({"compression_threshold_tokens": 700_000}, 700_000), ({}, 500_000)])
+    def test_fire_compacts_at_its_rows_point_else_at_the_profiles(self, row, point):
+        from types import SimpleNamespace
+
+        from agent.context_compressor import ContextCompressor
+        from cron.scheduler import _CronAgentSetup, _construct_cron_agent
+
+        def agent_class(**kw):
+            return SimpleNamespace(model=kw["model"], context_compressor=ContextCompressor(
+                model=kw["model"], threshold_tokens_cap=500_000, config_context_length=1_000_000, quiet_mode=True))
+
+        agent = _construct_cron_agent(
+            agent_class, {"id": "j"}, {"platform_agent_overrides": {"cron": row}},
+            _CronAgentSetup(model="gpt-5.5", runtime=dict(self.ROUTE)), workdir=None, session_id="s", session_db=None)
+        assert agent.context_compressor.threshold_tokens == point
+
     def test_fire_runs_normal_speed_when_the_profile_runs_fast(self):
         built = self._agent_kwargs({"agent": {"service_tier": "fast"}})
         assert built["service_tier"] is None
