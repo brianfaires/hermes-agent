@@ -378,7 +378,13 @@ class TelegramStandin(StandinServer):
 
     def dm(self, user_id: int, text: str) -> dict[str, Any]:
         chat = {"id": int(user_id), "type": "private", "first_name": "Tester", "username": f"user{user_id}"}
-        return self._inbound(chat, user_id, text=text)
+        return self._inbound(chat, user_id, text=text, **self._command_entity(text))
+
+    @staticmethod
+    def _command_entity(text: str) -> dict[str, Any]:
+        """Telegram marks a command in the message it delivers; PTB's COMMAND filter reads only that mark."""
+        found = re.match(r"(?:@\w+ )?(/\w+(?:@\w+)?)(?![\w/])", text)
+        return {"entities": [{"type": "bot_command", "offset": found.start(1), "length": len(found[1])}]} if found else {}
 
     def group(self, chat_id: int, user_id: int, text: str, *, mention: bool) -> dict[str, Any]:
         chat = {"id": int(chat_id), "type": "supergroup", "title": "Standin Group"}
@@ -386,7 +392,8 @@ class TelegramStandin(StandinServer):
         if mention:
             handle = f"@{BOT_USERNAME}"
             fields["text"] = f"{handle} {text}"
-            fields["entities"] = [{"type": "mention", "offset": 0, "length": len(handle)}]
+            fields["entities"] = [{"type": "mention", "offset": 0, "length": len(handle)},
+                                  *self._command_entity(fields["text"]).get("entities", [])]
         return self._inbound(chat, user_id, **fields)
 
     def dm_document(self, user_id: int, filename: str, data: bytes, mime: str, caption: str = "") -> dict[str, Any]:

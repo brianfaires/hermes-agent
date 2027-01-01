@@ -110,3 +110,31 @@ async def test_split_queue_command_merges_with_continuation():
     assert "y" * 500 in dispatched.text
     # One merged event — the continuation never dispatched on its own.
     assert not adapter._pending_text_batches
+
+
+@pytest.mark.asyncio
+async def test_mentioned_command_never_takes_the_next_message_as_arguments():
+    """``@bot /status`` reaches the TEXT handler (PTB's COMMAND filter takes only a leading command)."""
+    adapter = _make_adapter()
+
+    for text in ("@test_bot /status", "@test_bot what now?"):
+        update = _make_update(text)
+        update.message.chat.type = "supergroup"
+        update.message.entities = [SimpleNamespace(type="mention", offset=0, length=len("@test_bot"))]
+        await adapter._handle_text_message(update, SimpleNamespace())
+    await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+
+    assert [call.args[0].text for call in adapter.handle_message.await_args_list] == ["/status", "what now?"]
+
+
+@pytest.mark.asyncio
+async def test_split_paste_continuing_with_a_slash_stays_one_message():
+    adapter = _make_adapter()
+    first, rest = "x" * 4096, "    /** a comment */"
+
+    for chunk in (first, rest):
+        await adapter._handle_text_message(_make_update(chunk), SimpleNamespace())
+    await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+
+    texts = [call.args[0].text for call in adapter.handle_message.await_args_list]
+    assert [text.split() for text in texts] == [[first, *rest.split()]]

@@ -5911,7 +5911,14 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if not self._gate_or_observe(msg, update, MessageType.TEXT):
             return
         await self._ensure_forum_commands(update.message)
-        self._enqueue_text_event(await self._build_triggered_event(msg, update, MessageType.TEXT))
+        event = await self._build_triggered_event(msg, update, MessageType.TEXT)
+        # ``@bot /status``: PTB's COMMAND filter takes only a leading command. Dispatch it as
+        # ``_handle_command`` does; held in the batch it would take the sender's next message as its arguments.
+        # A leading "/" Telegram did not mark (``/** ...`` opening a split paste's next chunk) is plain text.
+        if event.get_command() and not (msg.text or "").lstrip().startswith("/") and len(event.text) < self._SPLIT_THRESHOLD:
+            await self.handle_message(event)
+            return
+        self._enqueue_text_event(event)
 
     async def _handle_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming command messages."""
