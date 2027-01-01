@@ -7,6 +7,7 @@ process. Before the ``profile`` parameter existed, toggling a skill after
 These tests pin the new behavior: reads and writes land in the REQUESTED
 profile's HERMES_HOME, and the dashboard's own profile stays untouched.
 """
+import json
 import threading
 from types import SimpleNamespace
 
@@ -131,6 +132,8 @@ class TestProfileScopedSkills:
         assert resp.json() == {"ok": True, "name": "shown-name", "locked": True}
         monkeypatch.setenv("HERMES_HOME", str(isolated_profiles["worker_alpha"]))
         assert skill_usage.is_locked("dir-name")
+        stored = json.loads((worker_skills / ".usage.json").read_text(encoding="utf-8"))
+        assert stored["dir-name"]["pinned"] is stored["shown-name"]["pinned"] is True  # a lock also pins
         monkeypatch.setenv("HERMES_HOME", str(isolated_profiles["default"]))
         assert not skill_usage.is_locked("dir-name")
 
@@ -142,6 +145,7 @@ class TestProfileScopedSkills:
         assert resp.status_code == 200
         monkeypatch.setenv("HERMES_HOME", str(isolated_profiles["worker_alpha"]))
         assert not skill_usage.is_locked("dir-name")
+        assert skill_usage.get_record("shown-name")["pinned"] is True  # unlocking keeps the pin
 
     def test_lock_unknown_skill_404_and_corrupt_sidecar_lists_unlocked(
             self, client, isolated_profiles):

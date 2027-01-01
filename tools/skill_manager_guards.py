@@ -10,6 +10,9 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from tools.skill_lock import is_locked_skill
+from tools.skill_usage import unpin_command
+
 logger = logging.getLogger("tools.skill_manager_tool")
 
 
@@ -145,7 +148,9 @@ def _is_pinned(name: str, what: str) -> Optional[bool]:
 def _pinned_guard(name: str) -> Optional[str]:
     """Refusal message if *name* is pinned or essential, else None. Pin only guards DELETION;
     patches/edits stay allowed. ESSENTIAL_SKILLS are permanently pinned (the system prompt
-    references them). Best-effort: an unreadable sidecar lets the delete through."""
+    references them). Best-effort: an unreadable sidecar lets the delete through. A locked skill is
+    pinned too, but its delete goes to the user for approval, so the pin refuses neither that
+    approved delete nor the rehearsal before asking."""
     try:
         from agent.skill_utils import ESSENTIAL_SKILLS
         if name in ESSENTIAL_SKILLS:
@@ -156,9 +161,13 @@ def _pinned_guard(name: str) -> Optional[str]:
     except Exception:
         logger.debug("essential-guard lookup failed for %s", name, exc_info=True)
     if _is_pinned(name, "pinned-guard"):
+        from tools.skill_manager_tool import _skill_gate_bypass  # health: allow PLC0415 -- it imports this module
+        from tools.skill_write_rehearsal import rehearsing  # health: allow PLC0415 -- it imports this module
+        if (_skill_gate_bypass.get() or rehearsing()) and is_locked_skill(name):
+            return None
         return (
             f"Skill '{name}' is pinned and cannot be deleted by skill_manage. Ask the user to "
-            f"run `hermes curator unpin {name}` if they want to delete it. Patches and edits "
+            f"run {unpin_command(name)} if they want to delete it. Patches and edits "
             f"are allowed on pinned skills; only deletion is blocked.")
     return None
 

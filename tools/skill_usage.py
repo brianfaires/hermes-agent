@@ -3,7 +3,7 @@ skill name (never frontmatter — keeps telemetry out of user-authored SKILL.md 
 Counter bumps are best-effort (DEBUG-logged failures never break the tool call); writes are atomic under a
 cross-process lock. Curator management is an explicit ``created_by: agent`` marker written by skill_manage —
 never inferred from location. Lifecycle: active -> stale -> archived (moved to .archive/); ``pinned`` opts
-out of auto transitions, orthogonal to state."""
+out of auto transitions, orthogonal to state. A ``locked`` skill is always pinned."""
 
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from hermes_constants import get_hermes_home
+from agent import skill_utils
 from agent.skill_utils import is_excluded_skill_path, is_external_skill_path
+from tools.skill_lock import is_locked_skill
 from utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -372,12 +374,13 @@ def _report_row(name: str, raw: Any, **extra: Any) -> dict[str, Any]:
 
 def _load_usage_strict() -> dict[str, dict[str, Any]]:
     """The map, raising on an UNREADABLE sidecar (a missing file is still {}); non-dict values dropped.
-    A top-level value that is not an object is damage too, not "no records"."""
+    A top-level value that is not an object is damage too, not "no records". A locked record reads as
+    pinned whatever it stores, so locks made before locking also pinned count too."""
     path = _usage_file()
     data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     if not isinstance(data, dict):
         raise ValueError(f"{path} holds a JSON {type(data).__name__}, not an object")
-    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+    return {str(k): {**v, "pinned": True} if v.get("locked") else v for k, v in data.items() if isinstance(v, dict)}
 
 
 def load_usage() -> dict[str, dict[str, Any]]:
@@ -581,21 +584,68 @@ def set_state(skill_name: str, state: str) -> None:
             _emit_skill_lifecycle(skill_name, action, record=facts)
 
 
-def set_pinned(skill_name: str, pinned: bool) -> bool:
-    """False when the write did not land (not curation-eligible).
+def _record_names(skill_name: str) -> set[str]:
+    """Every record key of the skill *skill_name* resolves to: locks are keyed by its directory name, pins
+    and curator rows by its frontmatter name."""
+    from tools.skill_manager_tool import _find_skill  # health: allow PLC0415 -- it imports this module
+    if (found := _find_skill(skill_name)) is None:
+        return {skill_name}
+    path = found["path"]
+    return {skill_name, path.name, read_skill_name(path / "SKILL.md", fallback=path.name)}
 
-    (skill not curation-eligible), True on success — so callers can report failure instead of a false
-    success (issue #92993).
-    """
-    return _set_field(skill_name, "pinned", bool(pinned))
+
+def skill_names_by_dir(dir_names: Iterable[str]) -> dict[str, set[str]]:
+    """Directory name -> the frontmatter names of every skill in a directory called that, for those of
+    *dir_names* on disk. A lock on a directory name covers all of them."""
+    wanted, found = set(dir_names), {}
+    for base in skill_utils.get_all_skills_dirs() if wanted else ():
+        for skill_md in base.rglob("SKILL.md"):
+            if (key := skill_md.parent.name) in wanted and not is_excluded_skill_path(skill_md):
+                found.setdefault(key, set()).add(read_skill_name(skill_md, fallback=key))
+    return found
+
+
+def set_pinned(skill_name: str, pinned: bool) -> bool:
+    """True when the write landed, so callers can report failure instead of a false success (issue #92993).
+    Pinning needs a curation-eligible skill. Unpinning does not, because locking pins any skill, and it is
+    refused while the skill is locked."""
+    if pinned:
+        return _set_field(skill_name, "pinned", True)
+    names = _record_names(skill_name)
+
+    def _unpin(data):
+        records = [data[name] for name in names if name in data]
+        if any(rec.get("locked") for rec in records):
+            return False, False
+        for rec in records:
+            rec["pinned"] = False
+        return True, bool(records)
+    return bool(_locked_update(skill_name, _unpin, "skill_usage.set_pinned(%s) failed: %s"))
+
+
+def unpin_command(skill_name: str) -> str:
+    """What the user runs to unpin *skill_name*; a locked skill has to be unlocked first."""
+    unpin = f"`hermes curator unpin {skill_name}`"
+    return f"`hermes curator unlock {skill_name}`, then {unpin}" if is_locked_skill(skill_name) else unpin
 
 
 def set_locked(skill_name: str, locked: bool) -> bool:
     """User declaration (``hermes curator lock``) that the autonomous passes — background review and
     curator — must not change this skill's content. NOT curation-gated: hand-written, bundled and
-    hub skills can all be locked; archival eligibility is the separate ``pinned`` axis. True when
-    the write landed."""
-    return bool(_mutate(skill_name, lambda rec: rec.update({"locked": bool(locked)}) or True))
+    hub skills can all be locked. Locking also pins, and the pin outlives the lock until the user
+    unpins. *skill_name* is the directory name. True when the write landed."""
+    if not skill_name:
+        return False
+    names = {skill_name, *skill_names_by_dir([skill_name]).get(skill_name, ())}
+
+    def _apply(data):
+        rec = data.setdefault(skill_name, _empty_record())
+        if locked or rec.get("locked"):  # unlocking a skill that was never locked pins nothing
+            for name in names:
+                data.setdefault(name, _empty_record())["pinned"] = True
+        rec["locked"] = bool(locked)
+        return True, True
+    return bool(_locked_update(skill_name, _apply, "skill_usage.set_locked(%s) failed: %s"))
 
 
 def is_locked(skill_name: str) -> bool:
@@ -651,8 +701,8 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
 
 
 def archive_skill(skill_name: str) -> tuple[bool, str]:
-    """Move a curator-eligible skill dir to ``.archive/`` (flattened; timestamp suffix on collision). Never hub;
-    bundled built-ins only with ``curator.prune_builtins`` (and then suppressed from re-seeding)."""
+    """Move a curator-eligible skill dir to ``.archive/`` (flattened; timestamp suffix on collision). Never hub
+    or locked; bundled built-ins only with ``curator.prune_builtins`` (and then suppressed from re-seeding)."""
     skill_dir = _find_skill_dir(skill_name)
     if skill_dir is None and _find_external_skill_dir(skill_name) is not None:
         return False, _external_read_only_message(skill_name)
@@ -666,6 +716,11 @@ def archive_skill(skill_name: str) -> tuple[bool, str]:
         return False, f"skill '{skill_name}' not found"
     if is_external_skill_path(skill_dir):
         return False, _external_read_only_message(skill_name)
+    try:
+        if is_locked(skill_dir.name):
+            return False, f"skill '{skill_name}' is locked; unlock it first with `hermes curator unlock {skill_dir.name}`"
+    except (OSError, ValueError) as e:  # an unknown lock set is not "nothing is locked"
+        return False, f"cannot tell whether skill '{skill_name}' is locked: skills/.usage.json is unreadable ({e})"
     # Flatten under the skill NAME, not the directory name: `mlops/training/accelerate` is the skill
     # `huggingface-accelerate`, and restore/list/purge all key on the name.
     dest = _archive_dir() / skill_name
@@ -733,11 +788,13 @@ def curated_report() -> list[dict[str, Any]]:
     backfills get their inactivity clock seeded instead of counting as ancient)."""
     data = load_usage()
     names = set(list_agent_created_skill_names())
+    locked = skill_names_by_dir(name for name, rec in data.items() if rec.get("locked"))
+    pinned = {name for name, rec in data.items() if rec.get("pinned")}.union(*locked.values())
     # Pinned-but-unmanaged skills stay visible or their pin silently vanishes from `curator status`; the local-dir
     # guard keeps stale records for deleted dirs from rendering as ghost rows.
-    names.update(name for name, rec in data.items()
-                 if rec.get("pinned") and is_curation_eligible(name) and _find_skill_dir(name) is not None)
-    return [_report_row(n, data.get(n), _persisted=n in data, provenance=provenance(n)) for n in sorted(names)]
+    names.update(name for name in pinned if is_curation_eligible(name) and _find_skill_dir(name) is not None)
+    return [_report_row(n, data.get(n), pinned=n in pinned, _persisted=n in data, provenance=provenance(n))
+            for n in sorted(names)]
 
 
 def is_external_only(skill_name: str) -> bool:

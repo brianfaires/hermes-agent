@@ -99,6 +99,8 @@ def test_approve_locks_the_named_skill_on_the_named_profile_only(root, monkeypat
     assert "release-execution" in call["command"] and "'ang'" in call["command"]
     # The state `hermes -p ang curator lock release-execution` records: curator status lists it.
     assert _curator_locked(root / "profiles" / "ang") == ["release-execution"]
+    stored = json.loads((root / "profiles" / "ang" / "skills" / ".usage.json").read_text(encoding="utf-8"))
+    assert stored["release-execution"]["pinned"] is True  # a lock also pins
     # ...and every agent write path now refuses it, in that profile.
     ang = root / "profiles" / "ang"
     from agent.runtime_scope import bind_profile_scope

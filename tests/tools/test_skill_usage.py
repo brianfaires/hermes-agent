@@ -629,7 +629,7 @@ def test_set_locked_round_trip_and_listing(skills_home):
     assert mod.set_locked("hand-written", True) is True  # hand-written: not curation-gated
     assert mod.is_locked("hand-written") is True
     assert mod.locked_skill_names() == ["hand-written"]
-    assert mod.get_record("hand-written")["pinned"] is False  # pin axis untouched
+    assert mod.get_record("hand-written")["pinned"] is True  # a lock also pins
     assert mod.set_locked("hand-written", False) is True
     assert mod.is_locked("hand-written") is False
     assert mod.locked_skill_names() == []

@@ -1,7 +1,7 @@
 """User skill locks, enforced on every agent write path.
 
-``hermes curator lock <skill>`` (or the Desktop lock switch) records ``locked: true`` beside
-``pinned`` in the profile's ``skills/.usage.json``. While a skill is locked the agent cannot change
+``hermes curator lock <skill>`` (or the Desktop lock switch) records ``locked: true``, and ``pinned``
+with it, in the profile's ``skills/.usage.json``. While a skill is locked the agent cannot change
 it: ``skill_manage`` refuses every mutating action, ``write_file``/``patch`` refuse any path inside
 the skill's directory, and ``terminal`` refuses commands that write there. The lock record itself
 is protected the same way, and the agent cannot run ``hermes curator unlock``. The user's own edits
