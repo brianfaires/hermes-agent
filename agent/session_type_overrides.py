@@ -59,6 +59,11 @@ def session_type_compaction_point(config: Any, session_type: Any) -> int | None:
     return parse_compaction_point(session_type_row(config, session_type).get(_COMPACTION_POINT))
 
 
+def is_override_key_path(parts: list[str]) -> bool:
+    """True for a split ``platform_agent_overrides.<session type>.<key>`` path a row may set."""
+    return len(parts) == 3 and parts[0] == "platform_agent_overrides" and parts[1] in SESSION_TYPES and parts[2] in _VALID
+
+
 def override_problems(config: dict[str, Any]) -> list[str]:
     """One line per ``platform_agent_overrides`` entry the runtime ignores."""
     block = config.get("platform_agent_overrides")

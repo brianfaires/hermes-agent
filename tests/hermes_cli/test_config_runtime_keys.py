@@ -1,6 +1,6 @@
 """`hermes config get/set` must recognize keys the runtime reads but DEFAULT_CONFIG leaves unseeded:
 core provider selections (``browser.cloud_provider``, ``<category>.use_gateway``), MoA preset fields
-(``moa.presets.<name>.fanout``), core-owned keys with a known reader (``computer_use.backend``), and keys
+(``moa.presets.<name>.fanout``), cron/Kanban row keys (``platform_agent_overrides``), core-owned keys with a known reader (``computer_use.backend``), and keys
 an ACTIVE plugin declares through ``config_keys``.
 Declarations never weaken the schema's typo notices."""
 
@@ -118,6 +118,33 @@ def test_moa_non_field_paths_still_notice(key, hermes_home, monkeypatch, capsys)
     # Only the schema walk and the MoA rule decide these keys; skip the plugin scan they would fall through to.
     monkeypatch.setattr("hermes_cli.config_runtime_keys.plugin_declared_config_keys", frozenset)
     assert _set_notice(key, "5", capsys)
+
+
+@pytest.mark.parametrize("session_type", ["cron", "kanban"])
+def test_session_type_row_keys_set_and_get_without_notice(session_type, hermes_home, capsys):
+    from agent.session_type_overrides import session_type_row
+    from hermes_cli.config import get_config_value, load_config
+
+    row = {"service_tier": "fast", "reasoning_effort": "low", "compression_threshold_tokens": 200_000}
+    for field, value in row.items():
+        key = f"platform_agent_overrides.{session_type}.{field}"
+        assert not _set_notice(key, str(value), capsys), field
+        get_config_value(key, as_json=True)
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == value
+        assert NOTICE not in captured.err, field
+    assert session_type_row(load_config(), session_type) == row
+
+
+@pytest.mark.parametrize("key", [
+    "platform_agent_overrides.cron.reasoning_efort",
+    "platform_agent_overrides.kanban.compression_threshold_token",
+    "platform_agent_overrides.kanban.max_turns",              # an agent key no row may set
+    "platform_agent_overrides.kanban.reasoning_effort.low",   # below a scalar
+    "platform_agent_overrides.kanbn.reasoning_effort",        # session-type typo
+])
+def test_session_type_row_typos_still_notice(key, hermes_home, capsys):
+    assert _set_notice(key, "low", capsys)
 
 
 def test_every_selection_category_key_set_is_what_read_selection_returns(hermes_home, capsys):
