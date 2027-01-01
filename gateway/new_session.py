@@ -100,4 +100,7 @@ async def _run_prompt(runner: Any, event: MessageEvent, banner: EphemeralReply, 
         text=prompt, message_type=MessageType.TEXT, source=event.source,
         raw_message=event.raw_message, channel_prompt=event.channel_prompt)
     carry_callback(event, turn)
+    # The adapter sends the answer against *event*, and the delivery ledger skips a command's reply: left
+    # as "/new ...", an answer refused during a Telegram outage had no row to resend it from.
+    event.text = prompt
     return await runner._handle_message(turn)

@@ -9,13 +9,15 @@ block the send.
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from gateway import delivery_ledger as dl
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.new_session import new_session_prompt, start_new_session
+from gateway.platforms.base import BasePlatformAdapter, EphemeralReply, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from tests.fixtures.storage_holder import raw_holder
@@ -107,8 +109,8 @@ def _blocking_probe():
     return _slow_ledger_call, _event_loop_witness, blocked_event_loop
 
 
-async def _run(adapter, event, response="final answer"):
-    adapter._message_handler = AsyncMock(return_value=response)
+async def _run(adapter, event, response="final answer", handler=None):
+    adapter._message_handler = handler or AsyncMock(return_value=response)
     session_key = "agent:main:slack:channel:C1"
     adapter._active_sessions[session_key] = asyncio.Event()
     await adapter._process_message_background(event, session_key)
@@ -125,6 +127,23 @@ class TestProducerHook:
         assert len(rows) == 1
         assert rows[0][1] == "delivered"
         assert rows[0][2] == "final answer"
+
+    @pytest.mark.asyncio
+    async def test_new_with_a_prompt_ledgers_the_refused_answer(self):
+        """``/new <prompt>`` is answered by an agent turn, not a command: refused while Telegram is
+        down, the answer must leave a row the recovery sweep can resend."""
+        runner = SimpleNamespace(
+            _send_command_ack=AsyncMock(), _handle_message=AsyncMock(return_value="final answer"),
+            _adapter_extra_for_source=lambda _source: {})
+
+        async def _new(event):
+            return await start_new_session(runner, event, EphemeralReply("banner"), new_session_prompt(event))
+
+        adapter = _Adapter()
+        adapter.send = AsyncMock(return_value=SendResult(success=False, error="send_path_degraded"))
+        await _run(adapter, _event("/new hello agent"), handler=_new)
+
+        assert [(row[1], row[2]) for row in _rows()] == [("failed", "final answer")]
 
     @pytest.mark.asyncio
     async def test_send_failure_leaves_failed_row(self):
