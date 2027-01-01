@@ -10,6 +10,7 @@ Near-limit command chunks must route through the text-batching pipeline so
 continuations merge in before dispatch; short commands stay immediate.
 """
 import asyncio
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -112,19 +113,61 @@ async def test_split_queue_command_merges_with_continuation():
     assert not adapter._pending_text_batches
 
 
+async def _send_in_group(adapter, text):
+    """``@bot /cmd`` takes the TEXT handler: PTB's COMMAND filter accepts only a leading command."""
+    update = _make_update(f"@test_bot {text}")
+    update.message.chat.type = "supergroup"
+    update.message.entities = [SimpleNamespace(type="mention", offset=0, length=len("@test_bot"))]
+    if re.match(r"/\w", text):  # Telegram marks a command, and only a command
+        update.message.entities.append(SimpleNamespace(type="bot_command", offset=len("@test_bot "), length=len(text.split()[0])))
+    await adapter._handle_text_message(update, SimpleNamespace())
+
+
+async def _dispatched(adapter):
+    await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+    return [call.args[0].text for call in adapter.handle_message.await_args_list]
+
+
 @pytest.mark.asyncio
 async def test_mentioned_command_never_takes_the_next_message_as_arguments():
-    """``@bot /status`` reaches the TEXT handler (PTB's COMMAND filter takes only a leading command)."""
     adapter = _make_adapter()
+    await _send_in_group(adapter, "/status")
+    await _send_in_group(adapter, "what now?")
 
-    for text in ("@test_bot /status", "@test_bot what now?"):
-        update = _make_update(text)
-        update.message.chat.type = "supergroup"
-        update.message.entities = [SimpleNamespace(type="mention", offset=0, length=len("@test_bot"))]
-        await adapter._handle_text_message(update, SimpleNamespace())
-    await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+    assert await _dispatched(adapter) == ["/status", "what now?"]
+    # The gateway refuses a plain message that carries the command's stash.
+    assert "original_command_text" not in adapter.handle_message.await_args.args[0].metadata
 
-    assert [call.args[0].text for call in adapter.handle_message.await_args_list] == ["/status", "what now?"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first, second", [
+    ("/queue " + "x" * 4079, "tail"),  # a command the client split at 4096 chars
+    ("first this", "/status"),
+    ("/** a note", "more"),  # a slash Telegram did not mark
+])
+async def test_only_a_whole_marked_command_is_sent_on_early(first, second):
+    adapter = _make_adapter()
+    await _send_in_group(adapter, first)
+    await _send_in_group(adapter, second)
+
+    assert await _dispatched(adapter) == [f"{first}\n{second}"]
+
+
+@pytest.mark.asyncio
+async def test_next_message_survives_teardown_or_a_failed_command():
+    adapter = _make_adapter()
+    await _send_in_group(adapter, "/status")
+    adapter.handle_message.side_effect = [RuntimeError("boom"), None]
+    with pytest.raises(RuntimeError):
+        await _send_in_group(adapter, "after a failure")
+    assert await _dispatched(adapter) == ["/status", "after a failure"]
+
+    adapter = _make_adapter()
+    await _send_in_group(adapter, "/status")
+    adapter._drop_delayed_deliveries = True
+    await _send_in_group(adapter, "during teardown")
+    assert await _dispatched(adapter) == []
+    assert [event.text for event in adapter._held_inbound_events] == ["/status", "during teardown"]
 
 
 @pytest.mark.asyncio
