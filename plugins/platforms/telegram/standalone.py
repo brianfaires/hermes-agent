@@ -393,7 +393,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
     last_msg, outcome = None, DeliveryOutcome()
     try:
         from plugins.platforms.telegram.telegram_outbound import (
-            is_visually_empty, notification_kwargs, resolve_notifications_mode, send_album_standalone,
+            index_standalone_chunk, is_visually_empty, notification_kwargs, resolve_notifications_mode, send_album_standalone,
             send_rich_standalone)
         if is_visually_empty(message):
             message = ""  # invisible-only text would land as an empty bubble
@@ -434,6 +434,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
             last_msg = await _telegram_send_text_chunk(
                 bot, int_chat_id, chunk, send_parse_mode, _has_html, text_kwargs, outcome=outcome)
             outcome.landed(getattr(last_msg, "message_id", None))
+            await index_standalone_chunk(chat_id, last_msg, chunk, mdv2=not _has_html)
         if album := _telegram_album_paths(media_files, force_document, _tg_caption):
             result = await send_album_standalone(bot, extra or {}, chat_id, album, thread_id=thread_id, notify=notify)
             detail = result.raw_response or {}
@@ -486,12 +487,14 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
 
 
 async def standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False,
-                          notify=None, buttons=None, **_ignored):
+                          notify=None, buttons=None, revise_message_id=None, **_ignored):
     """``standalone_sender_fn``: the target profile's token (``pconfig.token``, else its scoped
     ``TELEGRAM_BOT_TOKEN``) and ``extra`` (base_url, proxy, fallback IPs, rich_messages, link
     previews); ``notify`` rings under the ``important`` notification mode (cron.delivery.notify).
     ``buttons``: inline keyboard rows of ``(label, callback_data)`` on a single media file (the
-    locked-skill approval request; the adapter's callback handler owns the data)."""
+    locked-skill approval request; the adapter's callback handler owns the data).
+    ``revise_message_id``: send nothing; give that earlier message the text ``message``, or delete it
+    when ``message`` is None."""
     if buttons and len(media_files or ()) != 1:
         return _error("Telegram inline buttons need exactly one media file to ride on")
     token = getattr(pconfig, "token", None)
@@ -499,6 +502,9 @@ async def standalone_send(pconfig, chat_id, message, *, thread_id=None, media_fi
         from agent.secret_scope import get_secret  # profile-scoped: never borrow another profile's token
         token = get_secret("TELEGRAM_BOT_TOKEN", "") or ""
     extra = getattr(pconfig, "extra", None) or {}
+    if revise_message_id is not None:
+        from plugins.platforms.telegram.telegram_outbound import revise_standalone
+        return await revise_standalone(_telegram_bot(token, extra), extra, chat_id, str(revise_message_id), message)
     result = await _send_telegram(
         token, chat_id, message, media_files=media_files, thread_id=thread_id,
         disable_link_previews=bool(extra.get("disable_link_previews")), force_document=force_document,

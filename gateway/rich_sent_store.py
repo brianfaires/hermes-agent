@@ -15,6 +15,7 @@ import asyncio
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 from utils import atomic_json_write, read_json_or_empty
 
@@ -24,7 +25,7 @@ _MAX_TEXT_CHARS = 2000
 # ``record_async`` runs ``_update`` on worker threads, so two concurrent callers
 # (two inbound WhatsApp-Cloud messages, a Telegram send racing an edit) would
 # otherwise each load the same pre-state and the later ``os.replace`` drops the
-# other key.
+# other key. ``hermes send`` writes from its own process, so ``_update`` also takes a file lock.
 _LOCK = threading.Lock()
 
 
@@ -35,22 +36,28 @@ def _store_path() -> str:
 
 def _update(chat_id, message_id, fields: dict) -> bool:
     """Merge ``fields`` into the ``(chat_id, message_id)`` entry; False (nothing raised) on any failure."""
+    from tools.skill_usage import skill_file_lock
     path = _store_path()
     with _LOCK:
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            data = read_json_or_empty(path)
-            key = f"{chat_id}:{message_id}"
-            entry = data.get(key)
-            entry = entry if isinstance(entry, dict) else {}
-            data[key] = {**entry, **fields, "ts": int(time.time())}
-            if len(data) > _MAX_ENTRIES:  # trim oldest by timestamp
-                for k, _ in sorted(data.items(), key=lambda kv: kv[1].get("ts", 0))[: len(data) - _MAX_ENTRIES]:
-                    data.pop(k, None)
-            atomic_json_write(path, data, indent=None)  # see _LOCK
-        except Exception:
+            with skill_file_lock(Path(f"{path}.lock")):
+                _merge(path, f"{chat_id}:{message_id}", fields)
+        except Exception:  # health: allow BLE001 -- best-effort index: a failed write must never fail a send that landed
             return False
     return True
+
+
+def _merge(path: str, key: str, fields: dict) -> None:
+    """One load/merge/save of the index; the caller holds both locks."""
+    data = read_json_or_empty(path)
+    entry = data.get(key)
+    entry = entry if isinstance(entry, dict) else {}
+    data[key] = {**entry, **fields, "ts": int(time.time())}
+    if len(data) > _MAX_ENTRIES:  # trim oldest by timestamp
+        for k, _ in sorted(data.items(), key=lambda kv: kv[1].get("ts", 0))[: len(data) - _MAX_ENTRIES]:
+            data.pop(k, None)
+    atomic_json_write(path, data, indent=None)  # see _LOCK
 
 
 def record(chat_id, message_id, text: Optional[str]) -> bool:
@@ -59,6 +66,12 @@ def record(chat_id, message_id, text: Optional[str]) -> bool:
     if not text or message_id is None or chat_id is None:
         return True
     return _update(chat_id, message_id, {"t": text[:_MAX_TEXT_CHARS]})
+
+
+def record_inbound(chat_id) -> None:
+    """Stamp when a person last did anything in *chat_id*. A slash command or a button tap leaves no
+    row in the session, so this is the only record of it. Read it as the ``last_inbound`` entry's ``ts``."""
+    _update(chat_id, "last_inbound", {})
 
 
 def record_media(chat_id, message_id, media: list[tuple[str, str]]) -> None:

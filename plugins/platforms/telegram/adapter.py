@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 from agent.deadline import run_bounded_async
 from agent.ssl_verify import platform_ssl_context
+from gateway import rich_sent_store
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal,
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
@@ -1357,7 +1358,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         and the legacy finalize edit — anything the user can see and quote.
 
         Awaited so the store's read-modify-write + ``os.replace`` runs off the loop."""
-        from gateway import rich_sent_store
         # The store never raises (a failed index write must not fail a send that landed), so its
         # result is the only signal: a broken index silently degrades every later quote-reply.
         if not await rich_sent_store.record_async(str(chat_id), str(message_id), content):
@@ -2575,6 +2575,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         admission = getattr(self, "_update_admission", None)
         if admission is None or admission.get() is None:
             self._updates_dispatched_total = getattr(self, "_updates_dispatched_total", 0) + 1
+        if isinstance(chat_id := getattr(getattr(update, "effective_chat", None), "id", None), int):
+            await asyncio.to_thread(rich_sent_store.record_inbound, chat_id)
         handler: Optional[Callable[[dict[str, Any], Any], Awaitable[None]]] = getattr(self, "_platform_event_handler", None)
         if handler is None:
             return
@@ -6418,7 +6420,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             reply_to_text = rich_message_text(message.reply_to_message) or None
         if not reply_to_text:
             try:
-                from gateway import rich_sent_store
                 reply_to_text = rich_sent_store.lookup(str(message.chat.id), reply_to_id)
             except Exception:
                 # Extract reply context if this message is a reply. Prefer Telegram's native partial quote

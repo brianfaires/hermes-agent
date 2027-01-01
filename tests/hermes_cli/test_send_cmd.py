@@ -490,3 +490,19 @@ def test_help_and_empty_list_hint_name_the_resolved_home(tmp_path, monkeypatch, 
     out = capsys.readouterr().out
     assert str(home / "channel_directory.json") in out
     assert "~/.hermes" not in out
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (["--delete", "15213"], ("telegram", "15213", None)),
+    (["--edit", "15213", "Done."], ("telegram", "15213", "Done.")),
+])
+def test_edit_and_delete_revise_instead_of_sending(fake_tool, capsys, argv, expected):
+    import sys
+
+    calls = []
+    sys.modules["gateway.outbound.send"].revise_sent_message = lambda *a: calls.append(a) or '{"success": true}'
+    with pytest.raises(SystemExit) as exc:
+        send_cmd.cmd_send(_parse(["--to", "telegram", *argv]))
+    assert exc.value.code == 0
+    assert calls == [expected]
+    assert fake_tool.calls == []

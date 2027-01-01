@@ -213,6 +213,10 @@ def cmd_send(args: argparse.Namespace) -> None:
             "  hermes send --to discord:#ops --file report.md\n"
             "  hermes send --list      # list available targets",
             _USAGE_EXIT)
+    if getattr(args, "delete", None) is not None:
+        from gateway.outbound.send import revise_sent_message
+        sys.exit(_emit_result(revise_sent_message(target, str(args.delete), None),
+                              json_mode=getattr(args, "json", False), quiet=getattr(args, "quiet", False)))
     mentions = list(getattr(args, "mentions", None) or [])
     if mentions and target.split(":", 1)[0].strip().lower() != "whatsapp":
         _fail("hermes send: --mention is only supported for WhatsApp targets.", _USAGE_EXIT)
@@ -233,6 +237,11 @@ def cmd_send(args: argparse.Namespace) -> None:
     subject = getattr(args, "subject", None)
     if subject:
         message = f"{subject}\n\n{message.lstrip()}"
+
+    if getattr(args, "edit", None) is not None:
+        from gateway.outbound.send import revise_sent_message
+        sys.exit(_emit_result(revise_sent_message(target, str(args.edit), message),
+                              json_mode=getattr(args, "json", False), quiet=getattr(args, "quiet", False)))
 
     # Lazy import keeps `hermes send --help` fast (no tool registry / gateway config stack).
     from gateway.outbound.send import send_message_tool
@@ -265,6 +274,10 @@ _SEND_ARGUMENTS = (
     (("--mention",), dict(dest="mentions", action="append", default=None, metavar="PHONE_OR_JID", help=(
         "WhatsApp only: add a native participant mention. Repeat for multiple recipients; "
         "bare phone numbers are normalized to JIDs. Include each matching @<number> near the start of the message text."))),
+    (("--edit",), dict(metavar="MESSAGE_ID", type=int, default=None, help=(
+        "Telegram only: replace the text of a message this bot already sent, instead of sending one."))),
+    (("--delete",), dict(metavar="MESSAGE_ID", type=int, default=None, help=(
+        "Telegram only: delete a message this bot sent in the last 48 hours."))),
     (("-l", "--list"), dict(dest="list_targets", action="store_true", default=False,
                             help="List available targets. Optional positional filter: `hermes send --list telegram`.")),
     (("-q", "--quiet"), dict(action="store_true", default=False, help="Suppress stdout on success (exit code only).")),
@@ -295,6 +308,8 @@ def register_send_subparser(subparsers) -> argparse.ArgumentParser:
             "  hermes send --to slack:#eng --subject \"[CI]\" --file build.log\n"
             "  hermes send --to whatsapp:GROUP@g.us --mention 15551234567 \"@15551234567 hello\"\n"
             "  hermes send --to telegram \"MEDIA:./chart.png\"   # send a media attachment\n"
+            "  hermes send --to telegram --edit 1234 \"deploy finished\"   # change a sent message\n"
+            "  hermes send --to telegram --delete 1234\n"
             "  hermes send --list                  # all platforms\n"
             "  hermes send --list telegram         # filter by platform\n"
             "\n"
