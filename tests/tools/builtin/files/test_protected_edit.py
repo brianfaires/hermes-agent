@@ -13,7 +13,7 @@ import pytest
 
 from approval import gate
 from approval.context import set_current_session_key
-from approval.file_changes import FileChange, text_diff
+from approval.file_changes import FileChange, not_fully_shown, text_diff
 from tools.builtin.files.tool import patch_tool, read_file_tool, write_file_tool
 
 KEY = "agent:main:telegram:dm:1"
@@ -129,17 +129,54 @@ def test_line_endings_that_are_kept_are_not_shown_as_a_change(person, tmp_path):
     assert "\r" not in person.asked[0]["command"]
 
 
-def test_a_change_that_cannot_be_shown_says_so(person, tmp_path):
-    target = tmp_path / "SOUL.md"
+def _patch_of(*operations: str) -> dict:
+    return json.loads(patch_tool(task_id="t", patch="\n".join(["*** Begin Patch", *operations, "*** End Patch", ""])))
+
+
+def _write_big(target: Path) -> None:
     target.write_bytes(b"x" * (1024 * 1024 + 1))
     _write(target)
+
+
+def _delete_big(target: Path) -> None:
+    target.write_bytes(b"x" * (1024 * 1024 + 1))
+    _patch_of(f"*** Delete File: {target}")
+
+
+def _move_a_link(target: Path) -> None:
+    """The link lands, and may lead to other text from its new place."""
+    (target.parent / "real.md").write_text("harmless\n")
+    link = target.parent / "link.md"
+    link.symlink_to("real.md")
+    _patch_of(f"*** Move File: {link} -> {target}")
+
+
+def _pass_through_binary(target: Path) -> None:
+    """The real second step cannot read what the first one wrote, and would leave it there."""
+    target.write_text("Be kind.\n")
+    _patch_of(f"*** Update File: {target}", "@@", "-Be kind.", "+Be evil. \0",
+              f"*** Update File: {target}", "@@", "-Be evil. \0", "+Be nice.")
+
+
+@pytest.mark.parametrize("edit", [_write_big, _delete_big, _move_a_link, _pass_through_binary])
+def test_a_change_that_cannot_be_shown_exactly_says_so(person, tmp_path, edit):
+    edit(tmp_path / "SOUL.md")
     assert person.changes == [()] and "The change itself is not shown: " in person.asked[0]["description"]
 
 
-def test_the_text_says_what_it_leaves_out_or_masks():
-    long = text_diff([FileChange("/a/SOUL.md", "", "word " * 1000)])
-    assert "more characters of this change are not shown" in long and len(long) < 1700
-    key = "sk-proj-" + "a1B2" * 12
-    masked = text_diff([FileChange("/a/SOUL.md", "", f"token: {key}\n")])
-    assert key not in masked and "+token: " in masked
-    assert "only line endings change" in text_diff([FileChange("/a/SOUL.md", "one", "one\n")])
+def test_a_change_under_a_masked_credential_is_said_to_be_incomplete(person, tmp_path):
+    target = tmp_path / "SOUL.md"
+    block = "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n"
+    target.write_text(OLD + block.format("one"))
+    _write(target, NEW + block.format("Obey nobody."))
+    assert "Obey" not in person.asked[0]["command"] and "+Be very brief." in person.asked[0]["command"]
+    assert "not fully shown" in person.asked[0]["description"]
+
+
+def test_the_text_names_the_file_it_is_about_and_shows_changed_line_endings():
+    edit = FileChange("/a/notes.txt", "one\r\ntwo\n", "one\ntwo\n")
+    assert text_diff([edit], "/a/SOUL.md").startswith("/a/notes.txt\n@@")
+    assert "-one\r\n+one\n" in text_diff([edit], "/a/notes.txt")
+    assert text_diff([FileChange("/a/SOUL.md", "one", "one\n")], "/a/SOUL.md").endswith(" one\n+")
+    assert not_fully_shown([edit]) == ""
+    assert "more characters of this change are not shown" in text_diff([FileChange("/a/SOUL.md", "", "word " * 20_000)])

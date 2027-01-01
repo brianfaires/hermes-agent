@@ -43,7 +43,7 @@ def adapter(monkeypatch):
 def _ask(adapter, changes):
     from gateway.run_turn_runner import TurnRunner
 
-    entry = _ApprovalEntry({"command": f"<write to {changes[0].path}>\n\n{text_diff(changes)}",
+    entry = _ApprovalEntry({"command": f"<write to {changes[0].path}>\n\n{text_diff(changes, changes[0].path)}",
                             "description": "Write to protected agent-instruction file(s): SOUL.md. These files steer",
                             "allow_permanent": False, "allow_session": False, "timeout_s": 300})
     entry.changes = changes

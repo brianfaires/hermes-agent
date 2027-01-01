@@ -36,8 +36,12 @@ class RehearsalFileOperations(ShellFileOperations):
         self.__dict__.update(vars(real))
         self._before: dict[str, tuple[str, str | None]] = {}  # overlay key -> (path, text on disk)
         self._now: dict[str, str | None] = {}
+        self._not_showable = ""
 
     def changes(self) -> tuple[FileChange, ...]:
+        # Raised here, not where it was found: the V4A loop turns an exception into a failed operation.
+        if self._not_showable:
+            raise NotShowable(self._not_showable)
         return tuple(FileChange(path, before, self._now[key])
                      for key, (path, before) in self._before.items() if before != self._now[key])
 
@@ -47,13 +51,26 @@ class RehearsalFileOperations(ShellFileOperations):
             return None
         data = self._read_exact_bytes(path, max_bytes=_MAX_BYTES)[0] if status in ("ok", "bad_size") else None
         if data is None:
-            raise NotShowable("the file as it is now could not be read, or is over 1 MB")
-        if b"\0" in data:
-            raise NotShowable("the file as it is now is not text")
+            self._not_showable = "the file as it is now could not be read, or is over 1 MB"
+            return None
+        self._require_text(path, data)
         return data.decode("utf-8", "surrogateescape")
+
+    def _require_text(self, path: str, data: bytes) -> None:
+        """Flag content the real run would not read back as text: a later step of the patch on it then
+        works here and fails there, with the earlier steps written."""
+        if b"\0" in data or len(data) > _MAX_BYTES or self._is_image(path) or self._is_likely_binary_bytes(data[:1000]):
+            self._not_showable = "it is not text, or is over 1 MB"
+
+    def _require_file(self, path: str) -> None:
+        """Flag a delete or move of a symbolic link: it acts on the link, not on the text it leads to."""
+        if self._exec(f"[ -L {self._escape_shell_arg(self._expand_path(path))} ]").exit_code == 0:
+            self._not_showable = "it deletes or moves a symbolic link"
 
     def _keep(self, path: str, text: str | None) -> None:
         path = self._expand_path(path)
+        if text is not None:
+            self._require_text(path, text.encode("utf-8", "surrogateescape"))
         key = _overlay_key(path, self)
         if key not in self._before:
             self._before[key] = (path, self._on_disk(path))
@@ -90,12 +107,14 @@ class RehearsalFileOperations(ShellFileOperations):
     def delete_file(self, path: str) -> WriteResult:
         if denied := self.entry_write_denied(path, verb="Delete"):
             return WriteResult(error=denied)
+        self._require_file(path)
         self._keep(path, None)
         return WriteResult()
 
     def move_file(self, src: str, dst: str) -> WriteResult:
         if denied := next(filter(None, (self.entry_write_denied(p, verb="Move") for p in (src, dst))), None):
             return WriteResult(error=denied)
+        self._require_file(src)
         key = _overlay_key(src, self)
         text = self._now[key] if key in self._now else self._on_disk(self._expand_path(src))
         self._keep(src, None)

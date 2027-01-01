@@ -19,7 +19,7 @@ from pathlib import Path
 from agent.file_safety import deny_key, get_nt_namespace_error, get_write_denied_error, is_pseudo_filesystem_write_path, \
     write_approval_key
 from agent.redact import redact_approval_display
-from approval.file_changes import FileChange, text_diff
+from approval.file_changes import FileChange, not_fully_shown, text_diff
 from hermes_constants import get_hermes_home, named_profile_home
 from tools.builtin.files import state as file_state
 from tools.builtin.files.binary import (
@@ -300,7 +300,9 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     located = ", ".join(dict.fromkeys(paths or reasons)).replace("\n", "\\n")  # the diff starts on the next line
     display = f"<write to {located}>"
     if changes:
-        display += f"\n\n{text_diff(changes)}"
+        display += f"\n\n{text_diff(changes, located)}"
+        if masked := not_fully_shown(changes):
+            description += f" The change is not fully shown: {masked}."
     elif not_shown:
         description += f" The change itself is not shown: {not_shown}."
     if command is not None:

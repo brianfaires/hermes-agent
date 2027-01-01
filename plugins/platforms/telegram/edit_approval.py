@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 
 def _caption(card: Any, ending: str) -> str:
+    if card.warning:
+        ending = f"\n\n⚠️ <b>Not fully shown:</b> {html.escape(card.warning, quote=False)}.{ending}"
     return (f"📝 <b>Protected file edit</b> · {html.escape(card.names, quote=False)}\n"
             f"<code>{html.escape(card.paths, quote=False)}</code>{ending}")
 

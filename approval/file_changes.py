@@ -13,8 +13,8 @@ from dataclasses import dataclass
 
 from agent.redact import redact_sensitive_text
 
-# As much of the diff as every surface's card holds next to the rest of the request.
-_TEXT_MAX_CHARS = 1500
+# Past this the text is cut, and says so. Below it a surface that cannot show all of it offers Deny only.
+_TEXT_MAX_CHARS = 60_000
 
 
 @dataclass(frozen=True)
@@ -37,12 +37,12 @@ def _comparable(change: FileChange) -> tuple[str, str]:
 
 
 def shown(changes: Sequence[FileChange]) -> list[tuple[str, str, str]]:
-    """``(label, before, after)`` per file with credentials masked. A change that masking, or an empty
-    file, would leave invisible is said in words."""
+    """``(label, before, after)`` per file with credentials masked; a file whose change that would hide
+    altogether, or an empty file, says so in words."""
     sections = []
     for change in changes:
         before, after = _comparable(change)
-        old, new = (redact_sensitive_text(text, force=True, file_read=True) for text in (before, after))
+        old, new = _masked(before), _masked(after)
         suffix = " (new file)" if change.before is None else " (deleted)" if change.after is None else ""
         if before != after and old == new:
             new += "\n(a masked value changes)\n"
@@ -52,15 +52,31 @@ def shown(changes: Sequence[FileChange]) -> list[tuple[str, str, str]]:
     return sections
 
 
-def text_diff(changes: Sequence[FileChange]) -> str:
-    """The changes as unified diff text, cut with a note past ``_TEXT_MAX_CHARS``. One edited file
-    needs no header: the request already names it."""
+def _masked(text: str) -> str:
+    return redact_sensitive_text(text, force=True, file_read=True)
+
+
+def not_fully_shown(changes: Sequence[FileChange]) -> str:
+    """Why :func:`shown` leaves part of the change out, for the person asked; empty when it does not.
+    Masking can cover several lines, so every line that changes must still be there."""
+    for before, after in map(_comparable, changes):
+        for text, other in ((before, after), (after, before)):
+            kept, lines = set(_masked(text).split("\n")), text.split("\n")
+            matcher = difflib.SequenceMatcher(None, lines, other.split("\n"))
+            if any(line not in kept for tag, i, j, *_ in matcher.get_opcodes() if tag != "equal" for line in lines[i:j]):
+                return "part of it looks like a credential and is masked"
+    return ""
+
+
+def text_diff(changes: Sequence[FileChange], asked: str = "") -> str:
+    """The changes as unified diff text. Each file is named, except an edit of *asked*, the one file the
+    request names already. Lines are split at newlines alone, so a changed line ending shows."""
     parts = []
     for (label, old, new), change in zip(shown(changes), changes, strict=True):
-        lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=1))[2:]
-        lines = lines or ["(only line endings change)"]
-        named = len(changes) > 1 or change.before is None or change.after is None
-        parts.append("\n".join([*([label] if named else []), *lines]))
+        lines = list(difflib.unified_diff(old.split("\n"), new.split("\n"), lineterm="", n=1))[2:]
+        if lines[-1] == " ":  # the empty end of an unchanged last line
+            lines.pop()
+        parts.append("\n".join(lines if label == change.path == asked else [label, *lines]))
     text = "\n\n".join(parts)
     if len(text) <= _TEXT_MAX_CHARS:
         return text

@@ -17,7 +17,7 @@ from typing import Any
 
 from agent.diff_media import write_media
 from agent.redact_approval_display import reveal_hidden
-from approval.file_changes import FileChange, shown
+from approval.file_changes import FileChange, not_fully_shown, shown
 from approval.gate import restrict_gateway_approval_card_to_deny
 from gateway.run_turn_runner_approval_settle import register_timeout_notice
 
@@ -33,6 +33,7 @@ class EditCard:
 
     names: str
     paths: str
+    warning: str  # what the picture leaves out, else empty
     media: bytes
     media_name: str
     as_document: bool
@@ -53,6 +54,7 @@ def draw(changes: Sequence[FileChange], request_id: str) -> EditCard:
             sections, title=sections[0][0] if len(sections) == 1 else names, page_title=names,
             stem=f"edit-{request_id[:8]}", folder=Path(tmp))
         return EditCard(names=names, paths=_clip([change.path for change in changes], "\n"),
+                        warning=not_fully_shown(changes),
                         media=media.read_bytes(), media_name=media.name, as_document=as_document,
                         page=page.read_bytes() if page else None, page_name=page.name if page else "")
 

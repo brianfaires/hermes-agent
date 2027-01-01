@@ -283,8 +283,9 @@ def call(tmp_path, monkeypatch):
     runner.session_store.close_all_db_handles()
 
 
-def _wait_for(call, command=ONE) -> _ApprovalEntry:
+def _wait_for(call, command=ONE, changes=()) -> _ApprovalEntry:
     entry = _ApprovalEntry({"command": command})
+    entry.changes = changes
     gate._gateway_queues.setdefault(call.key, []).append(entry)
     return entry
 
@@ -625,6 +626,14 @@ async def test_speech_never_grants_a_request_the_call_was_not_asked(call, said):
     else:
         assert not await call.runner._route_plaintext_approval_while_busy(event, call.key)
     assert not entry.event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_an_edit_shown_as_a_diff_is_still_answered_by_naming_its_file(call):
+    entry = _wait_for(call, f"{ONE}\n\n@@ -1 +1 @@\n-Be brief.\n+Be loud.", changes=(object(),))
+    event = call.say("I approve writing to agents.md")
+    assert await call.runner._route_plaintext_approval_while_busy(event, call.key)
+    assert entry.result == "once"
 
 
 @pytest.mark.asyncio
