@@ -20,12 +20,13 @@ async def edit_keeping_prompt(adapter: Any, query: Any, decision: str) -> None:
     the prompt has no readable body or the appended line pushes it past Telegram's length cap."""
     from telegram.error import BadRequest, NetworkError
 
-    body, edit, field = getattr(query.message, "text_html", None) if query.message else None, query.edit_message_text, "text"
+    body, field = getattr(query.message, "text_html", None) if query.message else None, "text"
     if query.message and not body:  # a request sent as a picture or file (``edit_approval``) has a caption instead
-        body, edit, field = getattr(query.message, "caption_html", None), query.edit_message_caption, "caption"
+        body, field = getattr(query.message, "caption_html", None), "caption"
     if isinstance(body, str) and body:
         body = body.replace(adapter._ea_deadline_line(), "")  # same escaping as text_html
         try:
+            edit = query.edit_message_text if field == "text" else query.edit_message_caption
             await edit(**{field: f"{body}\n\n— {html.escape(decision)}"}, parse_mode="HTML", reply_markup=None)
             return
         except BadRequest:  # too long / unparsable: the decision-only edit below still clears the buttons

@@ -15,11 +15,12 @@ import os
 import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from agent.file_safety import deny_key, get_nt_namespace_error, get_write_denied_error, is_pseudo_filesystem_write_path, \
     write_approval_key
 from agent.redact import redact_approval_display
-from approval.file_changes import FileChange, not_fully_shown, text_diff
+from approval.file_changes import FileChange, NotShowable, not_fully_shown, text_diff
 from hermes_constants import get_hermes_home, named_profile_home
 from tools.builtin.files import state as file_state
 from tools.builtin.files.binary import (
@@ -28,12 +29,14 @@ from tools.builtin.files.binary import (
     is_pdf_path,
     is_sqlite_sidecar,
 )
-from tools.builtin.files.rehearsal import NotShowable, ProtectedEdit
 from terminal_backends.hosted_scope import hosted_scope
 from terminal_backends.workspace_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.builtin.files.tracking import _file_version
 import itertools
+
+if TYPE_CHECKING:
+    from tools.builtin.files.rehearsal import ProtectedEdit
 
 # Prefixes matched after realpath. macOS: /private/var mirrors /var — block the
 # sensitive subtrees only; a blanket "/private/var/" refuses every temp-file
@@ -412,7 +415,7 @@ def check_protected_instruction_command(command: str, reasons: dict[str, str], t
 
 
 def _check_protected_instruction_write(paths: list[str], task_id: str = "default",
-                                       edit: ProtectedEdit | None = None) -> str | None:
+                                       edit: "ProtectedEdit | None" = None) -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
     the ENTIRE multi-file patch (one prompt, all-or-nothing). ``edit`` is the call itself: the request
     shows every change it makes, and a call that changes nothing is let through without asking (it then

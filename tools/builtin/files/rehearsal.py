@@ -13,7 +13,7 @@ import logging
 from collections.abc import Callable
 from typing import Optional
 
-from approval.file_changes import FileChange
+from approval.file_changes import FileChange, NotShowable
 from tools.builtin.files.models import PatchResult, ReadResult, WriteResult
 from tools.builtin.files.operations import ShellFileOperations, _detect_line_ending, _has_bom, _strip_bom
 from tools.builtin.files.v4a import _overlay_key
@@ -23,10 +23,6 @@ logger = logging.getLogger(__name__)
 _MAX_BYTES = 1024 * 1024  # of a file as it is now; an instruction file past this is not shown
 
 Apply = Callable[[ShellFileOperations], WriteResult | PatchResult]
-
-
-class NotShowable(Exception):
-    """The change cannot be shown as text; the message says why, for the person asked."""
 
 
 class RehearsalFileOperations(ShellFileOperations):

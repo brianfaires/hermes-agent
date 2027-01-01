@@ -26,6 +26,10 @@ class FileChange:
     after: str | None
 
 
+class NotShowable(Exception):
+    """A change cannot be shown as text; the message says why, for the person asked."""
+
+
 def _comparable(change: FileChange) -> tuple[str, str]:
     """Both texts as lines to compare. Line endings every line of both shares are not a change, so
     they are not shown; any other carriage return stays, and is drawn as its code point."""
