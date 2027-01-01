@@ -215,6 +215,13 @@ class GatewayConfigLoadersMixin:
         except (TypeError, ValueError):
             return 0
 
+    def _compaction_point_for_source(self, source: SessionSource) -> Optional[int]:
+        """``compression_threshold_tokens`` of the first ``channel_overrides`` entry along chat -> thread ->
+        parent for *source*'s chat: the prompt size it compacts at. None = the profile's own trigger."""
+        override = self._channel_override(source.platform, source.chat_id or "", source.thread_id,
+                                          source.parent_chat_id, source)
+        return getattr(override, "compression_threshold_tokens", None)
+
     def _delegation_model_for_source(self, source: SessionSource) -> Optional[str]:
         """``delegation_model`` of the first ``channel_overrides`` entry along chat -> thread -> parent
         for *source*'s chat: the model its ``delegate_task`` workers run on. None = ``delegation.model``."""

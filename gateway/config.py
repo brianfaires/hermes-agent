@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from functools import lru_cache
 from typing import Dict, List, Optional, Any, Callable
 from enum import Enum
 
@@ -464,6 +465,27 @@ def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> 
     save_config(config)
 
 
+# Below this a chat compacts on every call (``delegation.compression_threshold_tokens`` has the same floor),
+# so the value is a mistake, such as ``300`` meant as 300K.
+_MIN_COMPACTION_POINT = 16_000
+
+
+def _compaction_point(raw: Any) -> Optional[int]:
+    """A channel's ``compression_threshold_tokens``, or None (the profile's trigger applies) when unset or invalid."""
+    tokens = None if isinstance(raw, bool) else _coerce_num(int, raw, None)
+    if tokens is not None and tokens >= _MIN_COMPACTION_POINT:
+        return tokens
+    if raw is not None:
+        _warn_invalid_compaction_point(repr(raw))
+    return None
+
+
+@lru_cache(maxsize=64)  # a routed profile's overrides are parsed every turn: say it once per value
+def _warn_invalid_compaction_point(shown: str) -> None:
+    logger.warning("channel_overrides compression_threshold_tokens=%s is not a token count >= %d; "
+                   "that channel keeps the profile's compaction point", shown, _MIN_COMPACTION_POINT)
+
+
 @dataclass
 class ChannelOverride:
     """Per-channel reply policy/model/provider/system_prompt override (``platforms.<name>.channel_overrides[channel_id]``)."""
@@ -473,6 +495,8 @@ class ChannelOverride:
     allow_silence: Optional[bool] = None
     # This channel's ``compression.idle_compact_after_seconds`` (0 turns it off here); None = the global value.
     idle_compact_after_seconds: Optional[int] = None
+    # The prompt size (tokens) this channel's chats compact at; None = the profile's ``compression`` trigger.
+    compression_threshold_tokens: Optional[int] = None
     # The model ``delegate_task`` workers spawned from this channel run on; None = ``delegation.model``.
     delegation_model: Optional[str] = None
 
@@ -488,6 +512,7 @@ class ChannelOverride:
         # A malformed value is ignored (the global one applies); a negative one is 0 (off), as globally.
         idle = None if isinstance(idle, bool) else _coerce_num(int, idle, None)
         values["idle_compact_after_seconds"] = None if idle is None else max(0, idle)
+        values["compression_threshold_tokens"] = _compaction_point(values["compression_threshold_tokens"])
         worker = values["delegation_model"]
         values["delegation_model"] = worker.strip() or None if isinstance(worker, str) else None
         return cls(**values)
