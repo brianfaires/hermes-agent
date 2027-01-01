@@ -21,6 +21,7 @@ from gateway.inbound_reply_context import record_cron_delivery, recording_cron_d
 from gateway.outbound.targets import unknown_platform_error
 from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
+from session_rules.display_kinds import INTERNAL_NOTIFICATION_DISPLAY_KIND
 
 
 # Log-record parity with the origin module.
@@ -232,11 +233,11 @@ def _maybe_mirror_cron_delivery(
         # The brief is not the agent speaking; an assistant-role mirror lands as assistant→assistant after
         # the agent's last turn and breaks strict alternation (issue #2221, the exact failure #2313
         # removed). A user-role turn collapses safely via repair_message_sequence's consecutive-user merge
-        # on every provider, and the prefix preserves the "this came from cron" context that the dropped
-        # SQLite mirror metadata would otherwise lose on replay.
+        # on every provider, and the prefix keeps the "this came from cron" context on replay. The display
+        # kind says nobody typed it, so activity checks don't count a delivery as the user being there.
         ok = mirror_to_session(
-            platform_name, str(chat_id), _cron_mirror_message(job, text),
-            source_label="cron", thread_id=thread_id, user_id=user_id, role="user")
+            platform_name, str(chat_id), _cron_mirror_message(job, text), source_label="cron",
+            thread_id=thread_id, user_id=user_id, role="user", display_kind=INTERNAL_NOTIFICATION_DISPLAY_KIND)
         if ok:
             logger.info(
                 "Job '%s': mirrored delivery into %s:%s session transcript",
@@ -319,9 +320,8 @@ def _seed_cron_session(
             _entry = session_store.get_or_create_session(dest_source)
             seeded_session_id = getattr(_entry, "session_id", None)
     return mirror_to_session(
-        platform_name, str(chat_id), _cron_mirror_message(job, text),
-        source_label="cron", thread_id=thread_id, user_id=user_id, role="user",
-        session_id=seeded_session_id,
+        platform_name, str(chat_id), _cron_mirror_message(job, text), source_label="cron", thread_id=thread_id,
+        user_id=user_id, role="user", session_id=seeded_session_id, display_kind=INTERNAL_NOTIFICATION_DISPLAY_KIND,
     )
 
 

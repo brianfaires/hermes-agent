@@ -183,7 +183,7 @@ class TestFallbackMirrorEndToEnd:
 
 
         def fake_mirror(platform, chat_id, text, source_label="cli",
-                        thread_id=None, user_id=None, role="assistant"):
+                        thread_id=None, user_id=None, role="assistant", display_kind=None):
             mirror_calls.append({
                 "platform": platform, "chat_id": chat_id,
                 "thread_id": thread_id, "user_id": user_id, "role": role,
