@@ -16,6 +16,7 @@ from enum import Enum
 
 from hermes_cli.config import get_hermes_home
 from agent.secret_scope import current_secret_scope, get_secret as _get_secret
+from hermes_constants import MIN_COMPACTION_POINT, parse_compaction_point
 from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
     DEFAULT_LOOP_WATCHDOG_MAX_STRIKES,
@@ -465,25 +466,18 @@ def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> 
     save_config(config)
 
 
-# Below this a chat compacts on every call (``delegation.compression_threshold_tokens`` has the same floor),
-# so the value is a mistake, such as ``300`` meant as 300K.
-_MIN_COMPACTION_POINT = 16_000
-
-
 def _compaction_point(raw: Any) -> Optional[int]:
     """A channel's ``compression_threshold_tokens``, or None (the profile's trigger applies) when unset or invalid."""
-    tokens = None if isinstance(raw, bool) else _coerce_num(int, raw, None)
-    if tokens is not None and tokens >= _MIN_COMPACTION_POINT:
-        return tokens
-    if raw is not None:
+    tokens = parse_compaction_point(raw)
+    if tokens is None and raw is not None:
         _warn_invalid_compaction_point(repr(raw))
-    return None
+    return tokens
 
 
 @lru_cache(maxsize=64)  # a routed profile's overrides are parsed every turn: say it once per value
 def _warn_invalid_compaction_point(shown: str) -> None:
     logger.warning("channel_overrides compression_threshold_tokens=%s is not a token count >= %d; "
-                   "that channel keeps the profile's compaction point", shown, _MIN_COMPACTION_POINT)
+                   "that channel keeps the profile's compaction point", shown, MIN_COMPACTION_POINT)
 
 
 @dataclass

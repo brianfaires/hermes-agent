@@ -17,6 +17,8 @@ import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.conversation_compression_feasibility import pin_compaction_point
+from hermes_constants import MIN_COMPACTION_POINT, parse_compaction_point
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -160,45 +162,31 @@ def _apply_child_cache_ttl(child) -> None:
     if getattr(child, "_cache_ttl", None) == "1h":
         child._cache_ttl = "5m"
 
-_CHILD_CAP_MIN = 16_000  # below this a child compresses on every call; treat as a config error
-
 
 def _child_compression_cap_tokens(raw) -> int | None:
-    """Validated ``delegation.compression_threshold_tokens``: an int >= 16000, or None for "no cap".
-
-    Unset / ``0`` / ``false`` / ``null`` mean no subagent-specific cap: the child compacts at the
-    same ratio trigger as everyone else (0.50 x window). A bool ``true`` (YAML) would coerce to 1
-    and make every call compress; a string like ``"200k"`` would silently read as no cap. Both are
-    config errors: warn and treat as unset so a typo never changes compaction behaviour."""
-    if raw is None or raw is False or raw == 0:
-        return None
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or int(raw) < _CHILD_CAP_MIN:
+    """Validated ``delegation.compression_threshold_tokens``; None (unset, ``0``, ``false``) keeps the
+    profile's compaction point. A config error (``true``, ``"200k"``) is warned about and ignored, so a
+    typo never changes compaction behaviour."""
+    tokens = parse_compaction_point(raw)
+    if tokens is None and raw:
         logger.warning(
             "delegation.compression_threshold_tokens=%r is not a token count >= %d; ignoring it "
-            "(children keep the ratio trigger).", raw, _CHILD_CAP_MIN,
+            "(subagents keep the profile's compaction point).", raw, MIN_COMPACTION_POINT,
         )
-        return None
-    return int(raw)
+    return tokens
 
 
 def _apply_child_compression_cap(child, delegation_cfg: dict) -> None:
-    """Pin the child's brief through compaction, then the optional absolute cap on its compaction trigger, ``delegation.compression_threshold_tokens``
-    (lower of it and any global ``compression.threshold_tokens``). Off by default: a 1M-window child
-    compacts where its parent does. The compressor applies the cap on first window resolution, which
-    happens after construction, so setting it here is exactly equivalent to config."""
+    """Pin the child's brief through compaction, then the subagents' own compaction point,
+    ``delegation.compression_threshold_tokens``: it replaces the profile's ``compression`` trigger, earlier
+    or later. Unset by default: a child compacts where its profile does."""
     from agent.context_compressor import ContextCompressor
 
     cc = getattr(child, "context_compressor", None)
     if not isinstance(cc, ContextCompressor):
         return
     cc.pin_task_turn = True  # the brief (goal, context, output contract) is the first user turn
-    cap = _child_compression_cap_tokens((delegation_cfg or {}).get("compression_threshold_tokens"))
-    if cap is None:
-        return
-    existing = cc.threshold_tokens_cap
-    cc.threshold_tokens_cap = min(cap, existing) if isinstance(existing, int) and existing > 0 else cap
-    if cc._threshold_tokens is not None:  # already resolved: re-clamp now
-        cc._apply_threshold_tokens_cap()
+    pin_compaction_point(child, _child_compression_cap_tokens((delegation_cfg or {}).get("compression_threshold_tokens")))
 
 
 def _build_child_agent(

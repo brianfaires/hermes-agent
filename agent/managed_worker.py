@@ -511,6 +511,8 @@ def execute(frame, channel, controls_in=None):
     from approval.context import set_current_session_key
     set_current_session_key(frame['route'])
     os.environ['HERMES_GATEWAY_SESSION'] = '1'
+    from agent.conversation_compression_feasibility import pin_compaction_point
+    from agent.session_type_overrides import session_type_compaction_point
     from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
     construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
     if controls is None:
@@ -542,6 +544,7 @@ def execute(frame, channel, controls_in=None):
             controls.agent = agent
             # A fallback-model takeover keeps the session's own effort (card pin, session-type row).
             agent.reasoning_config_resolver = policy.reasoning_config_for
+            pin_compaction_point(agent, session_type_compaction_point(policy.config(), policy.source))
             interval = activity_frame_interval(frame)
             if interval is not None:
                 from agent.memory_provider import spawn_context_thread

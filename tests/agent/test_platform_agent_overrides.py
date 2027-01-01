@@ -8,7 +8,7 @@ import copy
 
 import pytest
 
-from agent.session_type_overrides import apply_session_type_overrides, override_problems
+from agent.session_type_overrides import apply_session_type_overrides, override_problems, session_type_compaction_point
 from hermes_cli.config_defaults import DEFAULT_CONFIG
 
 BASE = {"agent": {"service_tier": "fast", "reasoning_effort": "high", "max_turns": 40},
@@ -104,3 +104,20 @@ def test_override_problems_is_quiet_for_the_shipped_defaults_and_absent_block():
     assert override_problems({}) == []
     assert override_problems({"platform_agent_overrides": {"kanban": {"service_tier": "fast", "reasoning_effort": "none"},
                                                            "cron": {"service_tier": "", "reasoning_effort": "xhigh"}}}) == []
+
+
+def test_each_type_has_its_own_compaction_point_and_it_never_reaches_the_agent_section():
+    config = {**BASE, "compression": {"threshold_tokens": 500_000}, "platform_agent_overrides": {
+        "kanban": {"compression_threshold_tokens": 200_000}, "cli": {"compression_threshold_tokens": 100_000}}}
+    assert session_type_compaction_point(config, "kanban") == 200_000
+    assert session_type_compaction_point(config, "cron") is None
+    assert session_type_compaction_point(config, "cli") is None
+    assert "compression_threshold_tokens" not in _agent(config, "kanban")
+    assert override_problems({"platform_agent_overrides": {"kanban": {"compression_threshold_tokens": 200_000}}}) == []
+
+
+@pytest.mark.parametrize("raw", [True, 0, 300, -1, "200k", float("inf"), [200_000]])
+def test_an_invalid_compaction_point_is_ignored_and_reported(raw):
+    config = {"platform_agent_overrides": {"cron": {"compression_threshold_tokens": raw}}}
+    assert session_type_compaction_point(config, "cron") is None
+    assert len(override_problems(config)) == 1

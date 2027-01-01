@@ -1297,9 +1297,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # {"extra_body": {"provider": {"sort": "throughput"}}}. Explicit values win OVER
         # runtime/parent overrides (extra_body deep-merged 1 level).
         "request_overrides": {},
-        # compression_threshold_tokens: optional absolute cap on a subagent's compaction TRIGGER
-        # (not the request payload), applied as the lower of this and the child's ratio threshold.
-        # 0 (default) = no subagent-specific cap; children compact where the parent does — the lower
+        # compression_threshold_tokens: the prompt size subagents compact at, in place of the profile's
+        # compression.threshold / threshold_tokens (earlier or later; held to 85% of the window).
+        # 0 (default) = subagents compact where the profile does: the lower
         # of 0.50 x window and the global compression.threshold_tokens cap. A replay of a 1,393-agent
         # run showed 200K-400K caps within 5% of each other in cost once cache prefixes are intact,
         # and every compaction is a chance to lose detail, so the default stays off. A token count >= 16000 enables it;
@@ -1707,9 +1707,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # are given.
     "platform_hints": {},
     # Per-session-type agent settings for automated sessions, keyed by session type (cron, kanban).
-    # Each row may set only service_tier and reasoning_effort; they replace agent.service_tier /
-    # agent.reasoning_effort for that type (a cron job's own reasoning_effort and a per-model
-    # agent.reasoning_overrides entry still win). Interactive chat always uses agent.*. Shipped rows
+    # Each row may set only service_tier, reasoning_effort and compression_threshold_tokens. The first
+    # two replace agent.service_tier / agent.reasoning_effort for that type (a cron job's own
+    # reasoning_effort and a per-model agent.reasoning_overrides entry still win); the last is the
+    # prompt size that type compacts at, in place of compression.threshold / threshold_tokens (>= 16000).
+    # Interactive chat always uses agent.* and compression.*. Shipped rows
     # keep cron fires and Kanban workers at normal speed when chat runs fast; set e.g.
     # kanban: {service_tier: fast} to opt a type back in.
     "platform_agent_overrides": {"cron": {"service_tier": "normal"}, "kanban": {"service_tier": "normal"}},

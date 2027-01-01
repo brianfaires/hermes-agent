@@ -2385,19 +2385,20 @@ Differences from `agent.service_tier`: the tier is always on for that provider (
 
 ### Cron and Kanban workers (`platform_agent_overrides`)
 
-Automated sessions can run with their own fast mode and reasoning effort. Each row of `platform_agent_overrides` is keyed by a session type and replaces `agent.service_tier` and/or `agent.reasoning_effort` for that type:
+Automated sessions can run with their own fast mode, reasoning effort and compaction point. Each row of `platform_agent_overrides` is keyed by a session type and replaces `agent.service_tier`, `agent.reasoning_effort` and/or the profile's compaction point for that type:
 
 ```yaml
 platform_agent_overrides:
   cron:   {service_tier: normal}                          # shipped default
-  kanban: {service_tier: normal, reasoning_effort: medium} # shipped default is service_tier: normal only
+  kanban: {service_tier: normal, reasoning_effort: medium, compression_threshold_tokens: 200000} # shipped default is service_tier: normal only
 ```
 
 - **Session types:** `cron` (scheduled job runs) and `kanban` (Kanban workers). Interactive chat (CLI, TUI, Desktop, ACP and every messaging platform) always uses `agent.*` directly.
-- **Keys:** only `service_tier` and `reasoning_effort`, with the same values `agent.service_tier` and `agent.reasoning_effort` accept. A row overrides only the keys it sets; the rest come from `agent.*`.
+- **Keys:** only `service_tier` and `reasoning_effort`, with the same values `agent.service_tier` and `agent.reasoning_effort` accept, and `compression_threshold_tokens`. A row overrides only the keys it sets; the rest come from the profile.
+- **Compaction point:** `compression_threshold_tokens` is the prompt size, in tokens (at least 16000), at which that type's sessions compact, in place of [`compression.threshold` and `compression.threshold_tokens`](#context-compression): earlier or later than the profile does, held to 85% of the model's context window and to the summary model's window. It applies to runs that start after the edit. Subagents have their own, [`delegation.compression_threshold_tokens`](#delegation), also when a cron job or Kanban worker spawned them; one messaging channel has [`channel_overrides`](./messaging/index.md).
 - **Defaults:** `cron` and `kanban` both ship with `service_tier: normal`, so turning fast mode on for chat does not make automated sessions pay for it. **Kanban workers no longer inherit a profile's fast mode**: set `platform_agent_overrides.kanban.service_tier: fast` to opt them in (likewise `cron`). Your row is layered over the shipped one per key, so `kanban: {reasoning_effort: low}` keeps the `normal` speed default.
 - **Precedence:** an explicit pick still wins (a cron job's own `reasoning_effort`, a Kanban card's reasoning effort, a session `/fast` or `/reasoning`), and a matching `agent.reasoning_overrides` entry still beats the row's `reasoning_effort`.
-- **Validation:** an unsupported session type, any other key, a row that is not a mapping, or a value that does not parse is ignored at runtime (that key falls back to the shipped row's value, else to `agent.<key>`) and reported as a warning by `hermes config check` and `hermes doctor`.
+- **Validation:** an unsupported session type, any other key, a row that is not a mapping, or a value that does not parse is ignored at runtime (that key falls back to the shipped row's value, else to the profile's setting) and reported as a warning by `hermes config check` and `hermes doctor`.
 
 ## Tool-Use Enforcement
 
@@ -3478,7 +3479,7 @@ delegation:
   # base_url: "http://localhost:1234/v1"    # Direct OpenAI-compatible endpoint (takes precedence over provider)
   # api_key: "local-key"                    # API key for base_url (omitted = the parent agent's key on the parent's own origin, else the key resolved for that URL)
   # api_mode: ""                            # Wire protocol for base_url: "chat_completions", "codex_responses", or "anthropic_messages". Empty = auto-detect from URL (e.g. /anthropic suffix → anthropic_messages). Set explicitly for non-standard endpoints the heuristic can't detect.
-  compression_threshold_tokens: 0          # Optional absolute cap on a subagent's compaction trigger (>= 16000); 0 = off, children use the ratio threshold
+  compression_threshold_tokens: 0          # Prompt size (tokens, >= 16000) subagents compact at, in place of compression.threshold / threshold_tokens; 0 = the profile's own point
   # request_overrides:                      # Per-child request settings sent on every subagent API call (all resolution branches).
   #   extra_body:                           # Merged into the request's extra_body — e.g. OpenRouter routing hints:
   #     provider:

@@ -1,10 +1,10 @@
-"""``platform_agent_overrides``: the ``agent.*`` keys an automated session type runs with.
+"""``platform_agent_overrides``: the ``agent.*`` keys and compaction point an automated session type runs with.
 
 A cron fire or a Kanban worker runs on its profile's ``agent`` section with its row's allowlisted
 keys laid over it, so a profile can run chat fast while its automated sessions stay at normal speed
 (the shipped rows). Interactive chat never reads a row. Every construction path overlays through
-:func:`apply_session_type_overrides`; ``hermes config check`` reports what it ignores
-(:func:`override_problems`).
+:func:`apply_session_type_overrides` and pins :func:`session_type_compaction_point`;
+``hermes config check`` reports what it ignores (:func:`override_problems`).
 """
 
 from __future__ import annotations
@@ -14,18 +14,21 @@ from typing import Any
 
 from agent.fast_mode import NORMAL_TIER_WORDS, SERVICE_TIER_WORDS
 from hermes_cli.config_defaults import DEFAULT_CONFIG
-from hermes_constants import parse_reasoning_effort
+from hermes_constants import parse_compaction_point, parse_reasoning_effort
 
 SESSION_TYPES = frozenset({"cron", "kanban"})
+# The one row key that is not an ``agent.<key>``: it replaces the profile's ``compression`` trigger.
+_COMPACTION_POINT = "compression_threshold_tokens"
 # Allowlisted key -> whether a value parses (the parsers every other surface uses for agent.<key>).
 _VALID = {
     "service_tier": lambda value: str(value or "").strip().lower() in NORMAL_TIER_WORDS | SERVICE_TIER_WORDS.keys(),
     "reasoning_effort": lambda value: parse_reasoning_effort(value) is not None,
+    _COMPACTION_POINT: lambda value: parse_compaction_point(value) is not None,
 }
 
 
 def session_type_row(config: Any, session_type: Any) -> dict[str, Any]:
-    """The ``agent.*`` values *session_type* runs with: its shipped row, then each valid key of the
+    """The values *session_type* runs with: its shipped row, then each valid key of the
     user's row over it. Empty for any type but cron and Kanban."""
     if session_type not in SESSION_TYPES:
         return {}
@@ -43,11 +46,17 @@ def apply_session_type_overrides(config: Any, session_type: Any, *, keep: Iterab
     the row must not replace. Resolution then runs unchanged on the result, so a per-model
     ``agent.reasoning_overrides`` entry still beats the row's ``reasoning_effort``."""
     base, keep = (config if isinstance(config, dict) else {}), set(keep)
+    keep.add(_COMPACTION_POINT)
     row = {key: value for key, value in session_type_row(base, session_type).items() if key not in keep}
     if not row:
         return dict(base)
     agent = base.get("agent")
     return {**base, "agent": {**(agent if isinstance(agent, dict) else {}), **row}}
+
+
+def session_type_compaction_point(config: Any, session_type: Any) -> int | None:
+    """The prompt size (tokens) *session_type*'s sessions compact at; None = the profile's ``compression`` trigger."""
+    return parse_compaction_point(session_type_row(config, session_type).get(_COMPACTION_POINT))
 
 
 def override_problems(config: dict[str, Any]) -> list[str]:

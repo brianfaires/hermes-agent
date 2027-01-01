@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.context_compressor import ContextCompressor
 from tests.gateway.test_managed_turn_contract import assignment
 
 ROUTING = {'only': ['Anthropic'], 'ignore': ['DeepInfra'], 'order': ['Anthropic'], 'sort': 'price',
@@ -35,6 +36,8 @@ def _built_agent_kwargs(tmp_path, monkeypatch, *, source='cli', request=None, **
             built.update(kwargs, _agent=self)
             self.model, self.reasoning_config = kwargs['model'], kwargs['reasoning_config']
             self.session_prompt_tokens = self.session_completion_tokens = 0
+            self.context_compressor = ContextCompressor(model='gpt-5.5', threshold_tokens_cap=500_000,
+                                                        config_context_length=1_000_000, quiet_mode=True)
         def run_conversation(self, text, **kwargs):
             return {'final_response': 'ok', 'completed': True}
 
@@ -165,3 +168,10 @@ def test_a_failing_resolver_keeps_the_current_effort(monkeypatch):
     agent = SimpleNamespace(model='gpt-5.5', reasoning_config={'enabled': True, 'effort': 'low'},
                             reasoning_config_resolver=broken)
     assert _take_over(agent, 'claude-sonnet-5', monkeypatch, {}) == {'enabled': True, 'effort': 'low'}
+
+
+@pytest.mark.parametrize('source, point', [('kanban', 200_000), ('cli', 500_000)])
+def test_only_a_kanban_worker_compacts_at_the_kanban_rows_point(tmp_path, monkeypatch, source, point):
+    built = _built_agent_kwargs(tmp_path, monkeypatch, source=source,
+                                platform_agent_overrides={'kanban': {'compression_threshold_tokens': 200_000}})
+    assert built['_agent'].context_compressor.threshold_tokens == point

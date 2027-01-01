@@ -2310,7 +2310,8 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 
 def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None):
     from agent.fast_mode import tier_agent_kwargs
-    from agent.session_type_overrides import apply_session_type_overrides
+    from agent.conversation_compression_feasibility import pin_compaction_point
+    from agent.session_type_overrides import apply_session_type_overrides, session_type_compaction_point
     from gateway.session_worker_construct import provider_routing_kwargs
     runtime = setup.runtime
     agent = AIAgent(
@@ -2349,6 +2350,7 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
     # then per-model, then the platform_agent_overrides.cron row), not the profile's bare config.
     cfg = _cfg if isinstance(_cfg, dict) else {}
     agent.reasoning_config_resolver = lambda model: _resolve_job_reasoning_config(job, cfg, str(model or ""))
+    pin_compaction_point(agent, session_type_compaction_point(cfg, "cron"))
     return agent
 
 
