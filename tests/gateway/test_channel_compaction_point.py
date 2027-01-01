@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.context_compressor import ContextCompressor
+from agent.conversation_compression import _lower_threshold_to_aux_context
 from agent.conversation_compression_feasibility import pin_compaction_point
 from gateway.config import ChannelOverride, GatewayConfig, Platform
 from gateway.run_turn_runner import TurnRunner
@@ -90,6 +91,18 @@ def test_the_point_survives_a_model_switch_and_stays_inside_the_window():
     assert compressor.threshold_tokens == 170_000  # 85% of the window: a later point could never fire
     compressor.pin_trigger_tokens(None)
     assert compressor.threshold_tokens == _compressor(200_000).threshold_tokens
+
+
+def test_removing_the_point_restores_the_profiles_after_a_small_summariser_clamped_it():
+    agent = _agent()
+    agent.provider, agent._emit_warning = "custom", lambda *_: None
+    compressor = agent.context_compressor = ContextCompressor(
+        model="some/model", threshold_percent=0.20, config_context_length=1_000_000, quiet_mode=True)
+    pin_compaction_point(agent, 600_000)
+    _lower_threshold_to_aux_context(agent, aux_model="aux", aux_context=400_000, aux_provider="custom", aux_base_url="")
+    assert compressor.threshold_tokens == 400_000
+    pin_compaction_point(agent, None)
+    assert compressor.threshold_tokens == 200_000
 
 
 def test_a_moved_point_probes_the_summariser_again_and_an_unchanged_one_does_not():

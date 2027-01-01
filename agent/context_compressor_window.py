@@ -77,22 +77,27 @@ class CompactionWindowMixin:
     pinned_trigger_tokens: int | None = None
 
     def _uncapped_trigger(self, context_length: int, threshold_percent: float) -> int:
-        """The ratio trigger, before any cap. A pinned compaction point may sit above the ratio, up to 85% of
-        the input budget, so a chat can also compact later than its profile does."""
+        """The ratio trigger, before any cap. For a pinned compaction point, 85% of the input budget instead:
+        a chat can then also compact later than its profile does."""
         compressor = cast("ContextCompressor", self)
-        ratio = compressor._compute_threshold_tokens(context_length, threshold_percent, compressor.max_tokens)
         if self.pinned_trigger_tokens is None:
-            return ratio
+            return compressor._compute_threshold_tokens(context_length, threshold_percent, compressor.max_tokens)
         window = compressor._effective_input_window(context_length, compressor.max_tokens)
-        return max(ratio, int(window * compressor._MIN_CTX_TRIGGER_RATIO))
+        return int(window * compressor._MIN_CTX_TRIGGER_RATIO)
 
     def pin_trigger_tokens(self, tokens: int | None) -> bool:
         """Compact at *tokens* instead of the configured ratio and cap (None restores them). True when that
-        changed the setting; the trigger is then re-derived on its next read."""
+        changed the setting: the trigger is then re-derived on its next read, and the caller probes the
+        summariser again (its clamp was measured against the old trigger and overwrote the ratio)."""
+        compressor = cast("ContextCompressor", self)
         if tokens == self.pinned_trigger_tokens:
             return False
         self.pinned_trigger_tokens = tokens
-        self._threshold_tokens = self._tail_token_budget = None
+        compressor._aux_context_ceiling = None
+        if compressor._resolved_context_length is not None:
+            compressor.threshold_percent = compressor._effective_threshold_percent(
+                compressor._resolved_context_length, compressor._base_threshold_percent)
+        compressor._threshold_tokens = compressor._tail_token_budget = None
         return True
 
     def _effective_threshold_cap(self, context_length: int) -> int | None:
