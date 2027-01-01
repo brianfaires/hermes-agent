@@ -338,7 +338,9 @@ The flag is stored as `"pinned": true` on the skill's entry in `~/.hermes/skills
 
 Skills named in any cron job's `skills:` list are protected the same way for **auto-transitions** (the curator never stales/archives them while the reference remains), even when the job is paused or disabled. Prefer an explicit pin when you also want `skill_manage delete` blocked.
 
-Only **agent-created** skills can be pinned — `hermes curator pin` refuses on bundled and hub-installed skills with an explanatory message if you try. Hub-installed skills are never subject to curator mutation. Bundled built-in skills are only touched when you opt in with `curator.prune_builtins: true`, and even then only archived after `archive_after_days` of non-use — never patched, consolidated, or deleted.
+[Locking](#locking-a-skill) a skill pins it too, and `unpin` refuses while it is locked.
+
+Only **agent-created** skills can be pinned on their own — `hermes curator pin` refuses on bundled and hub-installed skills with an explanatory message if you try. Hub-installed skills are never subject to curator mutation. Bundled built-in skills are only touched when you opt in with `curator.prune_builtins: true`, and even then only archived after `archive_after_days` of non-use — never patched, consolidated, or deleted.
 
 A small set of **protected built-ins** can be hardcoded as never-archivable and never-consolidatable, regardless of `curator.prune_builtins`, pin state, or LLM judgment. These back load-bearing UX, so silently archiving one would turn its slash command into an "Unknown command" error with no signal to you. (The set is currently empty — `plan`, its original member, graduated to a built-in `/plan` command with no skill on disk.) Protected built-ins are filtered out of the curator's candidate list entirely, so the consolidation pass never sees them.
 
@@ -346,12 +348,12 @@ If you want a stronger guarantee than "no deletion" — freezing a skill's conte
 
 ## Locking a skill
 
-Pinning stops archival. Locking stops **the agent from changing a skill at all**, while the skill stays readable, listed in the skill index, auto-loadable and usable exactly as before.
+Pinning stops archival. Locking pins the skill and also stops **the agent from changing it at all**, while the skill stays readable, listed in the skill index, auto-loadable and usable exactly as before.
 
 ```bash
 hermes curator lock <skill>
 hermes curator unlock <skill>
-hermes curator status          # lists locked skills
+hermes curator status          # lists locked and pinned skills
 ```
 
 In Desktop, open **Capabilities → Skills**, select the skill and use its lock switch.
@@ -364,7 +366,7 @@ Once a skill is locked, every way the agent can write refuses it, in normal turn
   - **One-time approval in a live session.** When you are at the session (CLI, TUI, Desktop or a chat with approval buttons) and only the lock stops the write (`skills.write_approval` off), the staged change is also shown to you right away in the normal approval prompt, with only **Approve once** and **Deny**. Approve applies exactly that change and records it in the skill ledger (`skills/.curator_ledger.jsonl`, `evidence.locked_skill_approval`: pending id, time, surface, session, requester and who answered); the skill stays locked. Deny discards it. No answer leaves it staged for `/skills approve <id>`. The prompt ignores `--yolo`, `approvals.mode: off`, smart approval and session/always grants (a session or always answer counts as once), and every edit asks again. In a chat only the person whose message started the turn, or an admin of that chat, can answer it (with `approvals.approvers_only` on, only an admin); a bot never can. Cron jobs, `-q`, Kanban workers, subagents, API/webhook turns, turns Hermes started by itself and a batch touching two or more locked skills skip the prompt and stage as above.
 - **`write_file` and `patch`** refuse any path inside the skill's directory (`SKILL.md`, `references/`, `scripts/`, …).
 - **`terminal`** refuses commands that write there: redirections and `tee`, `cp`/`mv`/`rm`/`touch`/`mkdir`/`chmod`, `sed -i`/`perl -i`, `git` changes in the skill's tree, archive extraction into it, and inline `python -c`/`bash -c` code naming it, including after a `cd` into the skill. Reading the skill and running its scripts keep working.
-- The curator never archives a locked skill.
+- A locked skill always counts as **pinned**: the curator never archives it, `hermes curator archive` refuses it, `prune` skips it and `unpin` refuses. Unlocking leaves it pinned; run `hermes curator unpin <skill>` if you want that lifted too, which works for any skill a lock pinned.
 - The agent cannot unlock it: `terminal` refuses `hermes curator unlock`, and the lock record (`skills/.usage.json`) is protected the same way while any skill is locked. The `write_file`, `patch` and `terminal` refusals tell the agent to propose the exact change with `skill_manage` instead, so you can approve or deny that one edit.
 
 Your own edits are not gated: editing the files in your editor or in the Desktop skill editor always works. To let the agent change it again, run `hermes curator unlock <skill>` or flip the switch.

@@ -101,6 +101,16 @@ def _print_curator_config(curator) -> None:
         f"{'' if consolidate else ' (prune-only; LLM merge pass opt-in)'}")
 
 
+def _pinned_names(rows: list, locked: list) -> list:
+    """Names of the pinned skills: the pinned curator *rows* plus those the curator never lists, because
+    any skill can be locked, and a locked skill is pinned (external, hub and bundled ones too)."""
+    from tools import skill_usage
+    from tools.skill_lock import _skill_dirs
+    dirs = dict(_skill_dirs({name for name, rec in skill_usage.load_usage().items() if rec.get("pinned")}))
+    names = {skill_usage.read_skill_name(Path(root) / "SKILL.md", fallback=name) for name, root in dirs.items()}
+    return sorted({r["name"] for r in rows if r.get("pinned")} | names | {n for n in locked if n not in dirs})
+
+
 def _cmd_status(args) -> int:
     from agent import curator
     from tools import skill_usage
@@ -109,14 +119,16 @@ def _cmd_status(args) -> int:
         print(f"\nlocked ({len(locked)}): {', '.join(locked)}  "
               f"(the agent cannot change these; `hermes curator unlock <skill>` lifts it)")
     rows = skill_usage.curated_report()
+    pinned = _pinned_names(rows, locked)
     if not rows:
         print("\nno curator-managed skills")
+        if pinned:
+            print(f"\npinned ({len(pinned)}): {', '.join(pinned)}")
         _print_unmanaged_summary()
         return 0
     by_state: dict = {}
     for r in rows:
         by_state.setdefault(r.get("state", "active"), []).append(r)
-    pinned = [r["name"] for r in rows if r.get("pinned")]
     provenance = [r.get("provenance", "agent") for r in rows]
     print(f"\ncurator-managed skills: {len(rows)} total  "
           f"(agent-created={provenance.count('agent')}  bundled={provenance.count('bundled')})")
@@ -213,8 +225,7 @@ _PIN_MESSAGES = {
         "pinned '{skill}' (will bypass auto-transitions)"),
     False: (
         "there's nothing to unpin (curator only tracks agent-created skills)",
-        "could not unpin '{skill}' — the skill is not curation-eligible (protected built-in or "
-        "external), or skills/.usage.json is damaged or not writable.",
+        "could not unpin '{skill}' — skills/.usage.json is damaged or not writable.",
         "unpinned '{skill}' (recorded; this skill is unmanaged — it was never under "
         "auto-transitions to begin with)",
         "unpinned '{skill}'")}
@@ -222,9 +233,16 @@ _PIN_MESSAGES = {
 
 def _set_pin(args, pinned: bool) -> int:
     from tools import skill_usage
+    from tools.skill_lock import is_locked_skill
     not_agent, not_eligible, unmanaged, done = _PIN_MESSAGES[pinned]
     skill = args.skill
-    if not skill_usage.is_agent_created(skill):
+    if not pinned and is_locked_skill(skill):
+        print(f"curator: '{skill}' is locked, and a locked skill stays pinned. To unpin it, run "
+              f"{skill_usage.unpin_command(skill)}.")
+        return 1
+    # Locking pins any skill, so a recorded pin can be lifted from any skill.
+    liftable = not pinned and skill_usage.get_record(skill).get("pinned")
+    if not liftable and not skill_usage.is_agent_created(skill):
         print(f"curator: '{skill}' is bundled or hub-installed — {not_agent}")
         return 1
     if not skill_usage.set_pinned(skill, pinned):
@@ -261,10 +279,12 @@ def _set_lock(args, locked: bool) -> int:
     if locked:
         print(f"curator: locked '{key}'. The agent can no longer change it: skill_manage, write_file, "
               f"patch and terminal refuse, in normal turns and the background passes alike, and the "
-              f"curator won't archive it. It stays readable and auto-loadable, and you can still edit it "
-              f"yourself. Unlock with `hermes curator unlock {key}`.")
+              f"curator won't archive it. It is pinned too, and stays pinned after an unlock. It stays "
+              f"readable and auto-loadable, and you can still edit it yourself. Unlock with `hermes curator unlock {key}`.")
     else:
-        print(f"curator: unlocked '{key}'. The agent may edit it again.")
+        print(f"curator: unlocked '{key}'. The agent may edit it again."
+              + (f" It is still pinned; `hermes curator unpin {key}` lifts that."
+                 if skill_usage.get_record(key).get("pinned") else ""))
     return 0
 
 
@@ -347,12 +367,12 @@ def _cmd_restore(args) -> int:
 
 
 def _cmd_archive(args) -> int:
-    """Manually archive an agent-created skill. Refuses if pinned."""
+    """Manually archive an agent-created skill. Refuses if pinned, which a locked skill always is."""
     from tools import skill_usage
     if skill_usage.get_record(args.skill).get("pinned"):
         print(
             f"curator: '{args.skill}' is pinned — unpin first with "
-            f"`hermes curator unpin {args.skill}`")
+            f"{skill_usage.unpin_command(args.skill)}")
         return 1
     return _as_user(skill_usage.archive_skill, args.skill)
 
@@ -366,7 +386,7 @@ def _idle_days(record: dict) -> Optional[int]:
 
 
 def _cmd_prune(args) -> int:
-    """Bulk-archive curator-managed skills idle for >= N days (pinned exempt, archived skipped)."""
+    """Bulk-archive curator-managed skills idle for >= N days (pinned and locked exempt, archived skipped)."""
     from agent import curator
     from tools import skill_usage
     days = getattr(args, "days", None)
@@ -683,8 +703,8 @@ _SUBCOMMANDS = (
     ("pin", "Pin a skill so the curator never auto-transitions it", _cmd_pin, _SKILL),
     ("unpin", "Unpin a skill", _cmd_unpin, _SKILL),
     ("lock", "Lock a skill so the agent cannot change it (skill_manage, write_file, patch and terminal "
-             "refuse; it stays readable and auto-loadable; your own edits are unaffected)", _cmd_lock, _SKILL),
-    ("unlock", "Lift a content lock", _cmd_unlock, _SKILL),
+             "refuse; it stays readable and auto-loadable; your own edits are unaffected). Also pins it", _cmd_lock, _SKILL),
+    ("unlock", "Lift a content lock (the skill stays pinned)", _cmd_unlock, _SKILL),
     ("list-unmanaged", "List curation-eligible skills with no provenance marker",
      _cmd_list_unmanaged),
     (

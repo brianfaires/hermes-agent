@@ -125,5 +125,5 @@ def request_lock(name: str, profile: Optional[str], find_skill: Callable[[str], 
                 surface.name)
     return json.dumps({"success": True, "locked": True, "name": key, "profile": profile_name,
                        "message": f"Locked skill '{key}' on profile '{profile_name}'. The agent can no "
-                                  "longer change it; only the user can unlock it with "
+                                  "longer change it, and it is pinned too; only the user can unlock it with "
                                   f"`hermes -p {profile_name} curator unlock {key}`."}, ensure_ascii=False)
