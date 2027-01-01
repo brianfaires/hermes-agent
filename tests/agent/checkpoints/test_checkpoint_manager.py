@@ -170,6 +170,40 @@ class TestTakeCheckpoint:
         assert mgr.ensure_checkpoint(str(work_dir), "turn 2") is True
 
 
+class TestStaleIndexLock:
+    """A timed-out ``git add`` was SIGKILLed holding ``indexes/<hash>.lock``; git never removes a
+    lock it did not create, so every later command on that directory's index failed with
+    "Unable to create ... File exists"."""
+
+    @staticmethod
+    def _leave_index_lock() -> Path:
+        (index,) = (_store_path() / "indexes").iterdir()
+        lock = index.with_name(index.name + ".lock")
+        lock.write_bytes(b"")
+        return lock
+
+    def test_snapshot_succeeds_after_a_killed_git_left_its_index_lock(self, mgr, work_dir):
+        assert mgr.ensure_checkpoint(str(work_dir), "first") is True
+        stale_lock = self._leave_index_lock()
+        mgr.new_turn()
+        (work_dir / "main.py").write_text("print('modified')\n")
+
+        assert mgr.ensure_checkpoint(str(work_dir), "after the kill") is True
+        assert not stale_lock.exists()
+        reasons = [c["reason"] for c in mgr.list_checkpoints(str(work_dir))]
+        assert reasons == ["after the kill", "first"]
+
+    def test_diff_sees_the_working_tree_after_a_killed_git_left_its_index_lock(self, mgr, work_dir):
+        assert mgr.ensure_checkpoint(str(work_dir), "first") is True
+        stale_lock = self._leave_index_lock()
+        (work_dir / "main.py").write_text("print('modified')\n")
+
+        result = mgr.diff(str(work_dir), mgr.list_checkpoints(str(work_dir))[0]["hash"])
+        assert result["success"] is True
+        assert "modified" in result["diff"]
+        assert not stale_lock.exists()
+
+
 # =========================================================================
 # CheckpointManager — listing
 # =========================================================================

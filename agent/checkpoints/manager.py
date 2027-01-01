@@ -236,6 +236,21 @@ def _index_path(store: Path, dir_hash: str) -> Path:
     return store / _INDEXES_DIRNAME / dir_hash
 
 
+def _clear_stale_index_lock(index_file: Path) -> None:
+    """Remove the ``<index>.lock`` a killed git left behind. Call only while holding ``store_lock``.
+
+    Git never removes a lock it did not create, so one leftover made every later command on this
+    index fail with "Unable to create ... File exists". Every git that writes a project index runs
+    inside ``store_lock``, so a lock file found while holding it has no living owner.
+    """
+    lock = index_file.with_name(index_file.name + ".lock")
+    try:
+        lock.unlink()
+    except FileNotFoundError:
+        return
+    logger.info("Cleared stale checkpoint index lock %s", lock)
+
+
 def _store_pathspecs(base: Path, working_dir) -> list[str]:
     """Pathspecs naming the checkpoint base and its ``store_lock`` file inside ``working_dir``.
 
@@ -258,9 +273,10 @@ def _stage_all_args(base: Path, working_dir) -> list[str]:
     With HERMES_HOME (or a profile home) as the working directory the store sits inside
     the snapshotted tree: every snapshot then staged the previous one's packfiles and
     index, the store grew by about its own size per checkpoint, and the eventual
-    ``add -A`` timeout left ``indexes/<hash>.lock`` behind. Exclude the base and its
-    ``store_lock`` file by pathspec, which works at any nesting depth without rewriting
-    the store's ``info/exclude``.
+    ``add -A`` timeout killed git with ``indexes/<hash>.lock`` still in place
+    (``_clear_stale_index_lock`` removes that leftover on the next run). Exclude the base
+    and its ``store_lock`` file by pathspec, which works at any nesting depth without
+    rewriting the store's ``info/exclude``.
     """
     return ["add", "-A", *_exclude_store_args(base, working_dir)]
 
@@ -1041,6 +1057,7 @@ class CheckpointManager:
         index_file = _index_path(store, dir_hash)
 
         # Stage the current tree so the name-only diff sees new files too.
+        _clear_stale_index_lock(index_file)
         _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
                  timeout=_GIT_TIMEOUT * 2, index_file=index_file)
         ok, names_out, err = _run_git(
@@ -1225,6 +1242,7 @@ class CheckpointManager:
         index_file = _index_path(store, dir_hash)
 
         # Stage current state into the per-project index to compare.
+        _clear_stale_index_lock(index_file)
         _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
                  timeout=_GIT_TIMEOUT * 2, index_file=index_file)
 
@@ -1617,6 +1635,7 @@ class CheckpointManager:
         dir_hash = _project_hash(working_dir)
         index_file = _index_path(store, dir_hash)
         ref = _ref_name(dir_hash)
+        _clear_stale_index_lock(index_file)
 
         # Seed the per-project index from the last checkpoint, if any, so the
         # diff/commit machinery sees only changes since then.  On first call,
