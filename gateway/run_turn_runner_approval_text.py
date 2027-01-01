@@ -13,20 +13,22 @@ from __future__ import annotations
 from typing import Any
 
 from agent.i18n import t
+from gateway.delete_callout import delete_callout
 
 
 def approval_text_prompt(adapter: Any, chat_id: str, session_key: str, request_id: str | None, command: str,
-                         description: str, prefix: str, **flags: bool) -> str:
+                         description: str, prefix: str, *, deletes: Any = None, **flags: bool) -> str:
     """The plain-text approval prompt for ``adapter``. An adapter that splits long messages gets the
     default layout; one whose send cuts text gets ``_cutting_text_prompt``, and when even that cannot
     show the whole command the request is marked Deny-only like a card that could not."""
     from gateway.platforms.base_exec_approval import send_cannot_prove_whole
     from gateway.run import _format_exec_approval_fallback
     if getattr(adapter, "splits_long_messages", True):
-        text = _format_exec_approval_fallback(command, description, prefix, **flags)
-        if not send_cannot_prove_whole(adapter, chat_id, text):  # a capped split drops the instructions too
-            return text
-    text, deny_only = _cutting_text_prompt(adapter, chat_id, command, description, prefix, **flags)
+        for named in dict.fromkeys([deletes, None]):  # without the callout before giving up on the whole command
+            text = _format_exec_approval_fallback(command, description, prefix, deletes=named, **flags)
+            if not send_cannot_prove_whole(adapter, chat_id, text):  # a capped split drops the instructions too
+                return text
+    text, deny_only = _cutting_text_prompt(adapter, chat_id, command, description, prefix, deletes=deletes, **flags)
     if deny_only:
         from approval.gate import restrict_gateway_approval_text_to_deny
         restrict_gateway_approval_text_to_deny(session_key, request_id)
@@ -35,7 +37,7 @@ def approval_text_prompt(adapter: Any, chat_id: str, session_key: str, request_i
 
 def _cutting_text_prompt(adapter: Any, chat_id: str, command: str, description: str, prefix: str, *,
                          allow_permanent: bool = True, allow_session: bool = True,
-                         smart_denied: bool = False) -> tuple[str, bool]:
+                         smart_denied: bool = False, deletes: Any = None) -> tuple[str, bool]:
     """``(prompt, deny_only)``: instructions and deadline ahead of the command, so a cut can only
     shorten the command; when the whole prompt does not fit, a shortened command and Deny alone.
     LINE has no ``MAX_MESSAGE_LENGTH``, so its 4096 default is used: conservative, never cut."""
@@ -59,6 +61,12 @@ def _cutting_text_prompt(adapter: Any, chat_id: str, command: str, description: 
             choices.append(t("gateway.exec_approval.text_choice_always", prefix=prefix))
     choices.append(t("gateway.exec_approval.text_choice_deny", prefix=prefix))
     full = prompt(choices, "", command, code_fence(command))
+    if deletes is not None:  # in the room the whole command leaves: the callout must not cost the approval
+        room = limit - measure(full)
+        callout = "\n\n" + delete_callout(deletes, measure=measure, limit=(room if room >= 0 else limit // 3) - 2)
+        if room < 0 or measure(callout) <= room:
+            heading += callout
+            full = prompt(choices, "", command, code_fence(command))
     if measure(full) <= limit:
         return full, False
     deny = [t("gateway.exec_approval.text_choice_deny", prefix=prefix)]

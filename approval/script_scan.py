@@ -33,6 +33,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
+from typing import Self
 
 from agent.redact import redact_approval_display
 from approval import context as approval_context
@@ -183,10 +184,11 @@ def _command_env() -> dict[str, str]:
     return env
 
 
-def _logical_lines(text: str) -> Iterator[tuple[str, list[str]]]:
+def _logical_lines(text: str, *, unquoted: bool = False) -> Iterator[tuple[str, list[str]]]:
     """``(line, substitutions)`` per shell line: comments dropped, continued lines joined, newlines in
     quotes kept. *substitutions* holds the commands inside ``"$(...)"`` and backticks, which the
-    tokenizer sees as one word; the line names each by an unset variable, its output being unknown."""
+    tokenizer sees as one word; the line names each by an unset variable, its output being unknown.
+    *unquoted* takes a bare ``$(...)`` the same way, so ``$(pwd)/x`` stays one word."""
     line: list[str] = []
     substitutions: list[str] = []
     quote, index = "", 0
@@ -210,7 +212,7 @@ def _logical_lines(text: str) -> Iterator[tuple[str, list[str]]]:
             quote = ""
         elif char in "'\"" and not quote:
             quote = char
-        elif quote != "'" and (char == "`" or (quote and text.startswith("$(", index))):
+        elif quote != "'" and (char == "`" or ((quote or unquoted) and text.startswith("$(", index))):
             end = text.find("`", index + 1) if char == "`" else _closing_paren(text, index + 2)
             if end != -1:
                 line.append(_placeholder(len(substitutions)))
@@ -273,18 +275,25 @@ class _Walk:
             visible.append(command[end:start])
             end = stop
         visible.append(command[end:])
-        for line, substitutions in _logical_lines("".join(visible)):
+        for line, substitutions in self._lines("".join(visible)):
             self.substitutions = substitutions
             tokens = _tokens(line)
             # A quote misread in `_logical_lines` must not hide the lines after it.
             for words in [tokens] if tokens is not None else map(_tokens, line.split("\n")):
                 if words is None:
+                    self._unread(line)
                     continue
                 body = None
                 if ("<<" in words or "<<-" in words) and heredocs:
                     unit, body = heredocs.pop(0)
                     self._note_written(unit, body)
                 yield from self._line(words, body, depth)
+
+    def _lines(self, text: str) -> Iterator[tuple[str, list[str]]]:
+        return _logical_lines(text)
+
+    def _unread(self, line: str) -> None:
+        """Hook: part of *line* has unbalanced quotes and is not walked."""
 
     def _note_written(self, unit: str, body: str) -> None:
         appends = _APPEND_RE.search(unit) is not None
@@ -295,7 +304,7 @@ class _Walk:
                 before, keeps_old = self.written.get(key, ("", True)) if appends else ("", False)
                 self.written[key] = (before + body + "\n", keeps_old)
 
-    def _child(self) -> _Walk:
+    def _child(self) -> Self:
         """A subshell: it starts from this state, and its ``cd`` and assignments end with it."""
         child = copy.copy(self)
         child.variables = dict(self.variables)
