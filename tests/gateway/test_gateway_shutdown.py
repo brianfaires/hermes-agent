@@ -182,8 +182,8 @@ def test_post_interrupt_grace_only_shortens_unexpected_signal_shutdown(
 
 
 @pytest.mark.asyncio
-async def test_in_chat_restart_notifies_the_initiator_home_not_the_requesting_chat():
-    """The /restart ack answers the requesting chat; the initiator's Telegram home gets the notice."""
+async def test_in_chat_restart_sends_no_shutdown_notice():
+    """The /restart ack answers the requesting chat; nobody else was in a chat, so nobody else hears."""
     runner, adapter = make_restart_runner()
     source = make_restart_source(thread_id="42")
     session_key = build_session_key(source)
@@ -201,10 +201,7 @@ async def test_in_chat_restart_notifies_the_initiator_home_not_the_requesting_ch
 
     await runner._notify_active_sessions_of_shutdown()
 
-    assert len(adapter.sent_calls) == 1
-    chat_id, message, _metadata = adapter.sent_calls[0]
-    assert chat_id == "home-chat"
-    assert "Hermes is restarting" in message
+    assert adapter.sent_calls == []
 
 
 @pytest.mark.asyncio
