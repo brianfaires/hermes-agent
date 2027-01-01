@@ -192,6 +192,7 @@ _MEDIA_KIND_KEYS = {
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, shared_sender_suffix
 from plugins.platforms.telegram.telegram_audio_meta import (
     _coerce_duration_seconds, _probe_video_geometry, _probe_voice_duration_seconds, _video_thumbnail_jpeg, audio_player_fields)
+from plugins.platforms.telegram.telegram_addressing import is_addressed_command
 from plugins.platforms.telegram.telegram_dm_topic_send import dead_topic_may_reroute, dead_topic_retry_kwargs, private_chat, topic_gone
 from plugins.platforms.telegram.telegram_entities import (
     addressing_sources, addressing_text, expand_link_entities, expand_quote_link_entities, rich_message_filter, rich_message_text)
@@ -5911,7 +5912,25 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if not self._gate_or_observe(msg, update, MessageType.TEXT):
             return
         await self._ensure_forum_commands(update.message)
-        self._enqueue_text_event(await self._build_triggered_event(msg, update, MessageType.TEXT))
+        event = await self._build_triggered_event(msg, update, MessageType.TEXT)
+        try:
+            await self._send_held_command_on(event)
+        finally:
+            self._enqueue_text_event(event)
+
+    async def _send_held_command_on(self, event: MessageEvent) -> None:
+        """Dispatch the sender's held ``@bot /cmd`` before their next text ``event`` joins it as arguments.
+        PTB's COMMAND filter takes only a leading command, so an addressed one waits in the text batch."""
+        key = self._text_batch_key(event)
+        held = self._pending_text_batches.get(key)
+        if held is None or len(held.text) >= self._SPLIT_THRESHOLD or not is_addressed_command(held):
+            return
+        if not event.is_command():
+            event.metadata.pop("original_command_text", None)  # stamped as the held command's continuation
+        timer = self._pending_text_batch_tasks.pop(key, None)
+        if timer is not None:
+            timer.cancel()
+        await self._flush_buffered(self._pending_text_batches, self._pending_text_batch_tasks, key, 0, "text")
 
     async def _handle_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming command messages."""

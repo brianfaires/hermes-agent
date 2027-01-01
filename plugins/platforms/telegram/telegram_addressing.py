@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Iterator, Optional
 
+from gateway.platforms.event import MessageEvent
 from plugins.platforms.telegram.telegram_entities import addressing_sources
 
 _SEPARATORS = " \t\n\r,:;"
@@ -102,6 +103,14 @@ def foreign_command_target(message: Any, bot_username: str) -> Optional[str]:
                                     or command.group(1)[e.length:e.length + 1] == "-") for e in entities):
             return command.group(2).lower()
     return None
+
+
+def is_addressed_command(event: MessageEvent) -> bool:
+    """``@bot /cmd ...`` whose slash word Telegram marked as a command (``@bot /** note`` is plain text)."""
+    text = getattr(event.raw_message, "text", None) or ""
+    slash = text.find("/")
+    return slash > 0 and event.get_command() is not None and any(
+        _entity_type(e) == "bot_command" and e.offset == slash for e in event.raw_message.entities or ())
 
 
 def clean_bot_trigger_text(text: Optional[str], bot_username: str) -> Optional[str]:
