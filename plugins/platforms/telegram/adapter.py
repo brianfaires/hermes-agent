@@ -4337,6 +4337,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         query = self._dm_prompt_index.track(query, self._bot)
         data = query.data or ""
         cb = self._callback_ctx(query)
+        # A tap leaves no message of its own; the mark tells chat readers when he last acted here.
+        if query.message is not None:
+            from gateway import rich_sent_store
+            await asyncio.to_thread(rich_sent_store.record_marker, str(query.message.chat_id),
+                                    [query.message.message_id], "tapped", str(int(time.time())))
         # Model picker / generic choice picker (/reasoning, /fast) need a chat id.
         for prefixes, handler, states in (
             (("mp:", "mpg:", "mpv:", "mm:", "mc:", "mb", "mx", "mg:"), self._handle_model_picker_callback, "_model_picker_state"),

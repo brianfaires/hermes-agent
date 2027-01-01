@@ -89,3 +89,34 @@ async def send_album_standalone(bot, extra: dict, chat_id, paths: list[str], *, 
     if result.raw_response:
         result.raw_response["refused"] = [unquote(url[7:]) for url, _ in result.raw_response["refused"]]
     return result
+
+
+async def index_standalone_chunk(chat_id, sent, chunk: str, *, mdv2: bool) -> None:
+    """Index a text message sent out of process, as the adapter does for its own sends: a quote or a
+    reaction on it then reaches the agent with its words, not just its id."""
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+    from plugins.platforms.telegram.telegram_split import quotable_text
+    await TelegramAdapter._record_sent_text(chat_id, sent.message_id, quotable_text(chunk, mdv2=True) if mdv2 else chunk)
+
+
+async def revise_standalone(bot, extra: dict, chat_id, message_id: str, text: str | None) -> dict:
+    """Delete (``text=None``) or edit one message this bot sent. Telegram refuses a delete 48 hours
+    after sending; the refusal comes back as ``error`` so the caller can edit instead. ``previous`` is
+    the indexed text it had; a deleted message keeps its index entry, marked ``deleted``."""
+    import time
+    from gateway import rich_sent_store
+    from telegram.error import TelegramError
+    from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
+    previous = rich_sent_store.lookup(str(chat_id), message_id)
+    if text is None:
+        try:
+            await bot.delete_message(chat_id=normalize_telegram_chat_id(chat_id), message_id=int(message_id))
+        except TelegramError as e:
+            return {"error": f"Telegram delete failed: {e}"}
+        rich_sent_store.record_marker(str(chat_id), [message_id], "deleted", str(int(time.time())))
+    else:
+        result = await _standalone_adapter(bot, extra).edit_message(str(chat_id), message_id, text, finalize=True)
+        if not result.success:
+            return {"error": f"Telegram edit failed: {result.error}"}
+    return {"success": True, "platform": "telegram", "chat_id": str(chat_id), "message_id": message_id,
+            "deleted" if text is None else "edited": True, "previous": previous}

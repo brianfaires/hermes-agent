@@ -10,6 +10,7 @@ import re
 
 logger = logging.getLogger(__name__)
 
+from gateway.config import load_gateway_config
 from gateway.outbound.targets import (
     _HOME_CHANNEL_ENV_OVERRIDES, resolve_send_target, unknown_platform_error,
 )
@@ -240,6 +241,39 @@ def _handle_send(args):
         return json.dumps(result)
     except Exception as e:
         return json.dumps(_error(f"Send failed: {e}"))
+
+
+def revise_sent_message(target: str, message_id: str, text: "str | None") -> str:
+    """``hermes send --edit`` / ``--delete``: change one message the bot already sent (``text=None``
+    deletes it) and note it in the chat's session, so the agent there knows what the chat now shows.
+    Telegram only: no other platform's standalone sender can revise."""
+    platform_name, chat_id, thread_id, err = _resolve_tool_target(target)
+    if err:
+        return tool_error(err)
+    if platform_name != "telegram":
+        return tool_error("--edit and --delete are only supported for Telegram targets.")
+    config = load_gateway_config()
+    platform, pconfig, _entry, err = _resolve_platform_config(platform_name, config)
+    if err:
+        return tool_error(err)
+    if not chat_id:
+        chat_id, thread_id, err = _home_chat_id(config, platform, platform_name)
+        if err:
+            return tool_error(err)
+    if denial := _authorize_relay_target(platform_name, chat_id, thread_id, native_token=getattr(pconfig, "token", None)):
+        return tool_error(denial)
+    sender, err = _plugin_standalone_sender(platform_name)
+    if err:
+        return json.dumps(err)
+    result = run_async(sender(pconfig, chat_id, text, revise_message_id=message_id))
+    if result.get("success"):
+        said = " ".join((result.pop("previous", None) or "").split())
+        said = f' It said: "{said[:200]}{"…" if len(said) > 200 else ""}"' if said else ""
+        result["note"] = "deleted" if text is None else "edited"
+        result["mirrored"] = _mirror_sent_message(
+            platform_name, chat_id, f"[Deleted message {message_id} from this chat.{said}]" if text is None
+            else f'[Edited message {message_id} in this chat. It now says: "{text}"]', thread_id)
+    return json.dumps(result)
 
 
 def _platform_enum(platform_name):
