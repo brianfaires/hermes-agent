@@ -322,6 +322,7 @@
     "plugins/platforms/discord/voice/announcer.py gateway.call_policy.announcements.CallRequests": 1,
     "plugins/platforms/discord/voice/announcer.py gateway.call_policy.task_check_ins.CHECK_IN_QUIET_SECONDS": 1,
     "plugins/platforms/discord/voice/call_speech.py agent.i18n.t": 1,
+    "plugins/platforms/discord/voice/call_speech.py tools.tts_streaming.preload_streaming_provider": 1,
     "plugins/platforms/discord/voice/call_speech.py tools.tts_tool.text_to_speech_tool": 1,
     "plugins/platforms/discord/voice/live_listen.py gateway.call_policy.endpointing.holds_real_word": 1,
     "plugins/platforms/discord/voice/live_listen.py gateway.call_policy.endpointing.only_backchannel": 1,
