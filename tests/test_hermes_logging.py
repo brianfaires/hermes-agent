@@ -1243,6 +1243,25 @@ def test_profile_router_close_is_never_undone_by_a_record_in_flight(hermes_home,
     assert all(handler.stream is None for handler in built), "a handler built after close leaked its fd"
 
 
+def test_closed_profile_router_drops_a_record_without_the_logging_module_lock(hermes_home):
+    """CI run 53149939674 hung: a closed router built and closed a file handler for every later
+    record. The listener held that handler's lock waiting for ``logging._lock``, while a second
+    ``dictConfig`` held ``logging._lock`` in ``logging.shutdown`` waiting for the handler's lock."""
+    (hermes_home / "logs").mkdir(exist_ok=True)
+    existing = RotatingFileHandler(str(hermes_home / "logs" / "agent.log"), encoding="utf-8")
+    router = hermes_logging._ProfileRoutingFileHandler(existing, [])
+    existing.close()
+    router.close()
+    record = logging.LogRecord("closed", logging.ERROR, __file__, 1, "late", None, None)
+    listener = threading.Thread(target=router.handle, args=(record,), daemon=True)
+    with logging._lock:  # dictConfig's configure() holds this across logging.shutdown()
+        listener.start()
+        listener.join(5)
+        blocked = listener.is_alive()
+    listener.join(5)
+    assert not blocked, "a closed router waited on logging._lock (dictConfig deadlock)"
+
+
 def test_router_never_builds_a_child_handler_under_a_lock_logging_shutdown_takes(hermes_home, monkeypatch):
     """CI run 39131422357 hung: the listener thread held the router's handler lock while building a
     child handler (which takes ``logging._lock``), while dictConfig held ``logging._lock`` inside

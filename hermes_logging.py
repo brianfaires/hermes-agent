@@ -734,7 +734,11 @@ class _ProfileRoutingFileHandler(logging.Handler):
         """The open handler for *home*; ``None`` once the router or that home is retired."""
         with self._profile_handlers_lock:
             handler = self._profile_handlers.get(home)
-        if handler is not None:
+            closed = self._router_closed
+        # A closed router must not build a handler only to close it: that close holds the new
+        # handler's lock while it waits for ``logging._lock``, and ``logging.shutdown`` takes the
+        # two in the other order (uvicorn's second ``dictConfig`` in a process hung on it).
+        if handler is not None or closed:
             return handler
         # Built with no router lock held: ``Handler.__init__`` takes ``logging._lock``, and
         # ``logging.shutdown`` (uvicorn's ``dictConfig``) holds that lock while it acquires each
