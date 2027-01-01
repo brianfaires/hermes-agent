@@ -24,9 +24,10 @@ def approval_text_prompt(adapter: Any, chat_id: str, session_key: str, request_i
     from gateway.platforms.base_exec_approval import send_cannot_prove_whole
     from gateway.run import _format_exec_approval_fallback
     if getattr(adapter, "splits_long_messages", True):
-        text = _format_exec_approval_fallback(command, description, prefix, deletes=deletes, **flags)
-        if not send_cannot_prove_whole(adapter, chat_id, text):  # a capped split drops the instructions too
-            return text
+        for named in dict.fromkeys([deletes, None]):  # without the callout before giving up on the whole command
+            text = _format_exec_approval_fallback(command, description, prefix, deletes=named, **flags)
+            if not send_cannot_prove_whole(adapter, chat_id, text):  # a capped split drops the instructions too
+                return text
     text, deny_only = _cutting_text_prompt(adapter, chat_id, command, description, prefix, deletes=deletes, **flags)
     if deny_only:
         from approval.gate import restrict_gateway_approval_text_to_deny
@@ -46,8 +47,6 @@ def _cutting_text_prompt(adapter: Any, chat_id: str, command: str, description: 
     limit = adapter.max_message_length_for_chat(chat_id)
     measure = adapter.message_len_fn_for_chat(chat_id)
     heading = t("gateway.exec_approval.smart_deny_heading") if smart_denied else f"⚠️ **{ea_header_text()}**"
-    if deletes is not None:
-        heading += "\n\n" + delete_callout(deletes, measure=measure, limit=limit // 3)
 
     def prompt(choices: list[str], notice: str, shown: str, fence: str) -> str:
         instructions = (t("gateway.exec_approval.text_choice_joiner").join(choices[:-1])
@@ -62,6 +61,12 @@ def _cutting_text_prompt(adapter: Any, chat_id: str, command: str, description: 
             choices.append(t("gateway.exec_approval.text_choice_always", prefix=prefix))
     choices.append(t("gateway.exec_approval.text_choice_deny", prefix=prefix))
     full = prompt(choices, "", command, code_fence(command))
+    if deletes is not None:  # in the room the whole command leaves: the callout must not cost the approval
+        room = limit - measure(full)
+        callout = "\n\n" + delete_callout(deletes, measure=measure, limit=(room if room >= 0 else limit // 3) - 2)
+        if room < 0 or measure(callout) <= room:
+            heading += callout
+            full = prompt(choices, "", command, code_fence(command))
     if measure(full) <= limit:
         return full, False
     deny = [t("gateway.exec_approval.text_choice_deny", prefix=prefix)]

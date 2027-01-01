@@ -19,6 +19,7 @@ from approval.delete_targets import DeleteSummary, Target
 from gateway.config import PlatformConfig
 from gateway.platforms.base_exec_approval import render_exec_approval
 from gateway.run_turn_runner import TurnRunner
+from gateway.run_turn_runner_approval_text import approval_text_prompt
 from plugins.platforms.discord.adapter import DiscordAdapter
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from tests.gateway.test_discord_exec_approval_content import _capture_channel
@@ -151,3 +152,15 @@ def test_more_deletes_than_fit_are_counted_and_the_card_keeps_to_its_cap(make):
     shown = text.count("• ") - 1
     assert shown > 5 and f"{200 - shown} more" in text
     assert "it will NOT run" in text and "recursive delete" in text
+
+
+@pytest.mark.parametrize("length", range(1000, 2200, 50))
+def test_the_callout_never_costs_the_choice_to_approve(length):
+    """A chat whose ``send`` cuts long text: what could be approved without the callout still can be."""
+    adapter = SimpleNamespace(splits_long_messages=False, max_message_length_for_chat=lambda _chat: 2000,
+                              message_len_fn_for_chat=lambda _chat: len)
+    summary = DeleteSummary(tuple(Target(f"/srv/{'deep/' * 8}{i}", True) for i in range(10)))
+    plain, named = (approval_text_prompt(adapter, "1", KEY, None, "rm -rf " + "x" * length, "recursive delete", "/", deletes=deletes)
+                    for deletes in (None, summary))
+    assert ("/approve" in named) == ("/approve" in plain)
+    assert len(named) <= 2000 and ("Deletes:" in named or len(plain) > 1800)

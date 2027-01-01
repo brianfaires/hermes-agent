@@ -1,6 +1,7 @@
 """What a flagged delete is said to delete (``approval/delete_targets.py``): full paths only when the text settles
 them, everything else as written and unresolved, never a guess and never more than the masked command shows."""
 import os
+import time
 
 import pytest
 
@@ -44,6 +45,11 @@ def _named(command, box, **where):
     ("cd /gone && rm -rf x", ["/gone/x"]),
     ("cd /gone || exit 1\nrm -rf x", ["/gone/x"]),
     ("git rm -r old && git -C /srv/repo rm -r older", ["work/old", "/srv/repo/older"]),
+    ("f() { rm -rf /srv/x; }; f", ["/srv/x"]),
+    ("git clean -fdxe .env; git clean -xfde keep sub; git clean -fdxenode", ["work", "work/sub"]),
+    ("shred -un 3 secret.key", ["work/secret.key"]),
+    ("set -e\ncd sub\nrm -rf x", ["work/sub/x"]),
+    ("SUDO=''; $SUDO rm data.db; function f { rm -rf y; }; f", ["work/data.db", "work/y"]),
 ])
 def test_a_path_the_text_settles_is_given_in_full(box, command, named):
     assert _named(command, box) == named
@@ -70,6 +76,21 @@ def test_a_path_the_text_settles_is_given_in_full(box, command, named):
     ("D=/srv/x; bash -c 'rm -rf $D'", ["?$D"]),  # not exported, so empty there
     ("while read -r f; do rm -rf \"$f\"; done < list", ["?$f"]),
     ("(D=/srv/x); rm -rf $D", ["?$D"]),
+    ("trap 'rm -rf x' EXIT; cd sub", ["?x"]),
+    ("eval \"cd sub\"; rm -rf x", ["?x"]),
+    ("D=/a; eval D=/b; rm -rf $D", ["?$D"]),
+    ("f()\n{\n rm -rf x\n}\ncd sub; f", ["?x"]),
+    ("f() ( rm -rf x ); cd sub; f", ["?x"]),
+    ("HOME=/tmp/h bash -c 'rm -rf ~/x'", ["?~/x"]),
+    ("sudo -u bob sh -c 'rm -rf ~/x'", ["?~/x"]),
+    ("env -C sub sh -c 'rm -rf x'", ["?x"]),
+    ("sudo -i bash -c 'rm -rf x'", ["?x"]),
+    ("ln -s /etc lnk && rm -rf lnk/ssl", ["?lnk/ssl"]),
+    ("git clean -fdx :/", ["?git clean -fdx :/"]),
+    ("find . -name x -exec sh -c 'rm -rf /etc/y' ';'", ["?find . -name x -exec sh -c rm -rf /etc/y ;"]),
+    ("set -e; cd gone || true; rm -rf x", ["?x"]),
+    ("set -e; cd gone && make; rm -rf x", ["?x"]),
+    ("env -Csub rm -rf y", ["?env -Csub rm -rf y"]),
     ("env -C /srv rm -rf y", ["?env -C /srv rm -rf y"]),
     ("git --work-tree /srv --git-dir=/g rm -r y", ["?git --work-tree /srv --git-dir=/g rm -r y"]),
     ("for i in 1 2; do rm -rf \"$HOME\"; HOME=/srv; done", ["?$HOME"]),
@@ -90,6 +111,24 @@ def test_a_path_only_the_run_settles_is_as_written(box, command, named):
     ("python3 - <<'PY'\nimport shutil\nshutil.rmtree(path)\nPY\nrm -rf /srv/x", ["?shutil.rmtree(path)", "/srv/x"]),
     ("rm -rf 'un\"closed", ["?rm -rf 'un\"closed"]),
     ("CMD='rm -rf /srv/x'; run \"$CMD\"", ["?CMD=rm -rf /srv/x"]),
+    ("CMD='rm -rf /srv/x'; rm -rf y; ssh h \"$CMD\"", ["work/y", "?CMD=rm -rf /srv/x"]),
+    ("rm -rf y && docker exec db rm dump.sql", ["work/y", "?docker exec db rm dump.sql"]),
+    ("rm -rf y; su root -c 'rm data'", ["work/y", "?su root -c rm data"]),
+    ("rm -rf y; env -S 'rm data.db'", ["work/y", "?env -S rm data.db"]),
+    ("rm -rf y; python3 -c \"import os; os.remove('a')\"", ["work/y", "?import os; os.remove('a')"]),
+    ("cat <<'EOF' > c.sh\nrm data.db\nEOF\nsh c.sh", ["?rm data.db"]),
+    ("rm -rf y; ssh prod <<'EOF'\nrm dump.sql\nEOF", ["work/y", "?rm dump.sql"]),
+    ("grep -rn 'rm -rf' src; docker exec -i db sh <<'EOF'\nrm dump.sql\nEOF", ["?rm dump.sql"]),
+    ("rm -rf y; python3 -c \"import os; os.system('rm a.db')\"", ["work/y", "?import os; os.system('rm a.db')"]),
+    ("python3 <<'EOF'\nsubprocess.run(['rm', '-f', 'a.db'])\nEOF", ["?subprocess.run(['rm', '-f', 'a.db'])"]),
+    ("rm -rf y; node -e \"require('fs').rmSync('a')\"", ["work/y", "?require('fs').rmSync('a')"]),
+    ("CMD='rm dump.sql'; rm -rf y; ssh h \"$CMD\"", ["work/y", "?CMD=rm dump.sql"]),
+    ("git submodule foreach 'rm -rf x'", ["?git submodule foreach rm -rf x"]),
+    ("git rebase -x 'rm -rf x' main", ["?git rebase -x rm -rf x main"]),
+    ("awk '{system(\"rm -rf \" $1)}' dirs", ["?awk {system(\"rm -rf \" $1)} dirs"]),
+    ("echo 'rm -rf /srv/x' | tee go.sh; bash go.sh", ["?echo rm -rf /srv/x"]),
+    ("cat <<EOF\nnote $(rm -rf /srv/x)\nEOF", ["?note $(rm -rf /srv/x)"]),
+    ("grep 'rm -rf' log; flock l rm data.db  # was rm -rf data", ["?flock l rm data.db"]),
 ])
 def test_a_delete_handed_to_something_else_is_shown_whole(box, command, named):
     assert _named(command, box) == named
@@ -185,6 +224,30 @@ def test_what_the_command_masks_stays_masked(box):
                     f"ssh -o x web 'curl --password plainfakevalue99 h; rm -rf /srv/{key}'"):
         shown = repr(_summary(command, box))
         assert "/srv/" in shown and "plainfakevalue99" not in shown and key not in shown
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf /tmp/a-$MY_TOKEN", "rm -rf \"/tmp/${MY_TOKEN}_x\"", "cd /tmp/d.$MY_TOKEN; rm -rf x"])
+def test_a_masked_value_stays_masked_inside_a_longer_name(box, command):
+    shown = repr(_summary(f"MY_TOKEN=plainfakevalue99; {command}", box))
+    assert "***" in shown and "plainfakevalue99" not in shown
+
+
+def test_a_long_command_is_cut_after_it_is_masked(box):
+    for start in range(200, 330, 10):
+        shown = _summary(f"ssh prod 'rm -rf /srv/{'a' * start}; psql postgres://admin:plainfakevalue99plain@db/prod'", box)
+        assert "plainfake" not in repr(shown) and len(shown.targets[0].text) <= 301
+
+
+@pytest.mark.parametrize("command", [
+    "(" * 40_000 + " rm -rf x", "{ " * 4_000 + "rm -rf x", "(( " * 30_000 + "rm -rf x", "a[" * 40_000 + " rm -rf x",
+    "git " * 20_000 + "rm -rf x", "A=1;" * 20_000 + "for i in 1; do rm -rf x; done", "$(" * 400 + "rm -rf x",
+    "rm -rf x\n" * 2_000,
+], ids=["parens", "braces", "arithmetic", "index", "git", "assignments", "substitutions", "deletes"])
+def test_odd_text_is_read_in_bounded_time(box, command):
+    start = time.process_time()
+    _summary(command, box)
+    assert time.process_time() - start < 15
 
 
 def test_a_name_cannot_draw_another_line_or_hide(box):

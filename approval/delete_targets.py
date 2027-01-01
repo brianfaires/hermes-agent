@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,17 +33,27 @@ _FILE_DELETE_RE = re.compile(
     r"recursive delete|destructive delete|delete in root path|xargs with rm|\bfind (?:-|dynamic)|untracked files",
     re.IGNORECASE)
 _MAYBE_DELETE_RE = re.compile(r"delete/move/wipe", re.IGNORECASE)  # also flags a move
-# Text that could be a delete, in a command this module does not know.
+# Text that could be a delete. The loose form is for a command that may well run what it is given.
+_LOOSE_RE = re.compile(r"(?<![-\w.])(?:rm|rmdir|unlink|shred)\s+\S", re.IGNORECASE)
+_CODE_DELETE_RE = re.compile(
+    r"\bos\.(?:remove|unlink|rmdir|removedirs)\b|\.unlink(?:Sync)?\s*\(|\.rmdir(?:Sync)?\s*\(|\bfs\.(?:promises\.)?rm(?:Sync)?\b"
+    r"|\)\.rm(?:Sync)?\s*\(|\brmSync\b|\bFile\.delete\b|\bFileUtils\.(?:rm|remove)|\bunlink\s*\("
+    r"|(?:system|popen|run|call|output|exec\w*|spawn\w*)\s*\(.{0,200}?[\"'`](?:sudo\s+)?(?:rm|rmdir|unlink|shred)[\s\"'`]",
+    re.IGNORECASE)
 _MENTION_RE = re.compile(
     r"(?<![-\w.])(?:rm|rmdir|unlink|shred|del|erase|rd|ri)(?:\.exe)?\s+[-/\\~$*.\"'`{]|\bremove-item\b|\brmtree\b|\s-delete\b"
-    r"|\bgit\s[^\n;|&]*\bclean\b", re.IGNORECASE)
+    r"|\bgit\s[^\n;|&]{0,300}\bclean\b", re.IGNORECASE)
 _REMOVERS = frozenset({"rm", "rmdir", "unlink", "shred"})
 _SHRED_VALUES = frozenset({"-n", "-s", "--iterations", "--size", "--random-source"})
 # Programs that only search, print or record text.
 _SEARCHERS = frozenset({
     "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "journalctl", "head", "tail", "less", "sort", "uniq",
-    "wc", "cut", "tr", "nl", "column", "jq", "git", "gh", "test", "[", "[[", "sed", "awk", "tac", "fold", "diff"})
+    "wc", "cut", "tr", "nl", "column", "jq", "gh", "test", "[", "[[", "tac", "fold", "diff"})
 _PRINTERS = frozenset({"echo", "printf", "cat", "tee"})
+_FILTERS = _SEARCHERS | {"echo", "printf", "cat", "sed", "awk"}  # may read what another command prints
+# Git commands that only read, or record their text. Others (``submodule foreach``, ``rebase -x``) can run it.
+_GIT_RECORDS = frozenset({
+    "log", "show", "diff", "grep", "blame", "commit", "tag", "notes", "status", "add", "branch", "push", "fetch"})
 # Wrappers that leave the folder and the file system as they are.
 _PLAIN_WRAPPERS = frozenset({
     "sudo", "doas", "env", "nohup", "setsid", "nice", "ionice", "stdbuf", "timeout", "exec", "command", "builtin",
@@ -54,7 +65,7 @@ _RUNS_PRINTED_RE = re.compile(
     r"|<\(|<<<")
 _XARGS_VALUES = frozenset({"-n", "-I", "-P", "-L", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--delimiter"})
 _LINE_OPERATOR_RE = re.compile(r"&&|\|\||\|&|;;|.")
-_MOVING_OPTION_RE = re.compile(r"-C|-D|-i|--login|--chdir(?:=.*)?|-R|--chroot(?:=.*)?")
+_MOVING_OPTION_RE = re.compile(r"-[CDR].*|-i|--login|--chdir(?:=.*)?|--chroot(?:=.*)?")
 _FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 _FIND_SILENT = frozenset({"-delete", "-print", "-print0", "-depth"})
 _FIND_DYNAMIC_RE = re.compile(r"-(?:\{.*(?:delete|exec).*|(?:del|exec).*[*?\[].*)")
@@ -63,7 +74,7 @@ _LOOP_RE = re.compile(r"\b(?:for|while|until|trap|function)\b|\(\s*\)")
 _MOVE_RE = re.compile(r"(?<![\w-])(?:cd|pushd|popd)\b")
 _BOUND_ELSEWHERE_RE = re.compile(
     r"\b(?:read|unset|mapfile|readarray|getopts|let|printf\s+-v)\b([^\n;|&]*)|\b(?:for|select)\s+(\w+)"
-    r"|\b(\w+)(?:\+=|=\(|\[[^\]\n]*\]=)|\$\{(\w+):?=|\(\((.*?)\)\)")
+    r"|\b(\w+)(?:\+=|=\(|\[[^\]\n]{0,200}\]=)|\$\{(\w+):?=|\(\((.*?)(?:\)\)|$)", re.DOTALL)  # to the end when unclosed, so that no text is read twice
 # Quoted text, or an escaped character: what may hold a ``$name`` the shell leaves as it is.
 _QUOTED_RE = re.compile(r"""\\(?P<escaped>\$\{?\w+)|'(?P<single>[^']*)'|"(?P<double>(?:\\.|[^"\\])*)"|\\.""", re.DOTALL)
 _EXPORT_RE = re.compile(r'declare -x (\w+)="(.*)"\n?')
@@ -72,6 +83,8 @@ _MAX_COMMAND = 100_000
 _MAX_LOOP = 200
 _MAX_EXCERPT = 300
 _MAX_LINES = 10
+_MAX_OPEN = 50
+_MAX_SUBSTITUTIONS = 500
 
 
 @dataclass(frozen=True)
@@ -123,7 +136,8 @@ def delete_summary(command: str, description: str) -> DeleteSummary | None:
     if where is None or where.command != command or description.startswith("[machine:"):
         where = _Where(command, None, False)
     try:
-        found = _read(where) if len(command) <= _MAX_COMMAND else DeleteSummary()
+        readable = len(command) <= _MAX_COMMAND and command.count("$(") + command.count("`") <= _MAX_SUBSTITUTIONS
+        found = _read(where) if readable else DeleteSummary()
         found = _masked(found, command)
     except Exception:
         # The request must still reach the person, who can read the command.
@@ -137,12 +151,12 @@ def _read(where: _Where) -> DeleteSummary:
     for _script in walk.scripts(where.command):
         pass
     found = walk.found
-    targets = found.targets or found.in_variables
+    targets = [*found.targets, *(target for name, target in found.in_variables.items() if name not in found.ran)]
     if targets:
         return DeleteSummary(tuple(dict.fromkeys(targets)))
     if found.only_text:
         return DeleteSummary(only_text_of=tuple(dict.fromkeys(found.only_text)))
-    only_comment = not found.mentioned and "<<" not in where.command and _MENTION_RE.search(where.command)
+    only_comment = not found.mentioned and "<<" not in where.command and _mentions(where.command)
     return DeleteSummary(only_text_of=("a comment",) if only_comment else ())
 
 
@@ -167,6 +181,7 @@ def _environment(where: _Where) -> dict[str, str]:
 
 # --- masking ----------------------------------------------------------------------------------
 
+_MIN_SECRET = 4
 _PIECE_RE = re.compile(r"([\s\"'`=:@/;,|&<>(){}\[\]$]+)")
 
 
@@ -174,14 +189,20 @@ def _masked(found: DeleteSummary, command: str) -> DeleteSummary:
     """*found* showing nothing the masked command hides. A credential is often known by what stands before it
     (``--password X``), which a path on its own has lost, so what the command's masking removed goes here too."""
     hidden = set(_PIECE_RE.split(command)) - set(_PIECE_RE.split(redact_sensitive_text(command, force=True)))
+    inside = sorted((piece for piece in hidden if len(piece) >= _MIN_SECRET), key=len, reverse=True)
 
-    def safe(text: str) -> str:
+    def safe(text: str, cut: int | None = None) -> str:
+        for piece in inside:  # also as part of a longer word: `/tmp/run-$TOKEN`
+            text = text.replace(piece, "***")
         text = "".join("***" if piece in hidden else piece for piece in _PIECE_RE.split(text))
         text = redact_approval_display(text, force=True)
-        return reveal_hidden(text).replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+        text = reveal_hidden(text).replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+        # Cut last: a cut can take away the `@host` that gives a password away.
+        return text if cut is None or len(text) <= cut else text[:cut] + "…"
 
     return replace(found, targets=tuple(
-        replace(target, text=safe(target.text), detail=safe(target.detail)) for target in found.targets))
+        replace(target, text=safe(target.text, None if target.resolved else _MAX_EXCERPT), detail=safe(target.detail))
+        for target in found.targets))
 
 
 # --- reading the command ----------------------------------------------------------------------
@@ -191,7 +212,8 @@ class _Found:
 
     def __init__(self) -> None:
         self.targets: list[Target] = []
-        self.in_variables: list[Target] = []  # assigned, not seen to run
+        self.in_variables: dict[str, Target] = {}  # a delete kept in a variable
+        self.ran: set[str] = set()  # the variables run as commands, so read already
         self.only_text: list[str] = []
         self.mentioned = False  # outside comments
 
@@ -296,7 +318,13 @@ class _Deletes(_Walk):
         self._pending: Iterator[_Place] = iter(())
         self._saves_output = False
         self._read_code = False  # the command at hand holds code that was read
+        self._wrappers: list[str] = []  # what runs the command at hand: `sudo`, `HOME=/x`
+        self._defines = False  # the last command was `name()`
+        # An `eval` can set anything; a new link changes where a path leads.
+        self._unsettled = re.search(r"(?<![\w-])eval\b", text) is not None
+        self._links = re.search(r"(?<![\w-])(?:ln|mount)\s", text) is not None
         self._captured = False  # inside ``$(...)``: what is printed may run
+        self._expands_heredocs = re.search(r"<<-?\s*\w", text) is not None
         self._runs_printed = _RUNS_PRINTED_RE.search(text) is not None
         self._stops_on_error = re.search(r"\bset\s+-\w*e", text) is not None
         self._moves = _MOVE_RE.search(text) is not None
@@ -305,9 +333,9 @@ class _Deletes(_Walk):
         self._unknown = {name for match in _BOUND_ELSEWHERE_RE.finditer(text)
                          for group in match.groups() if group for name in re.findall(r"[A-Za-z_]\w*", group)}
         self._literal = _literal_names(text)
-        self._assigned = [match[1] for match in re.finditer(r"(?<![\w$])([A-Za-z_]\w*)=", text)]
+        self._assigned = Counter(match[1] for match in re.finditer(r"(?<![\w$])([A-Za-z_]\w*)=", text))
         if _LOOP_RE.search(text):  # a later assignment can come first at run time
-            self._unknown |= {name for name in self._assigned if self._assigned.count(name) > 1 or name in self.variables}
+            self._unknown |= {name for name, times in self._assigned.items() if times > 1 or name in self.variables}
 
     def _child(self) -> Self:
         child = super()._child()
@@ -324,7 +352,11 @@ class _Deletes(_Walk):
             return
         child = self._child()
         child._captured = self._captured
-        if exported_only:
+        if self._wrappers:  # another user's or a changed environment
+            child.variables, child._texts = {}, {}
+            if self._moved_by(self._wrappers):
+                child.cwd, child._cwd_text = None, ""
+        elif exported_only:
             child.variables = {name: value for name, value in self.variables.items() if name not in self._texts}
             child._texts = {}
         yield from child.scripts(text, depth + 1)
@@ -333,7 +365,8 @@ class _Deletes(_Walk):
 
     def _lines(self, text: str) -> Iterator[tuple[str, list[str]]]:
         for line, substitutions in _logical_lines(text, unquoted=True):
-            self.found.mentioned = self.found.mentioned or any(map(_mentions, [line, *substitutions]))
+            self.found.mentioned = self.found.mentioned or any(
+                _mentions(part) or _LOOSE_RE.search(part) for part in [line, *substitutions])
             yield line, substitutions
 
     def _unread(self, line: str) -> None:
@@ -360,6 +393,8 @@ class _Deletes(_Walk):
         return here[:-1] if certain else here
 
     def _enter(self, kind: str) -> None:
+        if len(self._open) >= _MAX_OPEN:
+            raise ValueError("nested too deeply to read")
         self._open = (*self._open, _Block(kind, self._chain, object(), self._cwd_scope))
 
     def _leave(self) -> None:
@@ -374,11 +409,13 @@ class _Deletes(_Walk):
     def _saw(self, segment: list[str]) -> None:
         self._place = next(self._pending, _Place("", "", "", ()))
         before = self._place.before
+        function = self._defines or "()" in before
+        self._defines = "()" in self._place.after
         for operator in _LINE_OPERATOR_RE.findall(before.replace("()", "")) or [";"]:
             if operator == "(":
-                self._enter("(")
+                self._enter("function (" if function else "(")
             elif operator == ")":
-                if self._open and self._open[-1].kind == "(":
+                if self._open and self._open[-1].kind in ("(", "function ("):
                     self._cwd_scope = self._open[-1].cwd_scope
                     self._leave()
                 continue
@@ -394,12 +431,14 @@ class _Deletes(_Walk):
             elif word in ("else", "elif"):
                 self._branch()
             elif word in ("if", "while", "until", "{", "for", "select", "case", "function"):
-                is_function = word == "function" or (word == "{" and "()" in before)
-                self._enter("function" if is_function else word)
+                self._enter("function" if word == "function" or (word == "{" and function) else word)
                 if word in ("for", "select") and words[2:3] == ["in"]:
                     self._loops[words[1]] = words[3:], self._open[-1].branch
-                if word in ("for", "select", "case", "function"):
+                if word in ("for", "select", "case"):
                     break
+                if word == "function":  # function NAME {
+                    self._defines = "{" not in words
+                    words = words[words.index("{"):] if "{" in words else words[:1]
             elif word not in _SHELL_KEYWORDS:
                 break
             words = words[1:]
@@ -412,27 +451,38 @@ class _Deletes(_Walk):
 
     def _segment(self, words: list[str], stdin: str | None, piped: list[str] | None,
                  body: str | None, depth: int) -> Iterator[Script]:
+        if words[0] == "function":
+            words = words[words.index("{") + 1:] if "{" in words else []
+            if not words:
+                return
         before_it = self._known_cwd()
         self._read_code = False
+        index = _executed_command_index(words)
+        self._wrappers = words[:index or 0]
         assigned = words[1:] if words[0] in _DECLARATIONS else words
         pairs = [_ASSIGNMENT_RE.fullmatch(word) for word in assigned]
         texts = {match[1]: self._settled_text(match[2]) for match in pairs if match}
         for script in super()._segment(words, stdin, piped, body, depth):
-            self._code(script.text or "")
+            self._code(script.text or "", is_shell=script.path is not None and script.path.suffix in ("", ".sh", ".bash", ".zsh"))
         if pairs and all(pairs):
             self._assign({match[1]: match[2] for match in pairs if match}, texts)
         else:
-            index = _executed_command_index(words)
             if index is not None:
                 words = [*words[:index], *self._spelled_out(words[index:])]
-                index = _executed_command_index(words) or index
+                index = _executed_command_index(words)
+            if index is not None:
                 self._ran(words[:index], words[index:], piped, body, before_it, depth)
+            elif _LOOSE_RE.search(" ".join(words)):  # `env -S 'rm x'`
+                self._doubt(" ".join(words))
         yield from ()
 
     def _spelled_out(self, words: list[str]) -> list[str]:
         """*words* with a program named by a variable (``$RM -rf x``) filled in."""
         value = self._expand(words[0]) if "$" in words[0] else None
-        return [*value.split(), *words[1:]] if value and value.split() else words
+        if value is None:
+            return words
+        self.found.ran.update(match[1] or match[2] for match in _VARIABLE_RE.finditer(words[0]))
+        return [*value.split(), *words[1:]]
 
     def _assign(self, values: dict[str, str], texts: dict[str, str]) -> None:
         for name, value in values.items():
@@ -445,8 +495,8 @@ class _Deletes(_Walk):
                     self.variables.pop(name, None)
                 else:
                     self.variables[name] = home
-            if _mentions(value + " /x"):
-                self.found.in_variables.append(self._doubtful(f"{name}={value}"))
+            if _mentions(value + " /x") or _LOOSE_RE.match(value):
+                self.found.in_variables[name] = self._doubtful(f"{name}={value}")
 
     def _ran(self, wrappers: list[str], words: list[str], piped: list[str] | None, body: str | None,
              cwd: str | None, depth: int) -> None:
@@ -455,8 +505,12 @@ class _Deletes(_Walk):
             self._moved(args)
         elif name in ("eval", "trap"):
             text = " ".join(args) if name == "eval" else "".join(_operands(args)[:1])
+            if name == "trap":  # runs later, like a function
+                self._enter("function")
             for _script in self._shell(text, depth):
                 pass
+            if name == "trap":
+                self._leave()
         elif name in _REMOVERS or name in ("find", "xargs") or (name == "git" and self._git_deletes(args)):
             before = len(self.found.targets)
             if self._moved_by(wrappers) or (name == "git" and self._elsewhere(wrappers, args)):
@@ -468,28 +522,38 @@ class _Deletes(_Walk):
             elif name == "git":
                 self._git(args, cwd)
             elif not {"--help", "--version"} & set(args):
+                if name == "shred":
+                    args = ["-n" if re.fullmatch(r"-[a-zA-Z]*[ns]", word) else word for word in args]
                 self._add(_operands(args, _SHRED_VALUES if name == "shred" else frozenset()), cwd)
             if len(self.found.targets) == before and _mentions(" ".join(words)) and name in ("find", "xargs"):
                 self.found.only_text.append(name)
         elif name == "hermes" and args[:1] in (["kanban"], ["send"]) and _mentions(" ".join(args)):
             self.found.only_text.append(f"hermes {args[0]}")
+        elif name == "git" and self._git_parts(args)[1][:1] and self._git_parts(args)[1][0] in _GIT_RECORDS:
+            if _mentions(" ".join(args)) or _mentions(body or ""):
+                self.found.only_text.append(name)
         else:
             self._other(name, " ".join([*wrappers, *words]), body or "")
 
     def _other(self, name: str, text: str, body: str) -> None:
         """A command that deletes nothing itself, though what it holds may run."""
-        if not _mentions(text) and not _mentions(body):
+        is_text = name in _SEARCHERS | _PRINTERS
+        said = _mentions(text) or (not is_text and _LOOSE_RE.search(text) is not None)
+        held = [line for line in body.split("\n") if _mentions(line) or (not is_text and _LOOSE_RE.search(line))]
+        if self._read_code or not (said or held):  # its inline code or shell text was read
             return
-        if self._read_code:  # its inline code or shell text was read
-            return
-        may_run = self._captured or self._runs_printed or (self._saves_output and _mentions(text))
-        inert = name in _SEARCHERS or (name in _PRINTERS and not may_run)
-        if inert and all(reader in _SEARCHERS | _PRINTERS for reader in self._place.readers):
+        may_run = (self._captured or self._runs_printed or (self._saves_output and said)
+                   or (self._expands_heredocs and re.search(r"\$\(|`", body) is not None))
+        inert = (name in _SEARCHERS or (name in _PRINTERS and not may_run)
+                 or (name == "sed" and re.search(r" -n\b", text) is not None)
+                 or (name == "awk" and not re.search(r"system|\||getline", text)))
+        readers = _FILTERS | {"tee", "git"} if name in _SEARCHERS else _FILTERS
+        if inert and all(reader in readers for reader in self._place.readers):
             self.found.only_text.append(name)
-        elif _mentions(text):
+        elif said:
             self._doubt(text)
         else:
-            for line in [line for line in body.split("\n") if _mentions(line)][:_MAX_LINES]:
+            for line in held[:_MAX_LINES]:
                 self._doubt(line)
 
     def _moved_by(self, wrappers: list[str]) -> bool:
@@ -502,7 +566,8 @@ class _Deletes(_Walk):
         """A ``cd`` counts from here on only if it cannot fail, or if a failure ends the command."""
         place = self._place
         self.cwd = self.cwd and os.path.normpath(self.cwd)  # the shell drops `link/..` without following the link
-        stays = bool(self.local and self.cwd and os.path.isdir(self.cwd)) or self._stops_on_error \
+        stays = bool(self.local and self.cwd and os.path.isdir(self.cwd)) \
+            or (self._stops_on_error and place.after not in ("&&", "||")) \
             or (place.after == "||" and place.follower in ("exit", "return"))
         self._cwd_scope = self._scope(certain=stays and not place.before.endswith("&&"))
         self._cwd_text = self.cwd or self._settled_text("".join(_operands(args)[:1]))
@@ -537,6 +602,9 @@ class _Deletes(_Walk):
 
     def _git(self, args: list[str], cwd: str | None) -> None:
         folder, (command, *rest) = self._git_parts(args)
+        if command == "clean":  # `-fdxe keep`, `-fdxekeep`: what follows the `e` is kept, not deleted
+            rest = [re.sub(r"^-[a-zA-Z]*?e(?=(.?))", lambda match: "-e" + "=" * bool(match[1]), word)
+                    if re.match(r"-[a-zA-Z]", word) else word for word in rest]
         options = [word for word in rest if word.startswith("-")]
         harmless = [word for word in options
                     if word in ("--cached", "--dry-run") or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", word)]
@@ -546,6 +614,9 @@ class _Deletes(_Walk):
         paths = _operands(rest, frozenset({"-e", "--exclude"}) if command == "clean" else frozenset())
         if command == "clean":
             paths = paths or ["."]
+        if any(path.startswith(":") for path in paths):  # git's own path syntax: `:/` is the whole repository
+            self._doubt(" ".join(["git", *args]))
+            return
         if folder is not None:
             paths = [path if path.startswith("/") else folder if path == "." else f"{folder}/{path}" for path in paths]
         self._add(paths, cwd, note="untracked files in it" if command == "clean" else "")
@@ -573,7 +644,9 @@ class _Deletes(_Walk):
                     others += [operand for operand in operands if "{}" not in operand]
                     if all(operand == "{}" for operand in operands if "{}" in operand):
                         continue
-                deletes = deletes or (name not in _SEARCHERS and _mentions(" ".join(command)))
+                elif name not in _SEARCHERS and (_mentions(" ".join(command)) or _LOOSE_RE.search(" ".join(command))):
+                    self._doubt(" ".join(["find", *args]))  # a shell can delete more than find matches
+                    return
                 kept += [word, *command]
             else:
                 deletes = deletes or word == "-delete" or _FIND_DYNAMIC_RE.fullmatch(word) is not None
@@ -592,9 +665,12 @@ class _Deletes(_Walk):
             source = f"{' '.join(piped)} | " if piped else ""
             self._doubt(source + text, note="the paths come from another command")
 
-    def _code(self, text: str) -> None:
-        for hit in find_deletes(text):
-            self._doubt(hit.excerpt, note="in code it runs")
+    def _code(self, text: str, *, is_shell: bool = False) -> None:
+        hits = [hit.excerpt for hit in find_deletes(text)]
+        pattern = _LOOSE_RE if is_shell else _CODE_DELETE_RE
+        lines = [line.strip() for line in text.split("\n") if pattern.search(line) and not line.lstrip().startswith("#")]
+        for excerpt in [*hits, *lines[:_MAX_LINES]]:
+            self._doubt(excerpt, note="in code it runs")
 
     # --- paths
 
@@ -602,8 +678,7 @@ class _Deletes(_Walk):
         self.found.targets.append(self._doubtful(text, note))
 
     def _doubtful(self, text: str, note: str = "can't tell what this deletes") -> Target:
-        text = self._as_written(text).strip()
-        return Target(text if len(text) <= _MAX_EXCERPT else text[:_MAX_EXCERPT] + "…", False, note)
+        return Target(self._as_written(text).strip(), False, note)
 
     def _add(self, words: Iterable[str], cwd: str | None, note: str = "", detail: str = "") -> None:
         for word in words:
@@ -619,7 +694,7 @@ class _Deletes(_Walk):
         """*word* as written, with the variables this command itself settles filled in."""
         def value(match: re.Match) -> str:
             name = match[1] or match[2]
-            if name in self._unknown | self._literal or not self._holds(self._scopes.get(name, ())):
+            if self._unsettled or name in self._unknown | self._literal or not self._holds(self._scopes.get(name, ())):
                 return match[0]
             return self.variables.get(name) or self._texts.get(name) or match[0]
         return self._as_written(_VARIABLE_RE.sub(value, word))
@@ -632,7 +707,7 @@ class _Deletes(_Walk):
     def _known_cwd(self) -> str | None:
         """The folder a relative path is in, when the text settles it."""
         kinds = {block.kind for block in self._open}
-        unsettled = ("function" in kinds and self._moves) or (self._loop_moves and kinds & {"for", "while", "until"})
+        unsettled = self._unsettled or (self._moves and kinds & {"function", "function ("}) or (self._loop_moves and kinds & {"for", "while", "until"})
         return None if unsettled or not self._holds(self._cwd_scope) else self.cwd
 
     def _each_loop_value(self, word: str) -> Iterator[tuple[str, bool]]:
@@ -654,7 +729,7 @@ class _Deletes(_Walk):
             if name == "PWD":
                 if self._known_cwd() is None:
                     return None
-            elif name in self._unknown | self._literal or not self._holds(self._scopes.get(name, ())):
+            elif self._unsettled or name in self._unknown | self._literal or not self._holds(self._scopes.get(name, ())):
                 return None
         return super()._expand(word)
 
@@ -662,7 +737,7 @@ class _Deletes(_Walk):
         home = self.variables.get("HOME")
         quoted = re.search(r"""["'\\]~""", self.command) is not None
         plain = word == "~" or word.startswith("~/")
-        return home + word[1:] if home and plain and not quoted and self._holds(self._scopes.get("HOME", ())) else None
+        return home + word[1:] if home and plain and not quoted and not self._unsettled and self._holds(self._scopes.get("HOME", ())) else None
 
     def _resolve(self, word: str, cwd: str | None) -> str | None:
         """The full path *word* names, or None when only the run settles it."""
@@ -680,4 +755,6 @@ class _Deletes(_Walk):
             return None if ".." in path.split("/") else os.path.normpath(path)
         # The entry itself goes, not what a link leads to, but its folder may be reached through one.
         folder, entry = os.path.split(path)
+        if self._links and not os.path.isdir(folder):
+            return None
         return os.path.realpath(path) if entry in ("", ".", "..") else os.path.join(os.path.realpath(folder), entry)

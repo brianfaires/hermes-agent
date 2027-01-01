@@ -440,7 +440,7 @@ from gateway.delete_callout import adapter_callout
 from gateway.platforms.base_exec_approval import (
     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
     ea_reason_label_text, ea_smart_deny_line_text, exec_approval_cmd_budget, format_approval_deadline_line,
-    card_shows_whole_command, render_exec_approval)
+    approval_card, render_exec_approval)
 from gateway.platforms.base_streaming_tts import (
     AudioFormat, StreamingTTSHandle, streaming_tts_should_skip_whole_file, streaming_tts_turn_key)
 from agent.secret_scope import is_multiplex_active
@@ -2673,10 +2673,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         command = str(command or "")
         actions = self._exec_approval_actions(
             allow_permanent=allow_permanent, allow_session=allow_session, smart_denied=smart_denied)
-        text, truncated = render_exec_approval(self, command, description, smart_denied, True, deletes)
-        # The request was created Deny-only; Approve goes live once the card or the full command shows it whole.
-        if not await card_shows_whole_command(self, chat_id, session_key, request_id, command, metadata, truncated):
-            text = render_exec_approval(self, command, description, smart_denied, False, deletes)[0]
+        text, may_approve = await approval_card(
+            self, chat_id, session_key, request_id, command, description, smart_denied, metadata, deletes)
+        if not may_approve:
             actions = [row for row in actions if row[1] == "deny"]
         return await self._send_exec_approval_prompt(ExecApprovalPrompt(
             chat_id=chat_id, session_key=session_key, metadata=metadata, command=command, description=description,

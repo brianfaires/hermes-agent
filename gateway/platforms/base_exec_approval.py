@@ -170,6 +170,23 @@ def render_exec_approval(adapter: Any, command: str, description: str, smart_den
     return (text + adapter._EA_SMART_DENY_LINE if smart_denied else text), truncated
 
 
+async def approval_card(adapter: Any, chat_id: str, session_key: str, request_id: Optional[str], command: str,
+                        description: str, smart_denied: bool, metadata: Optional[dict], deletes: Any) -> tuple[str, bool]:
+    """``(card text, may approve)``. Approve goes live once the card or a send ahead of it shows the whole command.
+    The callout that names the *deletes* is dropped rather than cost the person that choice."""
+    async def shown(text_and_cut: tuple[str, bool]) -> bool:
+        return await card_shows_whole_command(adapter, chat_id, session_key, request_id, command, metadata, text_and_cut[1])
+
+    card = render_exec_approval(adapter, command, description, smart_denied, True, deletes)
+    if await shown(card):
+        return card[0], True
+    if deletes is not None:
+        plain = render_exec_approval(adapter, command, description, smart_denied, True)
+        if not plain[1] and await shown(plain):
+            return plain[0], True
+    return render_exec_approval(adapter, command, description, smart_denied, False, deletes)[0], False
+
+
 async def card_shows_whole_command(adapter: Any, chat_id: str, session_key: str, request_id: Optional[str],
                                    command: str, metadata: Optional[dict], truncated: bool) -> bool:
     """Lift a request's Deny-only mark once the user can read the whole command: on the card itself, or
