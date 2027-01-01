@@ -1484,7 +1484,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         latency = getattr(client, "latency", None)
         if not isinstance(latency, (int, float)) or not math.isfinite(latency):
             return False, "latency_non_finite"
-        if latency > self._max_latency_seconds:
+        # discord.py's heartbeat thread stamps the send time only after it wakes from the send. When
+        # the loop handles the ACK first, latency is measured from the previous heartbeat: one whole
+        # interval too long, and kept until the next ACK, so every sample in between repeats it. While
+        # heartbeats keep sending, real lag stays below the interval; ``ack_stale`` covers lost ACKs.
+        interval = getattr(keep_alive, "interval", None)
+        misread = isinstance(interval, (int, float)) and latency >= interval
+        if latency > self._max_latency_seconds and not misread:
             return False, "latency_exceeded"
         # Dispatch-side dimension (#109521 incident 2): transport-green + event-starved is the
         # connected-but-deaf fingerprint. Gated HERE only — never in _start_liveness_probe — so an
