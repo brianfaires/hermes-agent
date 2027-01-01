@@ -1486,8 +1486,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return False, "latency_non_finite"
         # discord.py's heartbeat thread stamps the send time only after it wakes from the send. When
         # the loop handles the ACK first, latency is measured from the previous heartbeat: one whole
-        # interval too long, and kept until the next ACK, so every sample in between repeats it. Real
-        # lag can't reach the interval (the next send restamps it); ``ack_stale`` covers lost ACKs.
+        # interval too long, and kept until the next ACK, so every sample in between repeats it. While
+        # heartbeats keep sending, real lag stays below the interval; ``ack_stale`` covers lost ACKs.
         interval = getattr(keep_alive, "interval", None)
         misread = isinstance(interval, (int, float)) and latency >= interval
         if latency > self._max_latency_seconds and not misread:
