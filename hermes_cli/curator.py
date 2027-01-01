@@ -105,10 +105,10 @@ def _pinned_names(rows: list, locked: list) -> list:
     """Names of the pinned skills: the pinned curator *rows* plus those the curator never lists, because
     any skill can be locked, and a locked skill is pinned (external, hub and bundled ones too)."""
     from tools import skill_usage
-    from tools.skill_lock import _skill_dirs
-    dirs = dict(_skill_dirs({name for name, rec in skill_usage.load_usage().items() if rec.get("pinned")}))
-    names = {skill_usage.read_skill_name(Path(root) / "SKILL.md", fallback=name) for name, root in dirs.items()}
-    return sorted({r["name"] for r in rows if r.get("pinned")} | names | {n for n in locked if n not in dirs})
+    on_disk = skill_usage.skill_names_by_dir(
+        name for name, rec in skill_usage.load_usage().items() if rec.get("pinned"))
+    names = {r["name"] for r in rows if r.get("pinned")} | {n for n in locked if n not in on_disk}
+    return sorted(names.union(*on_disk.values()))
 
 
 def _cmd_status(args) -> int:

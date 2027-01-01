@@ -198,3 +198,32 @@ def test_archiving_refuses_a_locked_skill_and_an_unreadable_lock_record(lock_env
     ok, message = env["usage"].archive_skill("frozen")
     assert not ok and "unreadable" in message
     assert frozen.is_dir()
+
+
+def _shown(skill_dir: Path, name: str) -> Path:
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(f"---\nname: {name}\ndescription: x\n---\n# x\n", encoding="utf-8")
+    return skill_dir
+
+
+def test_an_existing_lock_on_a_differently_named_directory_is_skipped_by_prune(lock_env):
+    env = lock_env
+    skill = _shown(env["skills"] / "accel", "hf-accel")
+    (env["skills"] / ".usage.json").write_text(
+        json.dumps({"accel": {"locked": True}, "hf-accel": _IDLE}), encoding="utf-8")
+    assert "pinned (1): hf-accel" in _run(env["cli"], "status")[1]
+    code, out = _run(env["cli"], "prune", "--days", "30", "--yes")
+    assert code == 0 and "nothing to prune" in out, out
+    assert _run(env["cli"], "archive", "hf-accel")[0] == 1
+    assert skill.is_dir()
+
+
+def test_a_lock_pins_every_skill_its_directory_name_covers(lock_env):
+    env = lock_env
+    skills = [_shown(env["skills"] / cat / "foo", f"foo-{cat}") for cat in ("a", "b")]
+    assert _run(env["cli"], "lock", "foo-b")[0] == 0
+    assert "pinned (2): foo-a, foo-b" in _run(env["cli"], "status")[1]
+    assert _run(env["cli"], "unlock", "foo-b")[0] == 0
+    for name in ("foo-a", "foo-b"):
+        assert _run(env["cli"], "archive", name)[0] == 1
+    assert all(skill.is_dir() for skill in skills)
