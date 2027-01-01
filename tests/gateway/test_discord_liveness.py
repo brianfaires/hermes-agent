@@ -64,6 +64,8 @@ class _LiveBot(FakeBot):
 
 
 class _FakeKeepAlive:
+    interval = 41.25  # Discord's HELLO heartbeat interval, in seconds
+
     def __init__(self, *, ack_age: float = 0.0):
         self._last_ack = time.perf_counter() - ack_age
 
@@ -341,6 +343,26 @@ async def test_liveness_close_timeout_aborts_aiohttp_transport_before_fatal_noti
     assert client._closing_task is None
     await client.close()
     assert client.close_attempts == 2
+
+
+@pytest.mark.parametrize(
+    ("latency", "ack_age", "expected"),
+    [
+        # discord.py's heartbeat thread stamps ``_last_send`` only after it wakes from the send.
+        # An ACK handled before that is measured from the previous heartbeat: interval + RTT.
+        (41.4, 5.0, (True, "healthy")),
+        # A real lag stays below the interval, because the next heartbeat restamps the send time.
+        (35.0, 5.0, (False, "latency_exceeded")),
+        # The misread latency must not hide a socket whose ACKs have stopped.
+        (41.4, 61.0, (False, "ack_stale")),
+    ],
+)
+def test_latency_over_one_heartbeat_interval_is_a_misread_not_lag(latency, ack_age, expected):
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    bot = _LiveBot(intents=None)
+    _set_websocket_health(bot, latency=latency, ack_age=ack_age)
+
+    assert adapter._read_websocket_health(bot) == expected
 
 
 @pytest.mark.asyncio
