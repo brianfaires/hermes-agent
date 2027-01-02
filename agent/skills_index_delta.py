@@ -123,13 +123,16 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
     told = getattr(agent, "_skills_index_told", None)
     key = hash(prompt)
     told_added, told_removed = told[1] if isinstance(told, tuple) and told[0] == key else _announced(conversation_history)
+    # Hidden as cron-only since the model last saw them: still loadable, so never "No longer available".
+    unlisted = ((set(stored) | told_added) - set(current)) and (
+        set(index_entries(_skills_prompt(agent, include_cron_only=True))) - set(current))
     # What the model believes it can load: the prompt's index as amended by the newest note. A rebuilt
     # prompt (compaction) that now lists what an earlier note announced needs no further note.
-    if (set(stored) | told_added) - told_removed == set(current):
+    if (set(stored) | told_added) - told_removed - unlisted == set(current):
         agent._skills_index_told = (key, (told_added, told_removed))
         return False
     added = {name: row for name, row in current.items() if name not in stored}
-    removed = set(stored) - set(current)
+    removed = set(stored) - set(current) - unlisted
     agent._skills_index_told = (key, (frozenset(added), frozenset(removed)))
     agent._skills_index_note = _render(added, removed)
     logger.info(

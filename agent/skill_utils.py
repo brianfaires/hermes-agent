@@ -259,6 +259,12 @@ def get_disabled_skill_names(platform: str | None = None) -> set[str]:
     return disabled - ESSENTIAL_SKILLS
 
 
+def get_cron_only_skill_names() -> set[str]:
+    """``skills.cron_only``: skills the prompt's index leaves out. Unlike ``skills.disabled`` they still load
+    everywhere (cron jobs, skill_view, skills_list, slash commands)."""
+    return _normalize_string_set(_skills_cfg_get("cron_only"))
+
+
 def parse_config_string_list(value) -> list[str]:
     """Normalize a config value that may hold a JSON-array string into a list.
     ``hermes config set`` stores lists as quoted JSON/Python-literal strings;
