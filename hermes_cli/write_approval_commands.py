@@ -8,6 +8,7 @@ from typing import List, Optional
 
 from agent.redact_approval_display import reveal_hidden
 from approval import skill_preview, write_approval as wa
+from hermes_cli.skill_request_cards import record_answer
 from hermes_cli.skill_write_review import diff_notice, hash_refusal, pending_tag, review_state, skill_failure
 
 
@@ -83,6 +84,7 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
         targets = [rec]
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
+    told = []  # fork: what the Kanban cards behind answered skill writes were told
     plain = []  # fork: skill writes that did not apply, as (id, the approver's one-line reason)
     for rec in targets:
         if (refused := hash_refusal(subsystem, rec, rest)) is not None:
@@ -98,6 +100,8 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
         if ok:
             wa.discard_pending(subsystem, rec["id"])
             applied += 1
+            if subsystem == wa.SKILLS:
+                told.append(record_answer(rec, "approved and applied."))
             overwritten.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "replaced"))
             patched.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "patched"))
             removed.extend(f"  {rec['id']}: {text}" for text in _changed_entries(result, "removed"))
@@ -109,7 +113,7 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
     if len(targets) == 1 and plain:  # fork: the approver of one change gets one plain line
         return f"Couldn't apply that change: {plain[0][1]}"
     failed.extend(f"{pid}: couldn't apply it: {why}" for pid, why in plain)
-    out = [f"Approved {applied} {subsystem} write(s)."]
+    out = [f"Approved {applied} {subsystem} write(s).", *_cards_told(told)]
     if overwritten:
         # A memory 'replace' overwrites the WHOLE matched entry (#117952); the approver
         # is the last person who can notice a clause went missing, so show what was lost.
@@ -163,16 +167,29 @@ def _apply_one(subsystem: str, rec, memory_store):
         return False, str(e), {}
 
 
+def _cards_told(told: list) -> list[str]:
+    """Fork: what the user still has to know about the cards behind the skill writes they answered."""
+    lines = ["The card waiting on this continues by itself."] if any(t.resumed for t in told) else []
+    return lines + [f"Kanban card {t.card} could not be told and may still be waiting."
+                    for t in told if t.card and not t.saved]
+
+
 def _reject(subsystem: str, rest: list[str]) -> str:
     if not rest:
         return _usage(subsystem)
     target = rest[0]
-    if target.lower() == "all":
-        n = sum(1 for rec in wa.list_pending(subsystem) if wa.discard_pending(subsystem, rec["id"]))
-        return f"Rejected {n} pending {subsystem} write(s)."
-    if wa.discard_pending(subsystem, target):
-        return f"Rejected pending {subsystem} write '{target}'."
-    return f"No pending {subsystem} write with id '{target}'."
+    everything = target.lower() == "all"
+    records = wa.list_pending(subsystem) if everything else [wa.get_pending(subsystem, target)]
+    rejected = [rec for rec in records if rec and wa.discard_pending(subsystem, rec["id"])]
+    told = [record_answer(rec, "rejected. Nothing changed. Continue without this change and don't propose it again.")
+            for rec in rejected] if subsystem == wa.SKILLS else []
+    if everything:
+        out = f"Rejected {len(rejected)} pending {subsystem} write(s)."
+    elif rejected:
+        out = f"Rejected pending {subsystem} write '{target}'."
+    else:
+        out = f"No pending {subsystem} write with id '{target}'."
+    return "\n".join([out, *_cards_told(told)])
 
 
 def _diff(rest: list[str]) -> str:

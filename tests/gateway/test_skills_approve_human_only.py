@@ -14,8 +14,8 @@ def _event(sub: str, *, is_bot: bool) -> MessageEvent:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sub", ["approve", "apply", "APPROVE"])
-async def test_bot_sender_cannot_approve(monkeypatch, sub):
+@pytest.mark.parametrize("sub", ["approve", "apply", "APPROVE", "reject", "deny", "drop"])
+async def test_bot_sender_cannot_answer(monkeypatch, sub):
     from hermes_cli import write_approval_commands
     monkeypatch.setattr(write_approval_commands, "handle_pending_subcommand",
                         lambda *a, **k: pytest.fail("a bot reached the approval handler"))

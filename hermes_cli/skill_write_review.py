@@ -11,10 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 from typing import Optional
 
 from approval import skill_preview, write_approval as wa
+from hermes_cli.skill_request_cards import record_answer
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +63,6 @@ def hash_refusal(subsystem: str, rec: dict, rest: list[str]) -> Optional[str]:
             f"and apply it with the command shown there")
 
 
-_TASK_ID = re.compile(r"t_[0-9a-f]{4,32}")
-_COMMENT_ERROR_MAX = 1500
-
-
 def skill_failure(rec: dict, error: str, moved: list[str]) -> str:
     """Why staged skill write *rec* did not apply, as one plain sentence for the approver.
     The applier's own *error* (a patch's near-miss sections, a scan report) is for the agent that
@@ -80,40 +76,16 @@ def skill_failure(rec: dict, error: str, moved: list[str]) -> str:
         wa.discard_pending(wa.SKILLS, pid)
         error = f"superseded: {', '.join(moved)} changed after it was staged" + (f"; {error}" if error else "")
     logger.warning("Staged skill write %s (%s) did not apply: %s", pid, rec.get("summary", ""), error)
-    where = _report_to_requester(rec, error, dropped=bool(moved))
+    told = record_answer(
+        rec, ("approved, but the skill had changed since, so it was dropped. Nothing changed. Stage it again against "
+              "the current skill if it is still wanted." if moved else
+              f"approved, but it failed. Nothing changed, and it stays pending as {pid}."),
+        detail=error, pending=not moved)
+    where = f"the details are on Kanban card {told.card}" if told.saved else "the details are in the log"
     if moved:
         return f"the skill was edited after it was proposed, so the proposal was dropped. Nothing changed; {where}."
     why = "the skill security scan blocked it" if scan_blocked else "it failed when applied"
     return f"{why}, and it stays pending. Nothing changed; {where}."
-
-
-def _report_to_requester(rec: dict, error: str, *, dropped: bool) -> str:
-    """Post *error* on the Kanban card that staged *rec*; returns where the details are.
-    ``requested_by`` is as agent-writable as the rest of the record (outside ``record_hash``): at
-    worst it points this note at another card, which any worker can comment on anyway."""
-    req = rec.get("requested_by")
-    req = req if isinstance(req, dict) else {}
-    task, board = req.get("kanban_task"), req.get("kanban_board")
-    if not (isinstance(task, str) and _TASK_ID.fullmatch(task)):
-        return "the details are in the log"
-    board = board if isinstance(board, str) and board else None
-    detail = error if len(error) <= _COMMENT_ERROR_MAX else error[:_COMMENT_ERROR_MAX] + "\n… (truncated; full text in the gateway log)"
-    state = ("It was dropped; stage it again against the current skill if it is still wanted." if dropped
-             else f"It stays pending as {rec['id']}.")
-    body = (f"Staged skill write {rec['id']} ({rec.get('summary', '')}) was approved but did not apply. "
-            f"Nothing changed. {state}\n\n```\n{detail}\n```")
-    try:
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-        from hermes_cli.profiles import current_profile_name
-        if board and not kb.board_exists(board):
-            raise ValueError(f"no board {board!r}")
-        with connect_closing(board=board) as conn:
-            kb.add_comment(conn, task, current_profile_name("default") or "hermes", body)
-    except Exception:
-        logger.warning("Could not report skill write %s to Kanban card %s", rec["id"], task, exc_info=True)
-        return "the details are in the log"
-    return f"the details are on Kanban card {task}"
 
 
 def diff_notice(rec: dict) -> tuple[str, bool]:
