@@ -152,7 +152,9 @@ Each board is read in one SQLite transaction. Main-database path/device/inode cu
 checked around the read; ordinary DB/WAL/journal size or timestamp changes and checkpointing
 are not replacement evidence. Board identity fingerprints the relevant table/index/trigger
 schema and every field of all selected tasks and their loaded related history, including
-timestamps. Unrelated heartbeats, comments and history writes can leave this identity unchanged.
+timestamps, except `last_heartbeat_at` and `claim_expires`: a running card's worker renews those
+about every minute, and no gate reads them. Who holds the claim (`claim_lock`) still counts.
+Unrelated heartbeats, comments and history writes can leave this identity unchanged.
 Apply rediscovers boards and reselects all relevance against current custody records at its
 existing phase gates. Newly relevant owners, holds, prose references or runs invalidate the
 saved report, as do relevant row/schema changes, replacement, missing stores and discovery changes.

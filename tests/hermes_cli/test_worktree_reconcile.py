@@ -650,6 +650,69 @@ def test_acquisition_revalidates_and_retains_recovery_custody(inventory, tmp_pat
         assert (checkout / "source.txt").read_text() == "source\n"
 
 
+@pytest.mark.parametrize("change,when,stops", [
+    ("liveness", "before-apply", False), ("liveness", "mid-apply", False),
+    # Both gates compare one identity; test_worktree_reconciliation.py drifts the later one with other changes.
+    ("status", "before-apply", True), ("assignee", "before-apply", True), ("checkout", "before-apply", True),
+    ("claim-owner", "before-apply", True), ("hold", "mid-apply", True),
+])
+def test_a_running_cards_liveness_alone_never_stops_an_apply(
+    inventory, tmp_path, monkeypatch, capsys, change, when, stops,
+):
+    """Its worker renews the heartbeat and claim expiry every minute; any other change is a real one."""
+    from hermes_cli import worktree_reconcile
+    from hermes_cli.kanban_db_workspace import adopt_checkout
+
+    repo, trees, checkout, conn, _ = inventory
+    monkeypatch.setattr(worktree_reconcile.psutil, "process_iter", lambda: iter(()))
+    busy = trees / "busy"
+    git(repo, "worktree", "add", "-b", "wt/busy", str(busy))
+    running = kb.create_task(conn, title="Still working", assignee="builder")
+    claimed = kb.claim_task(conn, running, claimer="builder:1")
+    adopt_checkout(conn, running, busy, expected_run_id=claimed.current_run_id)
+    request_retirement(inventory)
+    receipt = tmp_path / "busy.json"
+    report = saved_report(inventory, receipt, capsys)
+    writes = {
+        "liveness": [(f"UPDATE {table} SET last_heartbeat_at=COALESCE(last_heartbeat_at,0)+60, "
+                      f"claim_expires=claim_expires+60 WHERE {key}=?", (running,))
+                     for table, key in (("tasks", "id"), ("task_runs", "task_id"))],
+        "status": [("UPDATE tasks SET status='blocked' WHERE id=?", (running,))],
+        "assignee": [("UPDATE tasks SET assignee='other' WHERE id=?", (running,))],
+        "checkout": [("UPDATE tasks SET workspace_path=? WHERE id=?", (str(checkout), running))],
+        "claim-owner": [("UPDATE tasks SET claim_lock='other:2' WHERE id=?", (running,))],
+        "hold": [("INSERT INTO task_comments(task_id,author,body,created_at) VALUES (?,'fixture',?,1)",
+                  (running, "hold: checkout owner=ops until=2999-12-31 evidence"))],
+    }
+    written = []
+
+    def commit():
+        written.extend(conn.execute(*statement).rowcount for statement in writes[change])
+        conn.commit()
+
+    if when == "before-apply":
+        commit()
+    else:
+        write = worktree_reconcile.atomic_json_write
+
+        def write_then_change(path, journal, **kwargs):
+            write(path, journal, **kwargs)
+            if not written and journal["actions"][-1]["phase"] == "checkout-intent":
+                commit()
+
+        monkeypatch.setattr(worktree_reconcile, "atomic_json_write", write_then_change)
+    assert apply_saved(inventory, receipt, report) == int(stops)
+    assert written and all(count == 1 for count in written)
+    last = json.loads(receipt.read_text())["actions"][-1]
+    if stops:
+        assert last["error"] == ("report-drift" if when == "before-apply"
+                                 else "Board discovery or ownership changed since report")
+    else:
+        assert last["phase"] == "complete"
+    assert checkout.exists() is stops
+    assert busy.is_dir()
+
+
 def test_metadata_budget_exhaustion_retains_with_error(inventory, tmp_path, monkeypatch, capsys):
     from hermes_cli import worktree_reconcile
     monkeypatch.setattr(worktree_reconcile, "_process_consumers", lambda paths: {p: [] for p in paths})

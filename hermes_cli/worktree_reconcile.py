@@ -67,9 +67,16 @@ def _fingerprint(value) -> str:
                                      separators=(",", ":")).encode()).hexdigest()
 
 
+# A running card's worker renews these about once a minute. No gate reads them, and a claim that is
+# taken, lost or released also changes claim_lock or status, which stay in the identity.
+_LIVENESS_FIELDS = frozenset({"last_heartbeat_at", "claim_expires"})
+
+
 def _board_identity(board: dict) -> str:
-    # Selected timestamps (notably run ended_at) are part of the safety snapshot too.
-    return _fingerprint(board)
+    # Other timestamps (notably run ended_at) are part of the safety snapshot too.
+    return _fingerprint({**board, **{
+        table: [{key: value for key, value in row.items() if key not in _LIVENESS_FIELDS} for row in board[table]]
+        for table in ("tasks", "runs")}})
 
 
 def registered_checkouts(repo: Path) -> dict[str, dict]:
