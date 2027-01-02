@@ -116,15 +116,42 @@ def test_rewrite_after_a_failed_staging_is_captured(mgr, project, monkeypatch):
     assert _stored(project, "a.txt") == "bbbb"
 
 
-def test_new_attributes_apply_to_unchanged_files(mgr, project):
-    (project / "a.txt").write_bytes(b"one\r\ntwo\r\n")
+def test_an_edit_after_a_rollback_does_not_reread_the_folder(mgr, project, files_read):
     _wait_for_the_next_second()
     assert _snapshot(mgr, project, "first")
-    (project / ".gitattributes").write_text("*.txt text\n")
+    (project / "b.txt").write_text("b.txt two\n")
     assert _snapshot(mgr, project, "second")
-    ref = cm._ref_name(cm._project_hash(str(project)))
-    _, size, _ = cm._run_git(["cat-file", "-s", f"{ref}:a.txt"], cm._store_path(), str(project))
-    assert size == "8"  # stored with LF
+    first = mgr.list_checkpoints(str(project))[-1]["hash"]
+    assert mgr.restore(str(project), first)["success"]
+    (project / "b.txt").write_text("b.txt edited after the rollback\n")
+    assert _snapshot(mgr, project, "third")
+    assert files_read[-1] == ["b.txt"]
+    assert _stored(project, "b.txt") == "b.txt edited after the rollback"
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_attributes_changes_apply_to_unchanged_files(mgr, project, ignored):
+    def stored_size() -> str:
+        ref = cm._ref_name(cm._project_hash(str(project)))
+        return cm._run_git(["cat-file", "-s", f"{ref}:sub/d.txt"], cm._store_path(), str(project))[1]
+
+    (project / "sub").mkdir()
+    (project / "sub" / "d.txt").write_bytes(b"one\r\ntwo\r\n")
+    if ignored:
+        (project / ".gitignore").write_text(".gitattributes\n")
+    _wait_for_the_next_second()
+    assert _snapshot(mgr, project, "first")
+    assert stored_size() == "10"
+    attributes = project / "sub" / ".gitattributes"
+    attributes.write_text("*.txt text\n")
+    assert _snapshot(mgr, project, "attributes added")
+    assert stored_size() == "8"  # stored with LF
+    _wait_for_the_next_second()
+    (project / "b.txt").write_text("b.txt two\n")
+    assert _snapshot(mgr, project, "unrelated")
+    attributes.unlink()
+    assert _snapshot(mgr, project, "attributes removed")
+    assert stored_size() == "10"
 
 
 def test_captured_file_that_became_ignored_stays_captured(mgr, project):

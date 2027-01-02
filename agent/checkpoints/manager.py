@@ -60,7 +60,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
-from agent.checkpoints.index_stat import reset_index, staging_finished, staging_started
+from agent.checkpoints.index_stat import attributes_fingerprint, reset_index, staging_finished, staging_started
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import kill_process_tree, selected_git_env, windows_hide_flags
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
@@ -292,11 +292,11 @@ def _exclude_store_args(base: Path, working_dir) -> list[str]:
 def _stage_to_compare(store: Path, working_dir: str, index_file: Path) -> None:
     """Stage the working tree over the project's last checkpoint, for a diff against a checkpoint."""
     _clear_stale_index_lock(index_file)
-    seeded = reset_index(_run_git, store, working_dir, index_file, _ref_name(index_file.name))
-    pending = staging_started(store, index_file)
+    attributes = reset_index(_run_git, store, working_dir, index_file, _ref_name(index_file.name))
+    pending = staging_started(store, index_file, attributes)
     ok, _, _ = _run_git(_stage_all_args(store.parent, working_dir), store, working_dir,
                         timeout=_GIT_TIMEOUT * 2, index_file=index_file)
-    staging_finished(pending, ok=ok and seeded)
+    staging_finished(pending, ok=ok)
 
 
 def _unstage_store(store: Path, working_dir, index_file: Path) -> None:
@@ -1646,7 +1646,7 @@ class CheckpointManager:
         # Seed the per-project index from the last checkpoint, if any, so the
         # diff/commit machinery sees only changes since then.  On first call,
         # clear the index so ``git add -A`` produces a clean tree.
-        seeded = False
+        attributes = None
         if index_file.exists():
             # Reset index to current ref tip to avoid accumulating stale paths.
             ok_ref, ref_commit, _ = _run_git(
@@ -1655,14 +1655,15 @@ class CheckpointManager:
                 allowed_returncodes={128},
             )
             if ok_ref and ref_commit:
-                seeded = reset_index(_run_git, store, working_dir, index_file, ref_commit)
+                attributes = reset_index(_run_git, store, working_dir, index_file, ref_commit)
             else:
                 _unlink_quiet(index_file)
-                seeded = not index_file.exists()
+                if not index_file.exists():
+                    attributes = attributes_fingerprint(working_dir, [])
         else:
             # First snapshot for this project.
             index_file.parent.mkdir(parents=True, exist_ok=True)
-            seeded = True
+            attributes = attributes_fingerprint(working_dir, [])
 
         # Drop entries the old tree carries but this build excludes BEFORE staging: ``add -A``
         # re-reads every tracked path, and a locked browser-profile file would fail it each time.
@@ -1670,9 +1671,9 @@ class CheckpointManager:
         if not _unstage_excluded(store, working_dir, index_file):
             logger.debug("Checkpoint could not drop newly excluded paths from the index")
             return False
-        pending = staging_started(store, index_file)
+        pending = staging_started(store, index_file, attributes)
         ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file)
-        staging_finished(pending, ok=ok and seeded)
+        staging_finished(pending, ok=ok)
         if not ok:
             logger.debug("Checkpoint git-add failed: %s", err)
             return False
