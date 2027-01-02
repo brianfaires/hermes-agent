@@ -25,7 +25,7 @@ logger = logging.getLogger("approval.gate")
 
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
-    __slots__ = ("answered_by", "authority", "cancelled", "card_deny_only", "changes", "data", "event", "expired", "identity",
+    __slots__ = ("answered_by", "authority", "cancelled", "card_deny_only", "changes", "data", "deletes", "event", "expired", "identity",
                  "observers", "owner", "reason", "result", "settle", "text_deny_only")
 
     def __init__(self, data: dict):
@@ -51,6 +51,8 @@ class _ApprovalEntry:
         # The file changes a protected-file request shows (``approval.file_changes``), for a chat that draws
         # them. Kept off ``data`` too: clients get the text diff in ``command``.
         self.changes: tuple = ()
+        # What a flagged delete would delete (``approval.delete_targets``), for the chats' callout.
+        self.deletes = None
         # Surface hook run once when the wait ends by ANY path (answer, timeout, interrupt, /approve from
         # another client): the tui_gateway withdraws its open server→client request through it.
         self.settle = None
@@ -175,7 +177,8 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
 
 
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *, surface: str = "gateway",
-                            identity: str | None = None, authority: dict | None = None, changes: tuple = ()) -> dict:
+                            identity: str | None = None, authority: dict | None = None, changes: tuple = (),
+                            deletes=None) -> dict:
     """Enqueue *approval_data*, notify the user, and block until resolved or timed
     out. Shared by the terminal command guard, the execute_code guard, the plugin
     escalation gate, and MCP elicitation. Returns ``{"resolved", "choice",
@@ -191,7 +194,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
 
     *authority* (fork) overrides fields of who may answer (default: the turn's ``prompt_authority()``
     and the pinned ``approvers_only``); a decision resolved by a known answerer carries ``answered_by``.
-    *changes* (fork): the file changes asked about, for a chat that shows them as a picture."""
+    *changes* (fork): the file changes asked about, for a chat that shows them as a picture.
+    *deletes* (fork): the ``DeleteSummary`` a chat names above the command."""
     from approval import gate as _approval
     from agent.terminal_approval_batch import approval_published, preparing_terminal_approval, register_prepared_approval
 
@@ -212,7 +216,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     if identity is not None:
         # Two commands that render alike after redaction must not share one session/always answer.
         entry.identity = _identity_digest(identity)
-    entry.owner, entry.changes = owner, changes
+    entry.owner, entry.changes, entry.deletes = owner, changes, deletes
     if authority is not None:
         entry.authority = {**entry.authority, **authority}
     # Captured before the entry is published: a coalesced follower can find it while the pre-request

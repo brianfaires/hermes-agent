@@ -1388,8 +1388,9 @@ def _render_skills_index(
                         "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
                         "so skill_view cannot load it — rename one.)")
     if cron_only and (available_tools is None or "skills_list" in available_tools):
-        hidden_note += ("\n(Skills that only scheduled jobs use are not listed above. When the user names a job, report or "
-                        "skill you don't see there, find it with skills_list, then load it with skill_view(name).)")
+        hidden_note += ("\n(Skills that only scheduled jobs use are not listed above. When the user mentions a scheduled job, "
+                        "something one sent or reported, or a skill you don't see there, find the skill with skills_list "
+                        "and load it with skill_view(name) before you answer.)")
     # Don't name web_search when the session has no web tools (dangling reference).
     _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
     index_lines = []

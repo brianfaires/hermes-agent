@@ -1001,7 +1001,7 @@ skills:
     - nightly-audit
 ```
 
-The skill still loads everywhere: in the jobs that attach it, through `skill_view` and `skills_list`, and as a slash command. The prompt gains one line telling the agent to look in `skills_list` when you name a skill or job it doesn't see. Use `skills.disabled` to block a skill entirely; a cron job can't load a disabled skill. Applies to new sessions; agent-scoped.
+The skill still loads everywhere: in the jobs that attach it, through `skill_view` and `skills_list`, and as a slash command. The prompt gains one line telling the agent to look in `skills_list` when you mention a scheduled job, something it sent, or a skill it doesn't see. Use `skills.disabled` to block a skill entirely; a cron job can't load a disabled skill. Applies to new sessions; agent-scoped.
 
 ### Guard on agent-created skill writes
 

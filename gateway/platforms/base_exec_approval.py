@@ -19,6 +19,7 @@ import re
 from typing import Any, Optional
 
 from agent.i18n import t
+from gateway.delete_callout import adapter_callout
 
 # Bare strings; adapters add their own bold/HTML around them.
 EA_HEADER_TEXT = "Hermes wants to run a command that needs your OK"
@@ -125,21 +126,29 @@ def exec_approval_cmd_budget(adapter: Any, description: str, smart_denied: bool)
 
 
 def render_exec_approval(adapter: Any, command: str, description: str, smart_denied: bool,
-                         full_command_shown: bool) -> tuple[str, bool]:
+                         full_command_shown: bool, deletes: Any = None) -> tuple[str, bool]:
     """``(card text, truncated)`` for ``adapter``'s markup. A preview that cannot hold the whole command
     says so in the card: where the full command was sent just before it (``full_command_shown``), or
-    that only Deny is offered because it could not be (#62359)."""
+    that only Deny is offered because it could not be (#62359). *deletes* (``approval.delete_targets``) is
+    named above the command, which gives way to it."""
     if adapter._EA_REASON_BUDGET:
         description = adapter._ea_fit(str(description or ""), adapter._EA_REASON_BUDGET)
     key = "truncated_full_above" if full_command_shown else "truncated_deny_only"
     cut_notice = "\n\n" + adapter._ea_escape(t(f"gateway.exec_approval.{key}", total=len(command)))
     capped = bool(adapter._EA_CARD_CAP)
-    if capped:  # the reason gives way first: the deadline line and the cut notice always stay on the card
+    header, callout_size = adapter._EA_HEADER, 0
+    if deletes is not None:
         room = adapter._exec_approval_cmd_budget("", smart_denied) - adapter.message_len_fn(cut_notice)
+        callout = adapter_callout(adapter, deletes, max(0, room - 2 * _EA_MIN_PREVIEW)) + "\n\n"
+        title, _, rest = header.partition("\n\n")
+        header = f"{title.rstrip()}\n\n{callout}{rest}"
+        callout_size = adapter.message_len_fn(header) - adapter.message_len_fn(adapter._EA_HEADER)
+    if capped:  # the reason gives way first: the deadline line and the cut notice always stay on the card
+        room = adapter._exec_approval_cmd_budget("", smart_denied) - adapter.message_len_fn(cut_notice) - callout_size
         description = adapter._ea_fit(str(description or ""), max(0, room - _EA_MIN_PREVIEW - len("...")))
     # A ``` inside the shown preview would close a markdown fence early; a longer fence holds it, and its
     # extra backticks come out of the preview budget.
-    base = adapter._exec_approval_cmd_budget(description, smart_denied)
+    base = max(0, adapter._exec_approval_cmd_budget(description, smart_denied) - callout_size)
 
     def fit(fence: str) -> str:
         budget = base - 2 * (len(fence) - 3)
@@ -154,11 +163,28 @@ def render_exec_approval(adapter: Any, command: str, description: str, smart_den
     truncated = preview != command
     notice = cut_notice if truncated else ""
     code_open, code_close = (part.replace("```", fence, 1) for part in (adapter._EA_CODE_OPEN, adapter._EA_CODE_CLOSE))
-    text = (f"{adapter._EA_HEADER}"
+    text = (f"{header}"
             f"{code_open}{adapter._ea_escape(preview)}{code_close}"
             f"{adapter._EA_REASON_LABEL}{adapter._ea_escape(description)}{notice}"
             f"{adapter._ea_deadline_line()}")
     return (text + adapter._EA_SMART_DENY_LINE if smart_denied else text), truncated
+
+
+async def approval_card(adapter: Any, chat_id: str, session_key: str, request_id: Optional[str], command: str,
+                        description: str, smart_denied: bool, metadata: Optional[dict], deletes: Any) -> tuple[str, bool]:
+    """``(card text, may approve)``. Approve goes live once the card or a send ahead of it shows the whole command.
+    The callout that names the *deletes* is dropped rather than cost the person that choice."""
+    async def shown(text_and_cut: tuple[str, bool]) -> bool:
+        return await card_shows_whole_command(adapter, chat_id, session_key, request_id, command, metadata, text_and_cut[1])
+
+    card = render_exec_approval(adapter, command, description, smart_denied, True, deletes)
+    if await shown(card):
+        return card[0], True
+    if deletes is not None:
+        plain = render_exec_approval(adapter, command, description, smart_denied, True)
+        if not plain[1] and await shown(plain):
+            return plain[0], True
+    return render_exec_approval(adapter, command, description, smart_denied, False, deletes)[0], False
 
 
 async def card_shows_whole_command(adapter: Any, chat_id: str, session_key: str, request_id: Optional[str],

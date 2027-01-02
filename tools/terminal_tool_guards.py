@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import stat
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -686,6 +687,22 @@ def script_delete_block(
     message = command_block(command, env_type, _resolve_command_cwd(
         workdir=workdir, default_cwd=getattr(env, "cwd", None) or cwd, session_key=session_key, env_type=env_type))
     return _blocked_json(message, "blocked") if message else None
+
+
+def approval_place(
+    *, command: str, env: Any, env_type: str, cwd: str, workdir: Optional[str], session_key: str, background: bool,
+) -> AbstractContextManager[None]:
+    """Lets an approval request for *command* name the full paths it deletes (``approval.delete_targets``)."""
+    # health: allow PLC0415 -- cron, whose parser it reads commands with, imports the tools package
+    from approval.delete_targets import running_in
+    # health: allow PLC0415 -- tools.terminal_tool imports this module at its top, as in self_repo_block
+    from tools.terminal_tool import _resolve_command_cwd
+
+    return running_in(command, _resolve_command_cwd(
+        workdir=workdir, default_cwd=getattr(env, "cwd", None) or cwd, session_key=session_key, env_type=env_type,
+        mounted_host=getattr(env, "host_cwd", None), env=env), env_type,
+        # A background process starts without the variables earlier commands exported.
+        exports=getattr(env, "_shell_state_paths", tuple)() if env_type == "local" and not background else ())
 
 
 def protected_instruction_writes(

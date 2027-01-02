@@ -221,6 +221,13 @@ def gateway_approval_changes(session_key: str, request_id: Optional[str]) -> tup
         return entry.changes if entry is not None else ()
 
 
+def gateway_approval_deletes(session_key: str, request_id: Optional[str]):
+    """What a pending request would delete (``approval.delete_targets.DeleteSummary``); None for any other."""
+    with _lock:
+        entry = _entry_for_request(session_key, request_id)
+        return entry.deletes if entry is not None else None
+
+
 def restrict_gateway_approval_text_to_deny(session_key: str, request_id: Optional[str]) -> None:
     with _lock:
         entry = _entry_for_request(session_key, request_id)
@@ -1156,6 +1163,12 @@ def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, **as
     return _ask_human(spec, description=description, pattern_key=pattern_key, **ask)
 
 
+def _deletes_of(spec: _GateSpec, command: str, description: str):
+    """What a flagged shell command deletes, to name in the request; None when it is not flagged as a delete."""
+    from approval.delete_targets import delete_summary  # health: allow PLC0415 -- it imports this module
+    return delete_summary(command, description) if spec is _COMMAND_GATE else None
+
+
 def _ask_human(spec: _GateSpec, *, command: str, description: str,
                pattern_key: str, pattern_keys: list[str],
                session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
@@ -1249,7 +1262,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             }
             if smart_denied:
                 data["smart_denied"] = True
-            decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway", identity=command)
+            decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway", identity=command,
+                                               deletes=_deletes_of(spec, command, description))
             if decision.get("notify_failed"):
                 return _denied(spec.notify_failed, pattern_key=pattern_key,
                                description=description, outcome="notify_failed", noun=spec.noun)

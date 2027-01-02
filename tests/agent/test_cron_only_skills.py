@@ -31,7 +31,7 @@ def test_cron_only_skill_leaves_the_index_and_still_loads(tmp_path, monkeypatch)
     _hide(tmp_path)
     hidden = pb.build_skills_system_prompt()
     assert "nightly-audit" not in hidden and "- docker-ops:" in hidden
-    assert "find it with skills_list" in hidden
+    assert "with skills_list" in hidden
     assert "nightly-audit" in {s["name"] for s in json.loads(skills_list())["skills"]}
     assert "Body of nightly-audit." in json.loads(skill_view("nightly-audit"))["content"]
     assert "Body of nightly-audit." in "\n".join(_load_cron_skill_parts({"id": "j", "name": "j"}, ["nightly-audit"]))

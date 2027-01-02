@@ -24,7 +24,7 @@ from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
 from agent.stream_diag import turn_trace_begin, turn_trace_mark, turn_trace_span
-from approval.gate import gateway_approval_changes
+from approval.gate import gateway_approval_changes, gateway_approval_deletes
 from gateway.config import Platform
 from gateway.edit_approval_card import send_edit_card
 from gateway.media_repair import repair_explicit_computer_use_media_paths
@@ -952,6 +952,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         ask_approval_aloud(self, approval_data.get("request_id"), cmd, desc)
         if changes and send_edit_card(self, adapter, approval_data, changes, cmd):
             return
+        deletes = gateway_approval_deletes(ctx.session_key or "", approval_data.get("request_id"))
+        named = {} if deletes is None else {"deletes": deletes}  # an adapter's own older method takes no such keyword
         flags = {k: approval_data.get(k, d) for k, d in (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
@@ -960,7 +962,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     adapter.send_exec_approval(
                         chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
                         description=desc, metadata=ctx._status_thread_metadata,
-                        request_id=approval_data.get("request_id"), **flags,
+                        request_id=approval_data.get("request_id"), **flags, **named,
                     ),
                     "send_exec_approval scheduling error",
                 )
@@ -1025,7 +1027,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Plain-text prompt with the adapter's typed prefix (e.g. `!approve`): typed "/" is blocked
         # in Slack threads and reserved by Matrix clients.
         msg = approval_text_prompt(adapter, ctx._status_chat_id, ctx.session_key or "", approval_data.get("request_id"),
-                                   cmd, desc, getattr(adapter, "typed_command_prefix", "/"), **flags)
+                                   cmd, desc, getattr(adapter, "typed_command_prefix", "/"), **named, **flags)
         try:
             # Mark as approval prompt: WeCom routes it through the control lane and Telegram pushes it
             # in "important" mode (#132516). Never ``notify`` — A2A reads that as the turn-final reply.

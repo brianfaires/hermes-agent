@@ -4956,6 +4956,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # the command preview to zero and push the content past the cap.
     _EA_REASON_BUDGET = 300
     _EA_CARD_CAP = MAX_MESSAGE_LENGTH
+    _EA_CALLOUT_MARKUP = "markdown"
 
     def _exec_approval_cmd_budget(self, description: str, smart_denied: bool) -> int:
         # Mentions ride in front of the content and count against the 2000-char message cap too.
