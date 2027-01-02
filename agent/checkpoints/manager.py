@@ -18,6 +18,7 @@ Storage layout (single shared store, git objects deduplicated across projects)
             HEAD, config, objects/      — standard git internals (shared)
             refs/hermes/<hash16>        — per-project branch tip
             indexes/<hash16>            — per-project git index
+            staged/<hash16>             — when that index was last staged (see index_stat)
             projects/<hash16>.json      — {workdir, created_at, last_touch}
             info/exclude                — default excludes (shared)
         .last_prune                     — auto-prune idempotency marker
@@ -59,6 +60,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
+from agent.checkpoints.index_stat import attributes_fingerprint, reset_index, staging_finished, staging_started
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import kill_process_tree, selected_git_env, windows_hide_flags
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
@@ -287,6 +289,16 @@ def _exclude_store_args(base: Path, working_dir) -> list[str]:
     return ["--", *(f":(exclude){p}" for p in paths)] if paths else []
 
 
+def _stage_to_compare(store: Path, working_dir: str, index_file: Path) -> None:
+    """Stage the working tree over the project's last checkpoint, for a diff against a checkpoint."""
+    _clear_stale_index_lock(index_file)
+    attributes = reset_index(_run_git, store, working_dir, index_file, _ref_name(index_file.name))
+    pending = staging_started(store, index_file, attributes)
+    ok, _, _ = _run_git(_stage_all_args(store.parent, working_dir), store, working_dir,
+                        timeout=_GIT_TIMEOUT * 2, index_file=index_file)
+    staging_finished(pending, ok=ok)
+
+
 def _unstage_store(store: Path, working_dir, index_file: Path) -> None:
     """Drop the base from an index re-seeded from a checkpoint taken before it was excluded.
 
@@ -459,6 +471,7 @@ def _run_git(
     index_file: Optional[Path] = None,
     extra_env: Optional[dict[str, str]] = None,
     kill_process_group: bool = False,
+    stdin_data: Optional[bytes] = None,
 ) -> tuple[bool, str, str]:
     """Run a git command against the shared store.  Returns (ok, stdout, stderr).
 
@@ -468,6 +481,7 @@ def _run_git(
 
     ``timeout=None`` waits without a limit. ``kill_process_group`` makes a timeout, an
     interrupt or this process's death kill git's child processes too; see ``_run_owned``.
+    ``stdin_data`` feeds a ``-z`` command that reads records from stdin.
     """
     normalized_working_dir = _normalize_path(working_dir)
     if not normalized_working_dir.exists():
@@ -505,7 +519,7 @@ def _run_git(
                 timeout=timeout,
                 env=env,
                 cwd=str(normalized_working_dir),
-                stdin=subprocess.DEVNULL,
+                **({"stdin": subprocess.DEVNULL} if stdin_data is None else {"input": stdin_data}),
                 # Checkpoints fire several bare git calls per turn from the
                 # console-less desktop/gateway backend; suppress the per-call
                 # conhost flash on Windows (no-op on POSIX).
@@ -1057,17 +1071,14 @@ class CheckpointManager:
         index_file = _index_path(store, dir_hash)
 
         # Stage the current tree so the name-only diff sees new files too.
-        _clear_stale_index_lock(index_file)
-        _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
-                 timeout=_GIT_TIMEOUT * 2, index_file=index_file)
+        _stage_to_compare(store, abs_dir, index_file)
         ok, names_out, err = _run_git(
             ["diff", "--name-only", "-z", commit_hash, "--cached",
              *_exclude_store_args(store.parent, abs_dir)],
             store, abs_dir, index_file=index_file,
         )
         # Reset the index back to the project ref so it doesn't drift.
-        _run_git(["read-tree", _ref_name(dir_hash)], store, abs_dir,
-                 index_file=index_file, allowed_returncodes={128})
+        reset_index(_run_git, store, abs_dir, index_file, _ref_name(dir_hash))
         if not ok:
             return {"success": False, "error": f"Could not compute changed files: {err}"}
 
@@ -1242,9 +1253,7 @@ class CheckpointManager:
         index_file = _index_path(store, dir_hash)
 
         # Stage current state into the per-project index to compare.
-        _clear_stale_index_lock(index_file)
-        _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
-                 timeout=_GIT_TIMEOUT * 2, index_file=index_file)
+        _stage_to_compare(store, abs_dir, index_file)
 
         # A checkpoint taken before the store was excluded may still contain it; never
         # report the store as a change against such a checkpoint.
@@ -1260,10 +1269,7 @@ class CheckpointManager:
 
         # Reset staged tree back to the project's last checkpoint so the
         # index doesn't drift out of sync with the ref.
-        ref = _ref_name(dir_hash)
-        _run_git(["read-tree", ref], store, abs_dir,
-                 index_file=index_file,
-                 allowed_returncodes={128})
+        reset_index(_run_git, store, abs_dir, index_file, _ref_name(dir_hash))
 
         if not ok_stat and not ok_diff:
             return {"success": False, "error": "Could not generate diff"}
@@ -1640,6 +1646,7 @@ class CheckpointManager:
         # Seed the per-project index from the last checkpoint, if any, so the
         # diff/commit machinery sees only changes since then.  On first call,
         # clear the index so ``git add -A`` produces a clean tree.
+        attributes = None
         if index_file.exists():
             # Reset index to current ref tip to avoid accumulating stale paths.
             ok_ref, ref_commit, _ = _run_git(
@@ -1648,20 +1655,15 @@ class CheckpointManager:
                 allowed_returncodes={128},
             )
             if ok_ref and ref_commit:
-                _run_git(
-                    ["read-tree", ref_commit],
-                    store, working_dir,
-                    index_file=index_file,
-                    allowed_returncodes={128},
-                )
+                attributes = reset_index(_run_git, store, working_dir, index_file, ref_commit)
             else:
-                try:
-                    index_file.unlink()
-                except OSError:
-                    pass
+                _unlink_quiet(index_file)
+                if not index_file.exists():
+                    attributes = attributes_fingerprint(working_dir, [])
         else:
             # First snapshot for this project.
             index_file.parent.mkdir(parents=True, exist_ok=True)
+            attributes = attributes_fingerprint(working_dir, [])
 
         # Drop entries the old tree carries but this build excludes BEFORE staging: ``add -A``
         # re-reads every tracked path, and a locked browser-profile file would fail it each time.
@@ -1669,7 +1671,9 @@ class CheckpointManager:
         if not _unstage_excluded(store, working_dir, index_file):
             logger.debug("Checkpoint could not drop newly excluded paths from the index")
             return False
+        pending = staging_started(store, index_file, attributes)
         ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file)
+        staging_finished(pending, ok=ok)
         if not ok:
             logger.debug("Checkpoint git-add failed: %s", err)
             return False
