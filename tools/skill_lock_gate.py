@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from hermes_cli.skill_request_cards import WAIT_LINE
 from tools import skill_usage
 from tools.skill_lock_approval import request_one_time_edit
 from tools.skill_lock_telegram import request_on_telegram
@@ -83,6 +84,11 @@ def request_locked_write(record: dict, locked: Sequence[str], gist: str, decisio
         message = (f"Locked skill {', '.join(locked)}: this change is staged, not applied. Ask the user to "
                    f"review it with /skills diff {record['id']}, which shows the /skills approve command (with "
                    f"the change's content hash) that applies it.")
+    if record.get("requested_by"):
+        message += (f" Your card is told the answer, approve or reject. When nothing else is left, kanban_block it "
+                    f"(kind needs_input) with this line in the reason: '{WAIT_LINE} {record['id']}' (several ids: "
+                    "comma-separated). It then continues by itself after the tap, so never ask the user to also "
+                    "reply, confirm or unblock. Leave the line out while the card needs anything else from them.")
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"], "gist": gist,
                        **({"approval_requested": "telegram"} if requested is not None else {}),
                        "message": message}, ensure_ascii=False)
