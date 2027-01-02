@@ -21,8 +21,8 @@ from typing import Any, NamedTuple, Optional
 logger = logging.getLogger(__name__)
 
 WAIT_LINE = "Resumes on tap:"
-_WAIT_RE = re.compile(r"resumes on tap:(.*)", re.IGNORECASE)
-_ID_RE = re.compile(r"(?<![0-9a-z_])[0-9a-f]{8}(?![0-9a-z_])")
+_MARKUP_RE = re.compile(r"[*_`>]")
+_WAIT_RE = re.compile(r"resumes on tap:\s*([0-9a-f]{8}(?:(?:\s*,\s*|\s+)(?:and\s+)?[0-9a-f]{8})*)\.?", re.IGNORECASE)
 _TASK_ID = re.compile(r"t_[0-9a-f]{4,32}")
 _AUTHOR = "system"
 _DETAIL_MAX = 1500
@@ -38,7 +38,19 @@ class Told(NamedTuple):
 
 def waited_ids(reason: Any) -> list[str]:
     """The skill requests a block *reason* says its card waits on, and on nothing else."""
-    return sorted({pid for line in _WAIT_RE.findall(str(reason or "")) for pid in _ID_RE.findall(line)})
+    found = (_WAIT_RE.fullmatch(line) for line in _lines(reason))
+    return sorted({pid for m in found if m for pid in re.findall(r"[0-9a-f]{8}", m[1].lower())})
+
+
+def _lines(reason: Any) -> list[str]:
+    return [_MARKUP_RE.sub("", line).strip(" \t-•") for line in str(reason or "").splitlines()]
+
+
+def unreadable_line(reason: Any) -> str:
+    """Why the wait line in *reason* would be ignored, leaving its card stuck after the tap, or ""."""
+    bad = [x for x in _lines(reason) if x.lower().startswith(WAIT_LINE.lower()) and not _WAIT_RE.fullmatch(x)]
+    return (f"the line {bad[0]!r} can't be read: write '{WAIT_LINE} <id>' with only the 8-character request ids, "
+            "comma-separated, and nothing else on that line") if bad else ""
 
 
 def _answered(conn, pid: str) -> bool:
@@ -52,8 +64,14 @@ def _waiting_on(conn, task_id: str) -> list[str]:
     task = kb.get_task(conn, task_id)
     if task is None or task.status != "blocked" or task.block_kind != "needs_input":
         return []
-    event = kb._latest_event(conn, task_id, "blocked")
-    return waited_ids(json.loads(event["payload"] or "{}").get("reason")) if event else []
+    # A card parked some other way since (the failure breaker) keeps block_kind and its old reason.
+    event = conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN "
+                         "('blocked', 'unblocked', 'claimed') ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    return waited_ids(_reason(event)) if event and event["kind"] == "blocked" else []
+
+
+def _reason(event) -> Any:
+    return json.loads(event["payload"] or "{}").get("reason")
 
 
 def _forget_block_loop(conn, task_id: str) -> None:
@@ -71,10 +89,13 @@ def _resume(conn, task_id: str, ids: list[str]) -> bool:
 
 
 def before_block(conn, task_id: str, reason: str) -> None:
-    """Waiting on a request the user has not answered yet is never a block loop, so it reaches them
-    instead of triage. Asking again about answered ones still counts as one."""
-    if any(not _answered(conn, pid) for pid in waited_ids(reason)):
-        _forget_block_loop(conn, task_id)
+    """Waiting on a request this card has not blocked on before is never a block loop, so it reaches
+    the user instead of triage. Blocking again on the same ones still counts as one."""
+    if ids := set(waited_ids(reason)):
+        events = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind IN "
+                              "('blocked', 'block_loop_detected')", (task_id,)).fetchall()
+        if ids.difference(*(waited_ids(_reason(event)) for event in events)):
+            _forget_block_loop(conn, task_id)
 
 
 def after_block(conn, task_id: str) -> bool:
@@ -84,7 +105,8 @@ def after_block(conn, task_id: str) -> bool:
 
 
 def record_answer(rec: dict, answer: str, *, detail: str = "", pending: bool = False) -> Told:
-    """Comment *answer* on the card that staged *rec* and resume the cards that waited only on it.
+    """Comment *answer* on the card that staged *rec* and on every card whose block names it, and
+    resume those that now wait on nothing else.
     *pending*: the write was approved but failed and is still staged, so it is the agent's turn; its
     card resumes now, but a later block on the same id waits again."""
     req = rec.get("requested_by")
@@ -96,7 +118,8 @@ def record_answer(rec: dict, answer: str, *, detail: str = "", pending: bool = F
     pid = rec["id"]
     if len(detail) > _DETAIL_MAX:
         detail = detail[:_DETAIL_MAX] + "\n… (truncated; full text in the gateway log)"
-    body = (f"Skill request {pid} {'not applied' if pending else 'answered'}: {answer}\n\n{rec.get('summary', '')}"
+    body = (f"Skill request {pid} {'not applied' if pending else 'answered'}: {answer}\n\n"
+            f"Proposed change: {rec.get('summary', '')}"
             + (f"\n\n```\n{detail}\n```" if detail else ""))
     try:
         from hermes_cli import kanban_db as kb
@@ -109,6 +132,8 @@ def record_answer(rec: dict, answer: str, *, detail: str = "", pending: bool = F
             blocked = conn.execute("SELECT id FROM tasks WHERE status = 'blocked' AND block_kind = 'needs_input'")
             for card in [row["id"] for row in blocked.fetchall()]:
                 ids = _waiting_on(conn, card)
+                if pid in ids and card != task:
+                    kb.add_comment(conn, card, _AUTHOR, body)
                 if pid in ids and all(other == pid or _answered(conn, other) for other in ids):
                     _forget_block_loop(conn, card)
                     resumed += _resume(conn, card, ids)

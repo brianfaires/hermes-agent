@@ -1011,6 +1011,7 @@ def _handle_block(args: dict, **kw) -> str:
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
         if kind == "needs_input":
+            _check(not (bad := skill_request_cards.unreadable_line(reason)), bad)
             skill_request_cards.before_block(conn, tid, reason)
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")

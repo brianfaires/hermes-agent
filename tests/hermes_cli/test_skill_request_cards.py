@@ -110,6 +110,7 @@ def test_a_card_waiting_on_two_requests_resumes_after_the_last_answer(skills, mo
     assert _status(card) == "blocked"
     _approve(second)
     assert _status(card) == "ready" and _status(other) == "ready"
+    assert any(c.startswith(f"Skill request {second} answered: approved") for c in _comments(card))
 
 
 def test_an_answer_that_comes_before_the_block_is_not_lost_and_cannot_loop(skills, monkeypatch):
@@ -161,11 +162,54 @@ def test_an_unreachable_board_keeps_the_approval_and_says_so(skills, monkeypatch
     assert "the new thing" in (skills / "one" / "SKILL.md").read_text() and wa.get_pending(wa.SKILLS, pid) is None
 
 
+def test_an_answer_before_the_block_resumes_a_card_that_had_asked_something_earlier(skills, monkeypatch):
+    card = _card()
+    _block(monkeypatch, card, "A or B?")
+    with connect_closing() as conn:
+        assert kb.unblock_task(conn, card)
+    pid = _stage(monkeypatch, card)
+    _approve(pid)
+    assert _block(monkeypatch, card, f"Resumes on tap: {pid}")["status"] == "ready"
+
+
+def test_blocking_again_on_the_same_request_still_counts_as_a_loop(skills, monkeypatch):
+    card = _card()
+    assert _block(monkeypatch, card, "Resumes on tap: deadbeef")["status"] == "blocked"
+    with connect_closing() as conn:
+        assert kb.unblock_task(conn, card)
+    assert _block(monkeypatch, card, "Resumes on tap: deadbeef")["status"] == "triage"
+
+
+def test_a_card_parked_by_the_failure_breaker_is_not_resumed_by_its_old_reason(skills, monkeypatch):
+    card = _card()
+    pid = _stage(monkeypatch, card)
+    _block(monkeypatch, card, f"Resumes on tap: {pid}")
+    with connect_closing() as conn:
+        assert kb.unblock_task(conn, card) and kb.claim_task(conn, card)
+        kb._record_task_failure(conn, card, "boom", outcome="crashed", failure_limit=1, release_claim=True,
+                                end_run=True)
+    assert _status(card) == "blocked"
+    _approve(pid)
+    assert _status(card) == "blocked"
+
+
+def test_a_wait_line_that_cannot_be_read_is_refused_not_ignored(skills, monkeypatch):
+    card = _card()
+    with connect_closing() as conn:
+        assert kb.claim_task(conn, card)
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(kb.latest_run(conn, card).id))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", card)
+    result = json.loads(_handle_block({"reason": "Resumes on tap: 0a1b2c3d (one)", "kind": "needs_input"}))
+    assert "can't be read" in result["error"] and _status(card) == "running"
+
+
 @pytest.mark.parametrize("reason, ids", [
-    ("Resumes on tap: 0a1b2c3d, `11111111` and 22222222\nsee 33333333", ["0a1b2c3d", "11111111", "22222222"]),
-    ("Resumes on tap: t_0a1b2c3d 0a1b2c3d9", []),
+    ("Do it.\n- **Resumes on tap:** `0a1b2c3d`, 11111111 and 22222222.\nsee 33333333",
+     ["0a1b2c3d", "11111111", "22222222"]),
+    ("Also decide on the DB. (No 'Resumes on tap: 0a1b2c3d' line: I need your decision.)", []),
+    ("Resumes on tap: t_0a1b2c3d", []),
     ("Approve 0a1b2c3d", []),
     (None, []),
 ])
-def test_only_ids_on_the_line_count(reason, ids):
+def test_only_ids_on_a_line_of_their_own_count(reason, ids):
     assert cards.waited_ids(reason) == ids

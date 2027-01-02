@@ -88,7 +88,9 @@ def request_locked_write(record: dict, locked: Sequence[str], gist: str, decisio
         message += (f" Your card is told the answer, approve or reject. When nothing else is left, kanban_block it "
                     f"(kind needs_input) with this line in the reason: '{WAIT_LINE} {record['id']}' (several ids: "
                     "comma-separated). It then continues by itself after the tap, so never ask the user to also "
-                    "reply, confirm or unblock. Leave the line out while the card needs anything else from them.")
+                    "reply, confirm or unblock. Leave the line out while the card needs anything else from them."
+                    + ("" if requested is not None else " No request reached them, so the reason must also give the "
+                       f"command to start with: /skills diff {record['id']}"))
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"], "gist": gist,
                        **({"approval_requested": "telegram"} if requested is not None else {}),
                        "message": message}, ensure_ascii=False)
