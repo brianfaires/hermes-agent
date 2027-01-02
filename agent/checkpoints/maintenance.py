@@ -8,6 +8,7 @@ from typing import Dict, Optional
 
 from hermes_cli.gitlock import clear_stale_tmp_packs
 from utils import rmtree_readonly
+from agent.checkpoints.index_stat import marker_path
 from agent.checkpoints.manager import (
     _GIT_TIMEOUT, _LEGACY_PREFIX, _PRUNE_MARKER_NAME, _REFS_PREFIX, _STORE_DIRNAME,
     _dir_size_bytes, _index_path, _list_projects, _pre_v2_shadow_repos,
@@ -344,9 +345,8 @@ def _prune_checkpoints(
                 return result
             # Drop per-project index and metadata.
             try:
-                idx = _index_path(store, dir_hash)
-                if idx.exists():
-                    idx.unlink()
+                _index_path(store, dir_hash).unlink(missing_ok=True)
+                marker_path(store, dir_hash).unlink(missing_ok=True)
             except OSError:
                 pass
             try:

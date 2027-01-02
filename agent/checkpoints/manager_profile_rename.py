@@ -15,6 +15,7 @@ from typing import Dict
 
 from agent.checkpoints import manager as cm
 from agent.checkpoints import maintenance
+from agent.checkpoints.index_stat import marker_path
 from hermes_platform.resolver.git import resolve_usable_git
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ def _rekey_project(store: Path, meta: dict, old_workdir: Path, new_workdir: Path
     cm._unlink_quiet(cm._project_meta_path(store, old_hash))
     cm._unlink_quiet(old_ledger_path)
     cm._unlink_quiet(cm._index_path(store, old_hash))
+    cm._unlink_quiet(marker_path(store, old_hash))
 
 
 def migrate_profile_checkpoint_projects(old_profile_dir: Path, new_profile_dir: Path) -> dict[str, int]:
