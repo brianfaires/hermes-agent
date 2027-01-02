@@ -1010,9 +1010,10 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
+        new_request = False
         if kind == "needs_input":
             _check(not (bad := skill_request_cards.unreadable_line(reason)), bad)
-            skill_request_cards.before_block(conn, tid, reason)
+            new_request = skill_request_cards.before_block(conn, tid, reason)
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
@@ -1025,7 +1026,7 @@ def _handle_block(args: dict, **kw) -> str:
                 "so this was recorded as needs_input (sticky until a human unblocks) "
                 "instead of parking in todo where the dispatcher would respawn it."
             )
-        if skill_request_cards.after_block(conn, tid):
+        if skill_request_cards.after_block(conn, tid, new=new_request):
             extra["note"] = "The user already answered every request on the 'Resumes on tap' line: a new run continues."
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 

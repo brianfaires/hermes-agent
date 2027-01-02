@@ -119,7 +119,27 @@ def test_an_answer_that_comes_before_the_block_is_not_lost_and_cannot_loop(skill
     _approve(pid)
     result = _block(monkeypatch, card, f"Resumes on tap: {pid}")
     assert result["status"] == "ready" and "already answered" in result["note"]
+    assert _block(monkeypatch, card, f"Resumes on tap: {pid}")["status"] == "ready"
     assert _block(monkeypatch, card, f"Resumes on tap: {pid}")["status"] == "triage"
+
+
+def test_after_an_answer_that_came_first_the_next_question_reaches_the_user(skills, monkeypatch):
+    card = _card()
+    pid = _stage(monkeypatch, card)
+    _approve(pid)
+    assert _block(monkeypatch, card, f"Resumes on tap: {pid}")["status"] == "ready"
+    assert _block(monkeypatch, card, "**Needs you:** merge?")["status"] == "blocked"
+
+
+def test_a_card_that_blocks_after_another_cards_request_was_rejected_learns_that(skills, monkeypatch):
+    stager, waiter = _card(), _card()
+    first, second = _stage(monkeypatch, stager, "one"), _stage(monkeypatch, stager, "two")
+    handle_pending_subcommand(wa.SKILLS, ["reject", first])
+    assert _block(monkeypatch, waiter, f"Resumes on tap: {first}, {second}")["status"] == "blocked"
+    _approve(second)
+    bodies = _comments(waiter)
+    assert _status(waiter) == "ready" and len(bodies) == 3
+    assert bodies[0].startswith(f"Skill request {first} answered: rejected")
 
 
 def test_an_approval_that_no_longer_applies_resumes_the_card_to_propose_again(skills, monkeypatch):
@@ -193,20 +213,27 @@ def test_a_card_parked_by_the_failure_breaker_is_not_resumed_by_its_old_reason(s
     assert _status(card) == "blocked"
 
 
-def test_a_wait_line_that_cannot_be_read_is_refused_not_ignored(skills, monkeypatch):
+@pytest.mark.parametrize("reason", [
+    "Resumes on tap: 0a1b2c3d (one)",
+    "Tap Approve. Resumes on tap: 0a1b2c3d",
+    "Also decide on the DB. (No 'Resumes on tap: 0a1b2c3d' line: I need your decision.)",
+])
+def test_an_ambiguous_wait_line_is_refused_not_guessed(skills, monkeypatch, reason):
     card = _card()
     with connect_closing() as conn:
         assert kb.claim_task(conn, card)
         monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(kb.latest_run(conn, card).id))
     monkeypatch.setenv("HERMES_KANBAN_TASK", card)
-    result = json.loads(_handle_block({"reason": "Resumes on tap: 0a1b2c3d (one)", "kind": "needs_input"}))
-    assert "can't be read" in result["error"] and _status(card) == "running"
+    result = json.loads(_handle_block({"reason": reason, "kind": "needs_input"}))
+    assert "can't tell what this card waits on" in result["error"] and _status(card) == "running"
 
 
 @pytest.mark.parametrize("reason, ids", [
     ("Do it.\n- **Resumes on tap:** `0a1b2c3d`, 11111111 and 22222222.\nsee 33333333",
      ["0a1b2c3d", "11111111", "22222222"]),
     ("Also decide on the DB. (No 'Resumes on tap: 0a1b2c3d' line: I need your decision.)", []),
+    ("## Resumes on tap : 0a1b2c3d", ["0a1b2c3d"]),
+    ("1. Resumes on tap: 0a1b2c3d", ["0a1b2c3d"]),
     ("Resumes on tap: t_0a1b2c3d", []),
     ("Approve 0a1b2c3d", []),
     (None, []),

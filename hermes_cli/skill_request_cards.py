@@ -21,8 +21,8 @@ from typing import Any, NamedTuple, Optional
 logger = logging.getLogger(__name__)
 
 WAIT_LINE = "Resumes on tap:"
-_MARKUP_RE = re.compile(r"[*_`>]")
-_WAIT_RE = re.compile(r"resumes on tap:\s*([0-9a-f]{8}(?:(?:\s*,\s*|\s+)(?:and\s+)?[0-9a-f]{8})*)\.?", re.IGNORECASE)
+_MARKUP_RE = re.compile(r"[*_`]|^[\s#•-]*(?:\d+[.)]\s)?")
+_WAIT_RE = re.compile(r"resumes on tap\s*:\s*([0-9a-f]{8}(?:(?:\s*,\s*|\s+)(?:and\s+)?[0-9a-f]{8})*)\.?", re.IGNORECASE)
 _TASK_ID = re.compile(r"t_[0-9a-f]{4,32}")
 _AUTHOR = "system"
 _DETAIL_MAX = 1500
@@ -43,19 +43,24 @@ def waited_ids(reason: Any) -> list[str]:
 
 
 def _lines(reason: Any) -> list[str]:
-    return [_MARKUP_RE.sub("", line).strip(" \t-•") for line in str(reason or "").splitlines()]
+    return [_MARKUP_RE.sub("", line).strip() for line in str(reason or "").splitlines()]
 
 
 def unreadable_line(reason: Any) -> str:
-    """Why the wait line in *reason* would be ignored, leaving its card stuck after the tap, or ""."""
-    bad = [x for x in _lines(reason) if x.lower().startswith(WAIT_LINE.lower()) and not _WAIT_RE.fullmatch(x)]
-    return (f"the line {bad[0]!r} can't be read: write '{WAIT_LINE} <id>' with only the 8-character request ids, "
-            "comma-separated, and nothing else on that line") if bad else ""
+    """Why *reason* mentions the wait line without being one, or "": ignored, it would leave the card
+    stuck after the tap; obeyed, it could resume a card that needs more than the tap."""
+    bad = [x for x in _lines(reason) if re.search(r"resumes on tap\s*:", x, re.IGNORECASE) and not _WAIT_RE.fullmatch(x)]
+    return (f"can't tell what this card waits on from {bad[0]!r}. If the tap is all it waits on, put '{WAIT_LINE} <id>' "
+            "on a line of its own, with only the 8-character request ids, comma-separated. If it needs anything else "
+            "from the user, leave those words out.") if bad else ""
 
 
-def _answered(conn, pid: str) -> bool:
-    return conn.execute("SELECT 1 FROM task_comments WHERE author = ? AND substr(body, 1, ?) = ? LIMIT 1",
-                        (_AUTHOR, len(head := f"Skill request {pid} answered:"), head)).fetchone() is not None
+def _answer(conn, pid: str, card: Optional[str] = None) -> Optional[str]:
+    """The comment that records *pid*'s answer, on *card* or on any card; None while it is unanswered."""
+    head = f"Skill request {pid} answered:"
+    row = conn.execute("SELECT body FROM task_comments WHERE author = ? AND substr(body, 1, ?) = ? "
+                       "AND (? IS NULL OR task_id = ?) LIMIT 1", (_AUTHOR, len(head), head, card, card)).fetchone()
+    return row["body"] if row else None
 
 
 def _waiting_on(conn, task_id: str) -> list[str]:
@@ -88,20 +93,39 @@ def _resume(conn, task_id: str, ids: list[str]) -> bool:
         "and continue; don't ask the user to confirm an answer."))
 
 
-def before_block(conn, task_id: str, reason: str) -> None:
-    """Waiting on a request this card has not blocked on before is never a block loop, so it reaches
-    the user instead of triage. Blocking again on the same ones still counts as one."""
-    if ids := set(waited_ids(reason)):
-        events = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind IN "
-                              "('blocked', 'block_loop_detected')", (task_id,)).fetchall()
-        if ids.difference(*(waited_ids(_reason(event)) for event in events)):
-            _forget_block_loop(conn, task_id)
+def before_block(conn, task_id: str, reason: str) -> bool:
+    """Whether *reason* waits on a request this card has not blocked on before. That is never a block
+    loop, so it reaches the user instead of triage; blocking again on the same ones still counts."""
+    events = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind IN "
+                          "('blocked', 'block_loop_detected')", (task_id,)).fetchall()
+    new = bool(set(waited_ids(reason)).difference(*(waited_ids(_reason(event)) for event in events)))
+    if new:
+        _forget_block_loop(conn, task_id)
+    return new
 
 
-def after_block(conn, task_id: str) -> bool:
-    """Resume a card whose requests were all answered before it finished blocking."""
+def after_block(conn, task_id: str, *, new: bool) -> bool:
+    """Bring the card the answers that came before it finished blocking, and resume it when that is
+    all of them. *new*: ``before_block``'s result. The block itself stands whatever fails here."""
+    try:
+        return _resume_if_answered(conn, task_id, new=new)
+    except Exception:
+        logger.warning("Could not check %s for answers that came before its block", task_id, exc_info=True)
+        return False
+
+
+def _resume_if_answered(conn, task_id: str, *, new: bool) -> bool:
+    from hermes_cli import kanban_db as kb
     ids = _waiting_on(conn, task_id)
-    return bool(ids) and all(_answered(conn, pid) for pid in ids) and _resume(conn, task_id, ids)
+    answers = {pid: body for pid in ids if (body := _answer(conn, pid))}
+    for pid, body in answers.items():
+        if not _answer(conn, pid, task_id):
+            kb.add_comment(conn, task_id, _AUTHOR, body)
+    if not ids or len(answers) < len(ids):
+        return False
+    if new:
+        _forget_block_loop(conn, task_id)
+    return _resume(conn, task_id, ids)
 
 
 def record_answer(rec: dict, answer: str, *, detail: str = "", pending: bool = False) -> Told:
@@ -134,7 +158,7 @@ def record_answer(rec: dict, answer: str, *, detail: str = "", pending: bool = F
                 ids = _waiting_on(conn, card)
                 if pid in ids and card != task:
                     kb.add_comment(conn, card, _AUTHOR, body)
-                if pid in ids and all(other == pid or _answered(conn, other) for other in ids):
+                if pid in ids and all(other == pid or _answer(conn, other) for other in ids):
                     _forget_block_loop(conn, card)
                     resumed += _resume(conn, card, ids)
         return Told(task, True, resumed)
